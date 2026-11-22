@@ -2,7 +2,7 @@
 #
 #   make build    configure + compile
 #   make test     build + ctest
-#   make run      CreateQueues against a running population venue
+#   make run      read the bus and print the reconstructed book
 #                 config is options/engine.toml; another file: CONFIG=...
 #   make clean
 
@@ -24,7 +24,7 @@ test: build
 	ctest --test-dir $(BUILD_DIR) --output-on-failure
 
 run: build
-	$(BUILD_DIR)/handshake
+	$(BUILD_DIR)/listen
 
 clean:
 	rm -rf $(BUILD_DIR)

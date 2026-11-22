@@ -1,0 +1,133 @@
+#include "book/book.hpp"
+
+#include <iostream>
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "FAIL " << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define CHECK(cond) Check(static_cast<bool>(cond), #cond, __LINE__)
+
+transport::BusBookLevel Lvl(std::int64_t whole, std::uint64_t qty) {
+    return transport::BusBookLevel{.price = {.whole = whole}, .qty = qty};
+}
+
+transport::BusBookUpdate Keyframe(std::string id, std::vector<transport::BusBookLevel> bids,
+                                  std::vector<transport::BusBookLevel> asks) {
+    return transport::BusBookUpdate{
+        .component_id = std::move(id),
+        .kind = transport::BusBookPatchKind::Keyframe,
+        .bids = std::move(bids),
+        .asks = std::move(asks),
+    };
+}
+
+transport::BusBookUpdate Diff(std::string id, std::vector<transport::BusBookLevel> bids,
+                              std::vector<transport::BusBookLevel> asks) {
+    return transport::BusBookUpdate{
+        .component_id = std::move(id),
+        .kind = transport::BusBookPatchKind::Diff,
+        .bids = std::move(bids),
+        .asks = std::move(asks),
+    };
+}
+
+void TestKeyframeSortsBestFirst() {
+    transport::BusTick tick;
+    tick.n_books = 1;
+    tick.books.push_back(Keyframe("SPOT", {Lvl(10, 1), Lvl(12, 2)}, {Lvl(15, 4), Lvl(13, 3)}));
+    tick.slots.push_back(transport::BusSlotTick{.slot_id = 1, .n_books = 0, .books = {}, .trades = {}});
+
+    te::Books books;
+    books.Apply(tick);
+    const te::Book* book = books.Find(1, "SPOT");
+    CHECK(book != nullptr);
+    CHECK(book->bids.size() == 2);
+    CHECK(book->bids[0].price.whole == 12);
+    CHECK(book->bids[0].qty == 2);
+    CHECK(book->asks[0].price.whole == 13);
+    CHECK(book->asks[0].qty == 3);
+}
+
+void TestDiffUpdatesAndRemoves() {
+    transport::BusTick first;
+    first.slots.push_back(transport::BusSlotTick{
+        .slot_id = 1,
+        .n_books = 1,
+        .books = {Keyframe("SPOT", {Lvl(10, 5)}, {Lvl(11, 7)})},
+        .trades = {},
+    });
+    transport::BusTick second;
+    second.slots.push_back(transport::BusSlotTick{
+        .slot_id = 1,
+        .n_books = 1,
+        .books = {Diff("SPOT", {Lvl(10, 0), Lvl(9, 4)}, {Lvl(11, 2)})},
+        .trades = {},
+    });
+
+    te::Books books;
+    books.Apply(first);
+    books.Apply(second);
+    const te::Book* book = books.Find(1, "SPOT");
+    CHECK(book != nullptr);
+    CHECK(book->bids.size() == 1);
+    CHECK(book->bids[0].price.whole == 9);
+    CHECK(book->bids[0].qty == 4);
+    CHECK(book->asks.size() == 1);
+    CHECK(book->asks[0].qty == 2);
+}
+
+void TestSlotDiffDoesNotLeak() {
+    transport::BusTick tick;
+    tick.n_books = 1;
+    tick.books.push_back(Keyframe("SPOT", {Lvl(10, 5)}, {Lvl(11, 1)}));
+    tick.slots.push_back(transport::BusSlotTick{
+        .slot_id = 1,
+        .n_books = 1,
+        .books = {Diff("SPOT", {Lvl(10, 1)}, {})},
+        .trades = {},
+    });
+    tick.slots.push_back(transport::BusSlotTick{.slot_id = 2, .n_books = 0, .books = {}, .trades = {}});
+
+    te::Books books;
+    books.Apply(tick);
+    const te::Book* a = books.Find(1, "SPOT");
+    const te::Book* b = books.Find(2, "SPOT");
+    CHECK(a != nullptr && b != nullptr);
+    CHECK(a->bids[0].qty == 1);
+    CHECK(b->bids[0].qty == 5);
+}
+
+void TestIgnoresStoragePastLivePrefix() {
+    transport::BusTick tick;
+    tick.n_books = 0;
+    tick.books.push_back(Keyframe("SPOT", {Lvl(10, 5)}, {Lvl(11, 1)}));
+    tick.slots.push_back(
+        transport::BusSlotTick{.slot_id = 1, .n_books = 0, .books = {}, .trades = {}});
+
+    te::Books books;
+    books.Apply(tick);
+    CHECK(books.Find(1, "SPOT") == nullptr);
+}
+
+}  // namespace
+
+int main() {
+    TestKeyframeSortsBestFirst();
+    TestDiffUpdatesAndRemoves();
+    TestSlotDiffDoesNotLeak();
+    TestIgnoresStoragePastLivePrefix();
+    if (g_failures != 0) {
+        std::cerr << g_failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "ok\n";
+    return 0;
+}

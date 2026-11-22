@@ -142,4 +142,6 @@ transport::CreateAck ControlConn::RequestCreateQueues(const transport::CreateQue
     return ack;
 }
 
+bool ControlConn::Recv(transport::ParsedFrame& frame) { return ReadFrame(frame); }
+
 }  // namespace te

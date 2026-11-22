@@ -1,8 +1,8 @@
 #pragma once
 
 // One long-lived Unix socket to the venue control plane.
-// Frames and their types come from cmf_wire. This step only speaks CreateQueues.
-// The socket stays open so a later step can read SessionEnded on the same connection.
+// Frames and their types come from cmf_wire. CreateQueues opens the population.
+// SessionEnded arrives later on this same socket, after the bus sends End.
 
 #include "transport/uds_framing.hpp"
 
@@ -27,6 +27,9 @@ public:
     [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
 
     [[nodiscard]] transport::CreateAck RequestCreateQueues(const transport::CreateQueues& req);
+
+    // Blocks until one full frame arrives, or the socket closes.
+    [[nodiscard]] bool Recv(transport::ParsedFrame& frame);
 
 private:
     explicit ControlConn(int fd) noexcept;

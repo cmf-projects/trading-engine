@@ -1,9 +1,10 @@
 #include "config/config.hpp"
 #include "control/conn.hpp"
+#include "consumer/run.hpp"
+#include "log/log.hpp"
 
 #include <cstdlib>
 #include <exception>
-#include <iostream>
 #include <string>
 
 namespace {
@@ -18,36 +19,38 @@ namespace {
 }  // namespace
 
 int main(int argc, char** argv) {
+    te::InitLogging();
     if (argc > 1) {
-        std::cerr << "handshake takes no arguments\n"
-                  << "config: options/engine.toml (override the file with CONFIG=...)\n";
+        LOG_ERROR(
+            "listen takes no arguments; config is options/engine.toml (override with CONFIG=...)");
         return EXIT_FAILURE;
     }
     (void)argv;
 
     try {
         const te::Config cfg = te::LoadConfig(ConfigPath());
-
         te::ControlConn conn = te::ControlConn::Connect(cfg.uds_path);
         if (!conn.valid()) {
-            std::cerr << "connect failed: " << cfg.uds_path << "\n";
+            LOG_ERROR("connect failed: {}", cfg.uds_path);
             return EXIT_FAILURE;
         }
 
         const transport::CreateAck ack =
             conn.RequestCreateQueues(transport::CreateQueues{cfg.population_id});
         if (ack.status != transport::AckStatus::Ok) {
-            std::cerr << "create failed: population_id=" << ack.population_id
-                      << " code=" << static_cast<unsigned>(ack.reason_code) << " "
-                      << ack.message << "\n";
+            LOG_ERROR("create failed: population_id={} code={} {}", ack.population_id,
+                      static_cast<unsigned>(ack.reason_code), ack.message);
             return EXIT_FAILURE;
         }
 
-        std::cout << "population_id=" << ack.population_id << " out=" << ack.out_queue
-                  << " in=" << ack.in_queue << "\n";
+        const te::FeedResult result = te::RunFeed(conn, cfg, ack);
+        if (!result.ok) {
+            return EXIT_FAILURE;
+        }
+        LOG_INFO("ticks={} trades={}", result.ticks, result.trades);
         return EXIT_SUCCESS;
     } catch (const std::exception& ex) {
-        std::cerr << ex.what() << "\n";
+        LOG_ERROR("{}", ex.what());
         return EXIT_FAILURE;
     }
 }
