@@ -1,0 +1,6 @@
+# Trading engine. Run from the repo root.
+# Another file: CONFIG=path/to/file.toml
+
+uds_path = "/tmp/cmf-population.sock"
+# Venue accepts [A-Za-z0-9_-] only. The id becomes part of the shm queue name.
+population_id = "te-1"
