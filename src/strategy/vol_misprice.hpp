@@ -23,7 +23,14 @@
 // q is the standard deviation of an IV change per filter step. l is four
 // neighbouring steps of the strike grid, measured in log-moneyness. Closer
 // strikes move together. Q is per step, not per unit time: asynchronous
-// quotes would scale it by the elapsed time. q and l are provisional.
+// quotes would scale it by the elapsed time. q is per second and Q already
+// contains the fixed step dt. predict() adds that Q once and does not scale
+// it again. q and l are provisional.
+//
+// The filter state x starts as those strikes' mid IVs. P starts as R, so the
+// initial errors are independent. The transition is the identity: without an
+// observation the IV has no drift. x and P stay put while the strike set is
+// unchanged. A new set of strikes initializes them again.
 //
 // OnTick reads its strike from the chain (expiry_date 0 means the chain has
 // one expiry). Deeper levels stay on the book. The option bid, ask, and mid become
@@ -57,8 +64,11 @@
 namespace te {
 
 // Row-major process-noise matrix. k is log-moneyness ln(K/F).
-// Diagonal is q^2. Off-diagonal is zero when l is not positive.
-[[nodiscard]] std::vector<double> ProcessNoise(std::span<const double> k, double q, double l);
+// Q_ij = q^2 * dt * exp(-(k_i-k_j)^2 / (2 l^2)). q is the IV std dev per
+// second, dt is the filter step in seconds. Off-diagonal is zero when l is
+// not positive.
+[[nodiscard]] std::vector<double> ProcessNoise(std::span<const double> k, double q, double l,
+                                               double dt);
 
 // Implied vol of one option side. Empty when that premium is missing or
 // Black-76 has no non-negative solution.
@@ -100,9 +110,11 @@ public:
     // Floor of the observation variance. A zero bid-ask vol spread still
     // reports this, not zero.
     double r_min = 1e-8;
-    // Standard deviation of IV per filter step, in absolute vol. 0.001 is
-    // 0.1 percentage point.
+    // Standard deviation of IV per second, in absolute vol. 0.001 is 0.1
+    // percentage point per second.
     double q = 0.001;
+    // Fixed filter step in seconds. Folded into Q once, not inside predict().
+    double dt = 1;
     VolFilter filter;
     // Rebuilt every OnTick. One row per strike of the active expiry.
     std::vector<StrikeVol> strike_vols;
@@ -112,11 +124,18 @@ public:
     std::vector<double> obs_q;
     // Log-moneyness length used for Q this tick. Zero when the grid has one strike.
     double obs_l = 0;
+    // State x: IV mid of the strikes in obs_r. Kept across ticks.
+    std::vector<double> state_x;
+    // Row-major P. Starts as diag(R). The transition is the identity.
+    std::vector<double> state_p;
 
     // Clears the accumulated returns, fair_vol, the filter, and strike vols.
     void Reset();
 
     [[nodiscard]] Target OnTick(const Market& market, Position position) override;
+
+    // Random-walk prediction. x stays. P += Q. No market observation is read.
+    void predict();
 
     // True when the last OnTick updated the filter from a two-sided book.
     [[nodiscard]] bool quoted() const noexcept { return quoted_; }
@@ -125,6 +144,10 @@ private:
     void NoteFuture(double mid, std::uint64_t time_ns);
     void FillStrikeVols(const ExpiryNode* expiry, double forward);
     void FillProcessNoise(const ExpiryNode* expiry, double forward);
+    void InitFilter();
+
+    // Strikes currently inside state_x. A change rebuilds x and P.
+    std::vector<double> state_strikes_;
 
     bool quoted_ = false;
     bool has_mid_ = false;

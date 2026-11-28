@@ -133,12 +133,12 @@ void KeepPositive(std::optional<double>& slot, std::optional<double> vol) {
 
 }  // namespace
 
-std::vector<double> ProcessNoise(std::span<const double> k, double q, double l) {
+std::vector<double> ProcessNoise(std::span<const double> k, double q, double l, double dt) {
     const std::size_t n = k.size();
-    if (n == 0 || !std::isfinite(q) || !std::isfinite(l)) {
+    if (n == 0 || !std::isfinite(q) || !std::isfinite(l) || !(dt > 0.0) || !std::isfinite(dt)) {
         return {};
     }
-    const double q2 = q * q;
+    const double q2 = q * q * dt;
     const double denom = 2.0 * l * l;
     std::vector<double> out(n * n, 0.0);
     for (std::size_t i = 0; i < n; ++i) {
@@ -175,7 +175,17 @@ void VolMisprice::FillProcessNoise(const ExpiryNode* node, double forward) {
         return;
     }
     obs_l = FourStepLength(*node);
-    obs_q = ProcessNoise(moneyness, q, obs_l);
+    obs_q = ProcessNoise(moneyness, q, obs_l, dt);
+}
+
+void VolMisprice::predict() {
+    const std::size_t n = state_x.size();
+    if (n == 0 || state_p.size() != n * n || obs_q.size() != n * n) {
+        return;
+    }
+    for (std::size_t i = 0; i < state_p.size(); ++i) {
+        state_p[i] += obs_q[i];
+    }
 }
 
 void VolMisprice::FillStrikeVols(const ExpiryNode* node, double forward) {
@@ -196,13 +206,49 @@ void VolMisprice::FillStrikeVols(const ExpiryNode* node, double forward) {
                         discount);
         row.call.r = ObsNoise(row.call, r_min);
         row.put.r = ObsNoise(row.put, r_min);
-        row.r = row.call.r ? row.call.r : row.put.r;
+        const bool call_ok = row.call.r && row.call.mid;
+        const bool put_ok = row.put.r && row.put.mid;
+        if (call_ok) {
+            row.r = row.call.r;
+        } else if (put_ok) {
+            row.r = row.put.r;
+        }
         if (row.r) {
             obs_r.push_back(*row.r);
         }
         strike_vols.push_back(std::move(row));
     }
     FillProcessNoise(node, forward);
+    InitFilter();
+}
+
+void VolMisprice::InitFilter() {
+    std::vector<double> strikes;
+    std::vector<double> mids;
+    strikes.reserve(obs_r.size());
+    mids.reserve(obs_r.size());
+    for (const StrikeVol& row : strike_vols) {
+        if (!row.r) {
+            continue;
+        }
+        const QuoteVol& quote = (row.call.r && row.call.mid) ? row.call : row.put;
+        if (!quote.mid) {
+            continue;
+        }
+        strikes.push_back(row.strike);
+        mids.push_back(*quote.mid);
+    }
+    if (strikes == state_strikes_ && state_x.size() == mids.size() &&
+        state_p.size() == mids.size() * mids.size()) {
+        return;
+    }
+    state_strikes_ = std::move(strikes);
+    state_x = std::move(mids);
+    const std::size_t n = state_x.size();
+    state_p.assign(n * n, 0.0);
+    for (std::size_t i = 0; i < n && i < obs_r.size(); ++i) {
+        state_p[i * n + i] = obs_r[i];
+    }
 }
 
 void VolMisprice::Reset() {
@@ -213,6 +259,9 @@ void VolMisprice::Reset() {
     obs_r.clear();
     obs_q.clear();
     obs_l = 0;
+    state_x.clear();
+    state_p.clear();
+    state_strikes_.clear();
     has_mid_ = false;
     last_mid_ = 0.0;
     last_bar_ns_ = 0;
@@ -272,6 +321,9 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         obs_r.clear();
         obs_q.clear();
         obs_l = 0;
+        state_x.clear();
+        state_p.clear();
+        state_strikes_.clear();
     }
     const std::optional<Touch> option = Best(quote.option, quote.option_tick);
     if (!future || !option || !(fair_vol > 0.0)) {
