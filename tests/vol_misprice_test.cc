@@ -222,6 +222,95 @@ void TestGapAccumulates() {
     CHECK(strategy.fair_vol < before);
 }
 
+double PremiumAt(te::OptionRight right, double strike, double vol) {
+    const te::Black76 spec{.forward = 100, .strike = strike, .vol = vol, .expiry = 1, .discount = 1};
+    return te::PriceGreeks(right, spec).price;
+}
+
+void TestEachStrikeBidAskMidVol() {
+    te::VolMisprice strategy = MakeStrategy();
+    strategy.expiry_date = 20260615;
+    const te::Book future = MakeBook(100, 100);
+    const te::Book call100 =
+        MakeBook(PremiumAt(te::OptionRight::Call, 100, 0.19), PremiumAt(te::OptionRight::Call, 100, 0.21));
+    const te::Book put100 =
+        MakeBook(PremiumAt(te::OptionRight::Put, 100, 0.18), PremiumAt(te::OptionRight::Put, 100, 0.22));
+    te::Book call110;
+    call110.bids.push_back({Grid(PremiumAt(te::OptionRight::Call, 110, 0.25)), 1});
+    const te::Leg legs[] = {
+        {&future, kTick, te::LegKind::Future, 20260615, 0},
+        {&call100, kTick, te::LegKind::Call, 20260615, 100},
+        {&put100, kTick, te::LegKind::Put, 20260615, 100},
+        {&call110, kTick, te::LegKind::Call, 20260615, 110},
+    };
+    te::Market market;
+    market.chain = te::BuildChain(legs);
+    market.time_ns = 1;
+    (void)strategy.OnTick(market, {});
+    CHECK(strategy.strike_vols.size() == 2);
+    CHECK(strategy.strike_vols[0].strike == 100);
+    CHECK(strategy.strike_vols[0].call.bid && Near(*strategy.strike_vols[0].call.bid, 0.19, 1e-3));
+    CHECK(strategy.strike_vols[0].call.ask && Near(*strategy.strike_vols[0].call.ask, 0.21, 1e-3));
+    CHECK(strategy.strike_vols[0].call.mid && *strategy.strike_vols[0].call.mid > 0.19 &&
+          *strategy.strike_vols[0].call.mid < 0.21);
+    CHECK(strategy.strike_vols[0].put.bid && Near(*strategy.strike_vols[0].put.bid, 0.18, 1e-3));
+    CHECK(strategy.strike_vols[0].put.ask && Near(*strategy.strike_vols[0].put.ask, 0.22, 1e-3));
+    CHECK(strategy.strike_vols[0].put.mid);
+    CHECK(strategy.strike_vols[1].strike == 110);
+    CHECK(strategy.strike_vols[1].call.bid && Near(*strategy.strike_vols[1].call.bid, 0.25, 1e-3));
+    CHECK(!strategy.strike_vols[1].call.ask);
+    CHECK(!strategy.strike_vols[1].call.mid);
+    CHECK(!strategy.strike_vols[1].put.bid);
+    CHECK(!strategy.strike_vols[1].put.ask);
+    CHECK(!strategy.strike_vols[1].put.mid);
+
+    const double bid_px = PremiumAt(te::OptionRight::Call, 100, 0.10);
+    const double ask_px = PremiumAt(te::OptionRight::Call, 100, 0.50);
+    const double mid_px = 0.5 * (bid_px + ask_px);
+    const te::Book wide = MakeBook(bid_px, ask_px);
+    const te::Leg wide_legs[] = {
+        {&future, kTick, te::LegKind::Future, 20260615, 0},
+        {&wide, kTick, te::LegKind::Call, 20260615, 100},
+    };
+    te::Market wide_market;
+    wide_market.chain = te::BuildChain(wide_legs);
+    wide_market.time_ns = 1;
+    (void)strategy.OnTick(wide_market, {});
+    const auto mid_vol = te::ImpliedVol(te::OptionRight::Call, 100, 100, 1, mid_px, 1);
+    CHECK(strategy.strike_vols.size() == 1);
+    CHECK(mid_vol && strategy.strike_vols[0].call.mid &&
+          Near(*strategy.strike_vols[0].call.mid, *mid_vol, 1e-6));
+    CHECK(strategy.strike_vols[0].call.bid && strategy.strike_vols[0].call.ask);
+    const double averaged =
+        0.5 * (*strategy.strike_vols[0].call.bid + *strategy.strike_vols[0].call.ask);
+    CHECK(std::abs(*strategy.strike_vols[0].call.mid - averaged) > 1e-3);
+
+    te::Book zero_bid;
+    zero_bid.bids.push_back({Grid(0), 1});
+    zero_bid.asks.push_back({Grid(PremiumAt(te::OptionRight::Call, 100, 0.20)), 1});
+    te::Book below;
+    below.bids.push_back({Grid(1), 1});
+    below.asks.push_back({Grid(2), 1});
+    const te::Leg bad_legs[] = {
+        {&future, kTick, te::LegKind::Future, 20260615, 0},
+        {&zero_bid, kTick, te::LegKind::Call, 20260615, 100},
+        {&below, kTick, te::LegKind::Call, 20260615, 50},
+    };
+    te::Market bad_market;
+    bad_market.chain = te::BuildChain(bad_legs);
+    bad_market.time_ns = 1;
+    (void)strategy.OnTick(bad_market, {});
+    CHECK(strategy.strike_vols.size() == 2);
+    CHECK(strategy.strike_vols[0].strike == 50);
+    CHECK(!strategy.strike_vols[0].call.bid);
+    CHECK(!strategy.strike_vols[0].call.ask);
+    CHECK(!strategy.strike_vols[0].call.mid);
+    CHECK(strategy.strike_vols[1].strike == 100);
+    CHECK(!strategy.strike_vols[1].call.bid);
+    CHECK(!strategy.strike_vols[1].call.mid);
+    CHECK(strategy.strike_vols[1].call.ask && *strategy.strike_vols[1].call.ask > 0.0);
+}
+
 void TestMissingBookKeepsPosition() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
@@ -248,6 +337,7 @@ int main() {
     TestDeltaHedge();
     TestFuturePositionStays();
     TestGapAccumulates();
+    TestEachStrikeBidAskMidVol();
     TestMissingBookKeepsPosition();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";

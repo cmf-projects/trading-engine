@@ -2,6 +2,14 @@
 
 // Vol mispricing. One future and one option.
 //
+// Each OnTick with a two-sided future stores implied vol of every strike on
+// that expiry. Call and put are separate. All three vols use that tick's
+// futures mid as the forward. Bid and ask vols come from those premiums.
+// The mid vol is implied from the mid premium, (bid + ask) / 2, not from
+// the average of the bid and ask vols. It is set only when both sides exist.
+// A zero bid, a missing side, or a premium Black-76 cannot solve leaves that
+// vol empty. Empty is not stored as zero.
+//
 // OnTick reads its strike from the chain (expiry_date 0 means the chain has
 // one expiry). Deeper levels stay on the book. The option bid, ask, and mid become
 // implied vol. The mid and the width IV(ask)-IV(bid) go into the Kalman filter.
@@ -27,8 +35,24 @@
 #include "strategy/strategy.hpp"
 
 #include <cstdint>
+#include <optional>
+#include <vector>
 
 namespace te {
+
+// Implied vol of one option side. Empty when that premium is missing or
+// Black-76 has no non-negative solution.
+struct QuoteVol {
+    std::optional<double> bid;
+    std::optional<double> ask;
+    std::optional<double> mid;
+};
+
+struct StrikeVol {
+    double strike = 0;
+    QuoteVol call;
+    QuoteVol put;
+};
 
 class VolMisprice final : public Strategy {
 public:
@@ -49,8 +73,10 @@ public:
     double expiry = 0;
     double discount = 1;
     VolFilter filter;
+    // Rebuilt every OnTick. One row per strike of the active expiry.
+    std::vector<StrikeVol> strike_vols;
 
-    // Clears the accumulated returns, fair_vol, and the filter.
+    // Clears the accumulated returns, fair_vol, the filter, and strike vols.
     void Reset();
 
     [[nodiscard]] Target OnTick(const Market& market, Position position) override;
@@ -60,6 +86,7 @@ public:
 
 private:
     void NoteFuture(double mid, std::uint64_t time_ns);
+    void FillStrikeVols(const ExpiryNode* expiry, double forward);
 
     bool quoted_ = false;
     bool has_mid_ = false;

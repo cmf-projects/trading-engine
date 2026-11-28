@@ -14,6 +14,60 @@ struct Touch {
     double ask = 0;
 };
 
+[[nodiscard]] const ExpiryNode* ActiveExpiry(const Chain& chain, int expiry_date) {
+    if (expiry_date == 0) {
+        return chain.expiries.size() == 1 ? &chain.expiries.front() : nullptr;
+    }
+    for (const ExpiryNode& expiry : chain.expiries) {
+        if (expiry.expiry == expiry_date) {
+            return &expiry;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] std::optional<double> TopPrice(const std::vector<Level>& levels, double tick_size) {
+    if (levels.empty() || levels.front().qty == 0) {
+        return std::nullopt;
+    }
+    const std::optional<double> price = PriceToDouble(levels.front().price, tick_size);
+    if (!price || !(*price > 0.0)) {
+        return std::nullopt;
+    }
+    return price;
+}
+
+// A solved vol of zero is the Black-76 boundary, not a quote. Keep it absent.
+void KeepPositive(std::optional<double>& slot, std::optional<double> vol) {
+    if (vol && *vol > 0.0) {
+        slot = *vol;
+    }
+}
+
+[[nodiscard]] QuoteVol Imply(OptionRight right, const Book* book, double tick_size, double forward,
+                             double strike, double expiry, double discount) {
+    QuoteVol out;
+    if (book == nullptr) {
+        return out;
+    }
+    // A zero bid is not a premium. TopPrice already drops non-positive prices.
+    const std::optional<double> bid = TopPrice(book->bids, tick_size);
+    const std::optional<double> ask = TopPrice(book->asks, tick_size);
+    if (bid) {
+        KeepPositive(out.bid, ImpliedVol(right, forward, strike, expiry, *bid, discount));
+    }
+    if (ask) {
+        KeepPositive(out.ask, ImpliedVol(right, forward, strike, expiry, *ask, discount));
+    }
+    // Mid vol is the vol of the mid premium, not the average of the two vols.
+    // The forward is the same futures mid passed in for bid, ask, and mid.
+    if (bid && ask && *ask >= *bid) {
+        const double mid_price = 0.5 * (*bid + *ask);
+        KeepPositive(out.mid, ImpliedVol(right, forward, strike, expiry, mid_price, discount));
+    }
+    return out;
+}
+
 [[nodiscard]] std::optional<Touch> Best(const Book* book, double tick_size) {
     if (book == nullptr || book->bids.empty() || book->asks.empty()) {
         return std::nullopt;
@@ -33,10 +87,28 @@ struct Touch {
 
 }  // namespace
 
+void VolMisprice::FillStrikeVols(const ExpiryNode* node, double forward) {
+    strike_vols.clear();
+    if (node == nullptr || !(forward > 0.0) || !(expiry > 0.0)) {
+        return;
+    }
+    strike_vols.reserve(node->strikes.size());
+    for (const StrikeNode& level : node->strikes) {
+        StrikeVol row;
+        row.strike = level.strike;
+        row.call = Imply(OptionRight::Call, level.call, level.call_tick, forward, level.strike, expiry,
+                         discount);
+        row.put = Imply(OptionRight::Put, level.put, level.put_tick, forward, level.strike, expiry,
+                        discount);
+        strike_vols.push_back(std::move(row));
+    }
+}
+
 void VolMisprice::Reset() {
     filter.level = 0.0;
     filter.variance = 0.0;
     fair_vol = 0.0;
+    strike_vols.clear();
     has_mid_ = false;
     last_mid_ = 0.0;
     last_bar_ns_ = 0;
@@ -88,7 +160,11 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     const ChainQuote quote = FindQuote(market.chain, expiry_date, strike, right == OptionRight::Call);
     const std::optional<Touch> future = Best(quote.future, quote.future_tick);
     if (future) {
-        NoteFuture(0.5 * (future->bid + future->ask), market.time_ns);
+        const double forward = 0.5 * (future->bid + future->ask);
+        NoteFuture(forward, market.time_ns);
+        FillStrikeVols(ActiveExpiry(market.chain, expiry_date), forward);
+    } else {
+        strike_vols.clear();
     }
     const std::optional<Touch> option = Best(quote.option, quote.option_tick);
     if (!future || !option || !(fair_vol > 0.0)) {

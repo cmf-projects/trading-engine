@@ -1,0 +1,15 @@
+# June cycle only: future 20260615 and options 20260612.
+# Run from the repo root: CONFIG=options/engine-june.toml
+
+uds_path = "/tmp/cmf-population.sock"
+population_id = "te-june"
+
+fut_dataset = "/home/alexander/Projects/backtest-engine/data-xeur/june/fut"
+opt_dataset = "/home/alexander/Projects/backtest-engine/data-xeur/june/opt"
+class_code = "XEUR"
+sec_code = "FCEU"
+tick_size = "0.0001"
+md_lag_ns = 60000000
+delta_ns = 30000000
+step_ns = 100000000
+impact_lambda = "1e-15"
