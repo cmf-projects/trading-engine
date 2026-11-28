@@ -160,6 +160,118 @@ void TestBreakEven() {
     CHECK(!te::FillGammaScores(bad, 100, std::numeric_limits<double>::infinity(), 1e-8, true));
 }
 
+te::StrikeAnalytics Priced(double gamma, double gamma_effective) {
+    te::StrikeAnalytics row;
+    row.gamma = gamma;
+    row.gamma_effective = gamma_effective;
+    CHECK(te::FillGammaScores(row, 100, -6, 1e-8, true));
+    return row;
+}
+
+void TestTradeCost() {
+    const te::TradeCost cost = te::MakeTradeCost(2.90, 3.10, 0.01, true);
+    CHECK(cost.spread && Near(*cost.spread, 0.20, 1e-15));
+    CHECK(cost.round_trip && Near(*cost.round_trip, 0.22, 1e-15));
+    CHECK(!te::MakeTradeCost(2.90, 3.10, 0.01, false).round_trip);
+    CHECK(!te::MakeTradeCost(3.10, 2.90, 0.01, true).round_trip);
+    CHECK(!te::MakeTradeCost(2.90, 3.10, -0.01, true).round_trip);
+    CHECK(!te::MakeTradeCost(std::numeric_limits<double>::quiet_NaN(), 3.10, 0.01, true).round_trip);
+
+    te::StrikeAnalytics row = Priced(0.02, 0.025);
+    const double expiry = 40.0 / 365.0;
+    const te::TradeCost priced = te::MakeTradeCost(2.90, 3.10, 0.01, true);
+    row.option_spread = priced.spread;
+    row.option_round_trip_cost = priced.round_trip;
+    double previous = 1e9;
+    te::HorizonCost horizons[8];
+    const std::span<const double> seconds = te::DefaultHoldingSeconds();
+    for (std::size_t i = 0; i < seconds.size(); ++i) {
+        const std::optional<te::HoldingHorizon> horizon = te::MakeHoldingHorizon(seconds[i]);
+        CHECK(horizon);
+        te::FillCostBreakEven(row, 100, -6, expiry, priced, *horizon, horizons[i]);
+        CHECK(horizons[i].break_even_rv_with_costs);
+        CHECK(horizons[i].break_even_rv_effective_with_costs);
+        CHECK(*horizons[i].break_even_rv_with_costs < previous);
+        previous = *horizons[i].break_even_rv_with_costs;
+        const double direct =
+            std::sqrt(2.0 * (6.0 + *priced.round_trip * horizon->inv_year_fraction) / (0.02 * 100.0 * 100.0));
+        CHECK(Near(*horizons[i].break_even_rv_with_costs, direct, 1e-12));
+        CHECK(Near(*horizons[i].break_even_rv_with_costs,
+                   std::sqrt(*row.break_even_rv * *row.break_even_rv +
+                             2.0 * *priced.round_trip / (0.02 * 100.0 * 100.0 * horizon->year_fraction)),
+                   1e-12));
+        CHECK(*horizons[i].break_even_rv_with_costs >= *row.break_even_rv);
+        CHECK(horizons[i].break_even_rv_cost_premium &&
+              Near(*horizons[i].break_even_rv_cost_premium,
+                   *horizons[i].break_even_rv_with_costs - *row.break_even_rv, 1e-12));
+    }
+    CHECK(Near(*horizons[0].break_even_rv_with_costs, 4.3968, 5e-4));
+    CHECK(Near(*horizons[0].break_even_rv_effective_with_costs, 3.9326, 5e-4));
+    CHECK(Near(*horizons[7].break_even_rv_with_costs, 0.2945, 5e-4));
+    CHECK(Near(*row.break_even_rv, 0.2449, 5e-4));
+    CHECK(Near(*row.break_even_rv_effective, 0.2191, 5e-4));
+
+    const te::TradeCost free = te::MakeTradeCost(3.0, 3.0, 0.0, true);
+    te::HorizonCost zero_cost;
+    const std::optional<te::HoldingHorizon> day = te::MakeHoldingHorizon(86400);
+    te::FillCostBreakEven(row, 100, -6, expiry, free, *day, zero_cost);
+    CHECK(Near(*zero_cost.break_even_rv_with_costs, *row.break_even_rv, 1e-12));
+    CHECK(Near(*zero_cost.break_even_rv_effective_with_costs, *row.break_even_rv_effective, 1e-12));
+    CHECK(Near(*zero_cost.break_even_rv_cost_premium, 0.0, 1e-12));
+    CHECK(Near(*zero_cost.break_even_rv_effective_cost_premium, 0.0, 1e-12));
+
+    te::HorizonCost wider;
+    const te::TradeCost wide = te::MakeTradeCost(2.0, 4.0, 0.01, true);
+    te::FillCostBreakEven(row, 100, -6, expiry, wide, *day, wider);
+    CHECK(*wider.break_even_rv_with_costs > *horizons[3].break_even_rv_with_costs);
+    te::StrikeAnalytics richer = Priced(0.04, 0.025);
+    te::HorizonCost richer_cost;
+    te::FillCostBreakEven(richer, 100, -6, expiry, priced, *day, richer_cost);
+    CHECK(*richer_cost.break_even_rv_with_costs < *horizons[3].break_even_rv_with_costs);
+
+    te::StrikeAnalytics scaled;
+    scaled.gamma = 0.02 * 7;
+    scaled.gamma_effective = 0.025 * 7;
+    CHECK(te::FillGammaScores(scaled, 100, -6 * 7, 1e-8, true));
+    te::HorizonCost scaled_cost;
+    const te::TradeCost scaled_fee = te::MakeTradeCost(2.90 * 7, 3.10 * 7, 0.01 * 7, true);
+    te::FillCostBreakEven(scaled, 100, -6 * 7, expiry, scaled_fee, *day, scaled_cost);
+    CHECK(Near(*scaled_cost.break_even_rv_with_costs, *horizons[3].break_even_rv_with_costs, 1e-9));
+
+    CHECK(!te::MakeHoldingHorizon(0));
+    CHECK(!te::MakeHoldingHorizon(-1));
+    te::HorizonCost past;
+    te::FillCostBreakEven(row, 100, -6, 1.0 / 365.0, priced, *te::MakeHoldingHorizon(2.0 * 86400), past);
+    CHECK(!past.break_even_rv_with_costs);
+
+    te::StrikeAnalytics negative = Priced(0.02, -0.01);
+    te::HorizonCost negative_cost;
+    te::FillCostBreakEven(negative, 100, -6, expiry, priced, *day, negative_cost);
+    CHECK(negative_cost.break_even_rv_with_costs);
+    CHECK(!negative_cost.break_even_rv_effective_with_costs);
+
+    te::StrikeAnalytics chain[3] = {Priced(0.015, 0.018), Priced(0.025, 0.028), Priced(0.018, 0.012)};
+    chain[0].strike = 90;
+    chain[1].strike = 100;
+    chain[2].strike = 110;
+    te::HorizonCost ranked[3];
+    for (int i = 0; i < 3; ++i) {
+        te::FillCostBreakEven(chain[i], 100, i == 1 ? -8 : (i == 0 ? -6 : -5), expiry, priced, *day, ranked[i]);
+    }
+    const std::vector<double> order = te::RankCostBreakEven(chain, ranked, te::GammaRankKind::Classic);
+    CHECK(order.size() == 3);
+    auto rv_of = [&](double strike) {
+        for (int i = 0; i < 3; ++i) {
+            if (chain[i].strike == strike) {
+                return *ranked[i].break_even_rv_with_costs;
+            }
+        }
+        return 0.0;
+    };
+    CHECK(rv_of(order[0]) <= rv_of(order[1]));
+    CHECK(rv_of(order[1]) <= rv_of(order[2]));
+}
+
 void TestRejectedAndTies() {
     te::StrikeAnalytics row;
     row.gamma = 0.015;
@@ -214,6 +326,7 @@ int main() {
     TestRanking();
     TestBlack76Identity();
     TestBreakEven();
+    TestTradeCost();
     TestRejectedAndTies();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";

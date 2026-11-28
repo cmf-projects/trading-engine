@@ -140,6 +140,10 @@ add_executable(kalman_bench tests/kalman_bench.cc)
 target_link_libraries(kalman_bench PRIVATE te_strategy)
 target_compile_options(kalman_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
 
+add_executable(gamma_cost_bench tests/gamma_cost_bench.cc)
+target_link_libraries(gamma_cost_bench PRIVATE te_strategy)
+target_compile_options(gamma_cost_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
+
 add_executable(gamma_score_test tests/gamma_score_test.cc)
 target_link_libraries(gamma_score_test PRIVATE te_strategy)
 target_compile_options(gamma_score_test PRIVATE -Wall -Wextra -Wpedantic)
