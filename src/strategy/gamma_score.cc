@@ -23,6 +23,17 @@ namespace {
     return score;
 }
 
+[[nodiscard]] std::optional<double> BreakEven(const std::optional<double>& score) {
+    if (!score || !std::isfinite(*score) || !(*score > 0.0)) {
+        return std::nullopt;
+    }
+    const double rv = std::sqrt(2.0 / *score);
+    if (!std::isfinite(rv) || !(rv > 0.0)) {
+        return std::nullopt;
+    }
+    return rv;
+}
+
 }  // namespace
 
 bool FillGammaScores(StrikeAnalytics& row, double forward, double theta, double theta_abs_min,
@@ -33,6 +44,8 @@ bool FillGammaScores(StrikeAnalytics& row, double forward, double theta, double 
     } else {
         row.gamma_effective_score = std::nullopt;
     }
+    row.break_even_rv = BreakEven(row.gamma_score);
+    row.break_even_rv_effective = BreakEven(row.gamma_effective_score);
     return row.gamma_score.has_value();
 }
 
@@ -57,6 +70,37 @@ std::vector<double> RankLongGamma(std::span<const StrikeAnalytics> rows, GammaRa
     std::stable_sort(kept.begin(), kept.end(), [](const Item& a, const Item& b) {
         if (a.score != b.score) {
             return a.score > b.score;
+        }
+        return a.index < b.index;
+    });
+    std::vector<double> order;
+    order.reserve(kept.size());
+    for (const Item& item : kept) {
+        order.push_back(item.strike);
+    }
+    return order;
+}
+
+std::vector<double> RankBreakEven(std::span<const StrikeAnalytics> rows, GammaRankKind kind) {
+    struct Item {
+        std::size_t index = 0;
+        double strike = 0;
+        double rv = 0;
+    };
+    std::vector<Item> kept;
+    kept.reserve(rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const StrikeAnalytics& row = rows[i];
+        const std::optional<double> rv =
+            kind == GammaRankKind::Classic ? row.break_even_rv : row.break_even_rv_effective;
+        if (!rv || !std::isfinite(*rv)) {
+            continue;
+        }
+        kept.push_back(Item{i, row.strike, *rv});
+    }
+    std::stable_sort(kept.begin(), kept.end(), [](const Item& a, const Item& b) {
+        if (a.rv != b.rv) {
+            return a.rv < b.rv;
         }
         return a.index < b.index;
     });
