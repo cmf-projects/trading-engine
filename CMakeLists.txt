@@ -81,7 +81,8 @@ add_library(te_strategy
   src/strategy/gamma_score.cc
   src/strategy/hedge_cost.cc
   src/strategy/break_even.cc
-  src/strategy/dynamic_hedge.cc)
+  src/strategy/dynamic_hedge.cc
+  src/strategy/discrete_hedge.cc)
 target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
 if(NOT Eigen3_FOUND)
@@ -175,6 +176,14 @@ add_executable(dynamic_hedge_bench tests/dynamic_hedge_bench.cc)
 target_link_libraries(dynamic_hedge_bench PRIVATE te_strategy)
 target_compile_options(dynamic_hedge_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
 
+add_executable(discrete_hedge_test tests/discrete_hedge_test.cc)
+target_link_libraries(discrete_hedge_test PRIVATE te_strategy)
+target_compile_options(discrete_hedge_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(discrete_hedge_bench tests/discrete_hedge_bench.cc)
+target_link_libraries(discrete_hedge_bench PRIVATE te_strategy)
+target_compile_options(discrete_hedge_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
+
 add_executable(effective_greeks_test tests/effective_greeks_test.cc)
 target_link_libraries(effective_greeks_test PRIVATE te_strategy)
 target_compile_options(effective_greeks_test PRIVATE -Wall -Wextra -Wpedantic)
@@ -217,5 +226,6 @@ add_test(NAME gamma_score COMMAND gamma_score_test)
 add_test(NAME hedge_cost COMMAND hedge_cost_test)
 add_test(NAME break_even COMMAND break_even_test)
 add_test(NAME dynamic_hedge COMMAND dynamic_hedge_test)
+add_test(NAME discrete_hedge COMMAND discrete_hedge_test)
 add_test(NAME book COMMAND book_test)
 add_test(NAME bus COMMAND bus_test)
