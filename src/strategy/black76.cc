@@ -115,6 +115,28 @@ Black76Greeks PriceGreeks(OptionRight right, const Black76& spec) {
     return g;
 }
 
+bool ApplyStickyMoneyness(Black76Greeks& g, double forward, double iv_dk, double iv_d2k) {
+    if (!(forward > 0.0) || !std::isfinite(forward) || !std::isfinite(iv_dk) || !std::isfinite(iv_d2k) ||
+        !std::isfinite(g.delta) || !std::isfinite(g.gamma) || !std::isfinite(g.vega) ||
+        !std::isfinite(g.vanna) || !std::isfinite(g.volga)) {
+        return false;
+    }
+    const double div_df = -iv_dk / forward;
+    const double d2iv_df2 = (iv_d2k + iv_dk) / (forward * forward);
+    const double delta_effective = g.delta + g.vega * div_df;
+    const double gamma_effective =
+        g.gamma + 2.0 * g.vanna * div_df + g.volga * div_df * div_df + g.vega * d2iv_df2;
+    if (!std::isfinite(div_df) || !std::isfinite(d2iv_df2) || !std::isfinite(delta_effective) ||
+        !std::isfinite(gamma_effective)) {
+        return false;
+    }
+    g.div_df = div_df;
+    g.d2iv_df2 = d2iv_df2;
+    g.delta_effective = delta_effective;
+    g.gamma_effective = gamma_effective;
+    return true;
+}
+
 std::optional<double> ImpliedVol(OptionRight right, double forward, double strike, double expiry,
                                  double price, double discount) {
     if (!(forward > 0) || !(strike > 0) || !(expiry > 0) || !(discount > 0) || !(price >= 0)) {

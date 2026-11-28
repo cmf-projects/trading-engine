@@ -31,9 +31,20 @@ struct Black76Greeks {
     double theta = 0;
     double vanna = 0;
     double volga = 0;
+    // Sticky-moneyness greeks. Standard delta and gamma stay as they are.
+    // Vega, vanna and volga are per unit of absolute IV, not per vol point.
+    double delta_effective = 0;
+    double gamma_effective = 0;
+    double div_df = 0;
+    double d2iv_df2 = 0;
 };
 
 [[nodiscard]] Black76Greeks PriceGreeks(OptionRight right, const Black76& spec);
+
+// Fills the sticky-moneyness fields from smile derivatives dk and d2k.
+// iv' and iv'' are with respect to log-moneyness. False leaves g unchanged.
+[[nodiscard]] bool ApplyStickyMoneyness(Black76Greeks& g, double forward, double iv_dk,
+                                        double iv_d2k);
 
 // Market price is the premium, already multiplied by discount. Empty when no
 // non-negative volatility reproduces it (below intrinsic, or above the wing).

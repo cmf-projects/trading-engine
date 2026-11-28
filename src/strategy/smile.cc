@@ -165,6 +165,32 @@ std::optional<double> CubicSplineSmile::ivDerivative(double k) const {
     return at->first / (2.0 * expiry_ * s);
 }
 
+std::optional<Black76Greeks> GreeksOnSmile(OptionRight right, double forward, double strike,
+                                               double expiry, double discount, const VolSmile& smile) {
+    if (!FinitePositive(forward) || !FinitePositive(strike) || !FinitePositive(expiry) ||
+        !(discount > 0.0) || !std::isfinite(discount)) {
+        return std::nullopt;
+    }
+    const double k = std::log(strike / forward);
+    const std::optional<double> iv = smile.iv(k);
+    const std::optional<double> iv_dk = smile.ivDerivative(k);
+    const std::optional<double> iv_d2k = smile.ivSecondDerivative(k);
+    if (!iv || !iv_dk || !iv_d2k || !FinitePositive(*iv)) {
+        return std::nullopt;
+    }
+    Black76 spec;
+    spec.forward = forward;
+    spec.strike = strike;
+    spec.vol = *iv;
+    spec.expiry = expiry;
+    spec.discount = discount;
+    Black76Greeks greeks = PriceGreeks(right, spec);
+    if (!ApplyStickyMoneyness(greeks, forward, *iv_dk, *iv_d2k)) {
+        return std::nullopt;
+    }
+    return greeks;
+}
+
 std::optional<double> CubicSplineSmile::ivSecondDerivative(double k) const {
     const std::optional<Eval> at = At(k);
     if (!at || !(at->value > 0.0) || !(expiry_ > 0.0)) {

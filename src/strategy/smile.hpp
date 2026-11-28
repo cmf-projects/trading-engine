@@ -5,6 +5,8 @@
 // SVI model can replace it without changing callers. P is accepted and ignored
 // by the spline; a weighted SVI fit may use it later.
 
+#include "strategy/black76.hpp"
+
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -37,6 +39,13 @@ public:
     [[nodiscard]] virtual std::optional<double> ivDerivative(double k) const = 0;
     [[nodiscard]] virtual std::optional<double> ivSecondDerivative(double k) const = 0;
 };
+
+// Black-76 greeks at the smile IV, plus sticky-moneyness effective delta and
+// gamma. Empty when the smile has no quote at ln(K/F) or the inputs are not
+// usable. Standard delta and gamma are left beside the effective ones.
+[[nodiscard]] std::optional<Black76Greeks> GreeksOnSmile(OptionRight right, double forward,
+                                                         double strike, double expiry, double discount,
+                                                         const VolSmile& smile);
 
 // Natural cubic spline. No extrapolation past the outer strikes. IV is empty
 // when total variance is not strictly positive.
