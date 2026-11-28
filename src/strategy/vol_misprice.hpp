@@ -19,13 +19,11 @@
 // and are not stored. This variance is a heuristic until it is fit on history.
 //
 // Process noise Q is the full symmetric matrix on those same strikes:
-//   Q_ij = q^2 exp(-(k_i - k_j)^2 / (2 l^2)),  k = ln(K / F).
-// q is the standard deviation of an IV change per filter step. l is four
-// neighbouring steps of the strike grid, measured in log-moneyness. Closer
-// strikes move together. Q is per step, not per unit time: asynchronous
-// quotes would scale it by the elapsed time. q is per second and Q already
-// contains the fixed step dt. predict() adds that Q once and does not scale
-// it again. q and l are provisional.
+//   Q_ij = q^2 * dt * exp(-(k_i - k_j)^2 / (2 l^2)),  k = ln(K / F).
+// q is the IV standard deviation per second. l is four neighbouring steps of
+// the strike grid, measured in log-moneyness. Closer strikes move together.
+// dt is folded into Q once. predict() adds that Q and does not scale it again.
+// correct() then applies each new mid IV on its own. q and l are provisional.
 //
 // The filter state x starts as those strikes' mid IVs. P starts as R, so the
 // initial errors are independent. The transition is the identity: without an
@@ -137,6 +135,10 @@ public:
     // Random-walk prediction. x stays. P += Q. No market observation is read.
     void predict();
 
+    // Scalar correction of strike i by one mid IV. r is R_ii. Neighbours move
+    // only through the covariance column. Invalid input leaves x and P as they are.
+    void correct(std::size_t index, double iv, double r);
+
     // True when the last OnTick updated the filter from a two-sided book.
     [[nodiscard]] bool quoted() const noexcept { return quoted_; }
 
@@ -148,6 +150,10 @@ private:
 
     // Strikes currently inside state_x. A change rebuilds x and P.
     std::vector<double> state_strikes_;
+    // Saved covariance column and Kalman gain. Sized with the state so
+    // correct() does not allocate.
+    std::vector<double> kalman_col_;
+    std::vector<double> kalman_gain_;
 
     bool quoted_ = false;
     bool has_mid_ = false;

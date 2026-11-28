@@ -2,9 +2,12 @@
 
 #include "book/book.hpp"
 
+#include <Eigen/Dense>
+
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 
 namespace {
 
@@ -576,6 +579,94 @@ void TestPredict() {
     }
 }
 
+void TestCorrect() {
+    te::VolMisprice strategy;
+    strategy.state_x = {0.25, 0.30};
+    strategy.state_p = {0.0004, 0.0001, 0.0001, 0.0002};
+    strategy.correct(0, 0.27, 0.0001);
+    CHECK(Near(strategy.state_x[0], 0.266, 1e-12));
+    CHECK(Near(strategy.state_x[1], 0.304, 1e-12));
+    CHECK(Near(strategy.state_p[0], 0.00008, 1e-12));
+    CHECK(Near(strategy.state_p[1], 0.00002, 1e-12));
+    CHECK(Near(strategy.state_p[2], 0.00002, 1e-12));
+    CHECK(Near(strategy.state_p[3], 0.00018, 1e-12));
+    CHECK(IsPsd(strategy.state_p, 2));
+
+    te::VolMisprice apart;
+    apart.state_x = {0.25, 0.30};
+    apart.state_p = {0.0004, 0.0, 0.0, 0.0002};
+    apart.correct(0, 0.27, 0.0001);
+    CHECK(Near(apart.state_x[0], 0.266, 1e-12));
+    CHECK(apart.state_x[1] == 0.30);
+    CHECK(Near(apart.state_p[0], 0.00008, 1e-12));
+    CHECK(apart.state_p[1] == 0.0);
+    CHECK(apart.state_p[2] == 0.0);
+    CHECK(apart.state_p[3] == 0.0002);
+
+    te::VolMisprice flat;
+    flat.state_x = {0.25, 0.30};
+    flat.state_p = {0.0004, 0.0001, 0.0001, 0.0002};
+    const std::vector<double> diag_before = {flat.state_p[0], flat.state_p[3]};
+    flat.correct(0, 0.25, 0.0001);
+    CHECK(flat.state_x[0] == 0.25);
+    CHECK(flat.state_x[1] == 0.30);
+    CHECK(Near(flat.state_p[0], 0.00008, 1e-12));
+    CHECK(Near(flat.state_p[1], 0.00002, 1e-12));
+    CHECK(Near(flat.state_p[3], 0.00018, 1e-12));
+    CHECK(flat.state_p[0] <= diag_before[0]);
+    CHECK(flat.state_p[3] <= diag_before[1]);
+
+    te::VolMisprice loose = strategy;
+    loose.state_x = {0.25, 0.30};
+    loose.state_p = {0.0004, 0.0001, 0.0001, 0.0002};
+    loose.correct(0, 0.27, 0.01);
+    CHECK(std::abs(loose.state_x[0] - 0.25) < std::abs(0.266 - 0.25));
+
+    te::VolMisprice junk;
+    junk.state_x = {0.25, 0.30};
+    junk.state_p = {0.0004, 0.0001, 0.0001, 0.0002};
+    const auto x_before = junk.state_x;
+    const auto p_before = junk.state_p;
+    junk.correct(2, 0.27, 0.0001);
+    junk.correct(0, std::numeric_limits<double>::quiet_NaN(), 0.0001);
+    junk.correct(0, 0.0, 0.0001);
+    junk.correct(0, -0.1, 0.0001);
+    junk.correct(0, 0.27, 0.0);
+    junk.correct(0, 0.27, -0.0001);
+    CHECK(junk.state_x == x_before);
+    CHECK(junk.state_p == p_before);
+    junk.state_p[0] = -0.001;
+    const auto bad_x = junk.state_x;
+    const auto bad_p = junk.state_p;
+    junk.correct(0, 0.27, 0.0001);
+    CHECK(junk.state_x == bad_x);
+    CHECK(junk.state_p == bad_p);
+
+    te::VolMisprice serial;
+    serial.state_x = {0.20, 0.25, 0.30};
+    serial.state_p = {0.0004, 0.00005, 0.00002, 0.00005, 0.0003, 0.00004, 0.00002, 0.00004, 0.0002};
+    const std::vector<double> obs = {0.22, 0.24, 0.33};
+    const std::vector<double> noise = {0.0001, 0.0002, 0.00015};
+    Eigen::Vector3d x = Eigen::Map<Eigen::Vector3d>(serial.state_x.data());
+    Eigen::Matrix3d cov = Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(serial.state_p.data());
+    Eigen::Vector3d z(obs[0], obs[1], obs[2]);
+    Eigen::Matrix3d meas = Eigen::Matrix3d::Zero();
+    meas.diagonal() << noise[0], noise[1], noise[2];
+    const Eigen::Matrix3d gain = cov * (cov + meas).inverse();
+    const Eigen::Vector3d batch_x = x + gain * (z - x);
+    Eigen::Matrix3d batch_p = (Eigen::Matrix3d::Identity() - gain) * cov;
+    batch_p = 0.5 * (batch_p + batch_p.transpose());
+    for (std::size_t i = 0; i < obs.size(); ++i) {
+        serial.correct(i, obs[i], noise[i]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        CHECK(Near(serial.state_x[static_cast<std::size_t>(i)], batch_x(i), 1e-9));
+        for (int j = 0; j < 3; ++j) {
+            CHECK(Near(serial.state_p[static_cast<std::size_t>(i * 3 + j)], batch_p(i, j), 1e-9));
+        }
+    }
+}
+
 void TestMissingBookKeepsPosition() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
@@ -608,6 +699,7 @@ int main() {
     TestProcessNoise();
     TestFilterInit();
     TestPredict();
+    TestCorrect();
     TestMissingBookKeepsPosition();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";

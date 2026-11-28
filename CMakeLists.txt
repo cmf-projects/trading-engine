@@ -14,6 +14,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 find_package(Threads REQUIRED)
+find_package(Eigen3 3.4 QUIET NO_MODULE)
 
 include(FetchContent)
 
@@ -78,7 +79,17 @@ add_library(te_strategy
   src/strategy/vol_misprice.cc)
 target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(te_strategy PUBLIC te_book)
+if(NOT Eigen3_FOUND)
+  FetchContent_Declare(eigen
+    GIT_REPOSITORY https://gitlab.com/libeigen/eigen.git
+    GIT_TAG        3.4.0
+    GIT_SHALLOW    TRUE)
+  set(EIGEN_BUILD_DOC OFF CACHE BOOL "" FORCE)
+  set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  set(EIGEN_BUILD_PKGCONFIG OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(eigen)
+endif()
+target_link_libraries(te_strategy PUBLIC te_book Eigen3::Eigen)
 
 # IOC sizing from strategy targets and fill/cancel accounting.
 add_library(te_consumer
@@ -122,6 +133,10 @@ target_compile_options(chain_test PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(orders_test tests/orders_test.cc)
 target_link_libraries(orders_test PRIVATE te_consumer)
 target_compile_options(orders_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(kalman_bench tests/kalman_bench.cc)
+target_link_libraries(kalman_bench PRIVATE te_strategy)
+target_compile_options(kalman_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
 
 add_executable(vol_misprice_test tests/vol_misprice_test.cc)
 target_link_libraries(vol_misprice_test PRIVATE te_strategy)

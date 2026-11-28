@@ -2,6 +2,8 @@
 
 #include "book/book.hpp"
 
+#include <Eigen/Dense>
+
 #include <algorithm>
 #include <cmath>
 #include <optional>
@@ -179,12 +181,56 @@ void VolMisprice::FillProcessNoise(const ExpiryNode* node, double forward) {
 }
 
 void VolMisprice::predict() {
-    const std::size_t n = state_x.size();
-    if (n == 0 || state_p.size() != n * n || obs_q.size() != n * n) {
+    const Eigen::Index n = static_cast<Eigen::Index>(state_x.size());
+    if (n <= 0 || state_p.size() != static_cast<std::size_t>(n * n) ||
+        obs_q.size() != static_cast<std::size_t>(n * n)) {
         return;
     }
-    for (std::size_t i = 0; i < state_p.size(); ++i) {
-        state_p[i] += obs_q[i];
+    using RowMajor = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+    Eigen::Map<RowMajor> cov(state_p.data(), n, n);
+    Eigen::Map<const RowMajor> process(obs_q.data(), n, n);
+    cov.noalias() += process;
+}
+
+void VolMisprice::correct(std::size_t index, double iv, double r) {
+    const Eigen::Index n = static_cast<Eigen::Index>(state_x.size());
+    if (n <= 0 || state_p.size() != static_cast<std::size_t>(n * n)) {
+        return;
+    }
+    if (index >= static_cast<std::size_t>(n)) {
+        return;
+    }
+    if (!std::isfinite(iv) || !(iv > 0.0) || !std::isfinite(r) || !(r > 0.0)) {
+        return;
+    }
+    if (kalman_col_.size() != static_cast<std::size_t>(n)) {
+        kalman_col_.resize(static_cast<std::size_t>(n));
+        kalman_gain_.resize(static_cast<std::size_t>(n));
+    }
+    using RowMajor = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+    Eigen::Map<Eigen::VectorXd> state(state_x.data(), n);
+    Eigen::Map<RowMajor> cov(state_p.data(), n, n);
+    Eigen::Map<Eigen::VectorXd> column(kalman_col_.data(), n);
+    Eigen::Map<Eigen::VectorXd> gain(kalman_gain_.data(), n);
+    const Eigen::Index i = static_cast<Eigen::Index>(index);
+    column = cov.col(i);
+    const double innovation = iv - state(i);
+    const double variance = column(i) + r;
+    if (!(variance > 0.0) || !std::isfinite(variance)) {
+        return;
+    }
+    gain = column / variance;
+    state.noalias() += gain * innovation;
+    const double inv_s = 1.0 / variance;
+    for (Eigen::Index row = 0; row < n; ++row) {
+        const double left = column(row);
+        for (Eigen::Index col = row; col < n; ++col) {
+            const double delta = left * column(col) * inv_s;
+            cov(row, col) -= delta;
+            if (row != col) {
+                cov(col, row) -= delta;
+            }
+        }
     }
 }
 
@@ -249,6 +295,8 @@ void VolMisprice::InitFilter() {
     for (std::size_t i = 0; i < n && i < obs_r.size(); ++i) {
         state_p[i * n + i] = obs_r[i];
     }
+    kalman_col_.assign(n, 0.0);
+    kalman_gain_.assign(n, 0.0);
 }
 
 void VolMisprice::Reset() {
@@ -262,6 +310,8 @@ void VolMisprice::Reset() {
     state_x.clear();
     state_p.clear();
     state_strikes_.clear();
+    kalman_col_.clear();
+    kalman_gain_.clear();
     has_mid_ = false;
     last_mid_ = 0.0;
     last_bar_ns_ = 0;
@@ -324,6 +374,8 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         state_x.clear();
         state_p.clear();
         state_strikes_.clear();
+        kalman_col_.clear();
+        kalman_gain_.clear();
     }
     const std::optional<Touch> option = Best(quote.option, quote.option_tick);
     if (!future || !option || !(fair_vol > 0.0)) {
