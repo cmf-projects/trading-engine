@@ -76,7 +76,8 @@ target_link_libraries(te_book PUBLIC cmf_wire te_log)
 add_library(te_strategy
   src/strategy/black76.cc
   src/strategy/filter.cc
-  src/strategy/vol_misprice.cc)
+  src/strategy/vol_misprice.cc
+  src/strategy/smile.cc)
 target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
 if(NOT Eigen3_FOUND)
@@ -138,6 +139,14 @@ add_executable(kalman_bench tests/kalman_bench.cc)
 target_link_libraries(kalman_bench PRIVATE te_strategy)
 target_compile_options(kalman_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
 
+add_executable(smile_test tests/smile_test.cc)
+target_link_libraries(smile_test PRIVATE te_strategy)
+target_compile_options(smile_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(smile_bench tests/smile_bench.cc)
+target_link_libraries(smile_bench PRIVATE te_strategy)
+target_compile_options(smile_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
+
 add_executable(vol_misprice_test tests/vol_misprice_test.cc)
 target_link_libraries(vol_misprice_test PRIVATE te_strategy)
 target_compile_options(vol_misprice_test PRIVATE -Wall -Wextra -Wpedantic)
@@ -158,5 +167,6 @@ add_test(NAME vol_filter COMMAND vol_filter_test)
 add_test(NAME chain COMMAND chain_test)
 add_test(NAME orders COMMAND orders_test)
 add_test(NAME vol_misprice COMMAND vol_misprice_test)
+add_test(NAME smile COMMAND smile_test)
 add_test(NAME book COMMAND book_test)
 add_test(NAME bus COMMAND bus_test)
