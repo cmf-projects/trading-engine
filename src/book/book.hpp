@@ -4,9 +4,13 @@
 // The venue sends absolute quantities. qty 0 removes a price.
 // Bids stay best-first (highest price). Asks stay best-first (lowest price).
 
+#include "book/chain.hpp"
 #include "transport/bus_messages.hpp"
 
+#include <cmath>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -17,6 +21,25 @@ struct Level {
     std::uint64_t qty = 0;
 };
 
+// price = (whole * ticks_per_unit + frac) * tick_size.
+// ticks_per_unit is 1/tick_size and must land on an integer.
+// Empty when the tick does not divide 1.
+[[nodiscard]] inline std::optional<double> PriceToDouble(transport::BusPrice price, double tick_size) noexcept {
+    if (!(tick_size > 0.0) || !std::isfinite(tick_size)) {
+        return std::nullopt;
+    }
+    const auto ticks_per_unit = static_cast<long long>(std::llround(1.0 / tick_size));
+    if (ticks_per_unit <= 0) {
+        return std::nullopt;
+    }
+    const double unit = static_cast<double>(ticks_per_unit) * tick_size;
+    if (std::abs(unit - 1.0) > 1e-9) {
+        return std::nullopt;
+    }
+    const long long ticks = price.whole * ticks_per_unit + price.frac;
+    return static_cast<double>(ticks) * tick_size;
+}
+
 struct Book {
     std::string component_id;
     std::vector<Level> bids;
@@ -26,11 +49,25 @@ struct Book {
 struct SlotBooks {
     std::uint32_t slot_id = 0;
     std::vector<Book> books;
+    // After Prepare, the book vector does not grow. Chain pointers stay valid.
+    bool prepared = false;
+    Chain chain;
 };
 
 class Books {
 public:
+    // Creates one empty book per component. Later Apply updates those books
+    // and does not append, so pointers into them stay valid.
+    void Prepare(std::uint32_t slot_id, std::span<const std::string> component_ids);
+
+    // Groups the prepared books of this slot. Call once after Prepare.
+    void Bind(std::uint32_t slot_id, std::span<const LegDesc> legs);
+    // Removes one book. The chain is stale until the next Bind.
+    bool Drop(std::uint32_t slot_id, const std::string& component_id);
+
     void Apply(const transport::BusTick& tick);
+
+    [[nodiscard]] const Chain* chain(std::uint32_t slot_id) const;
 
     [[nodiscard]] const std::vector<SlotBooks>& slots() const noexcept { return slots_; }
 
@@ -39,5 +76,8 @@ public:
 private:
     std::vector<SlotBooks> slots_;
 };
+
+// Prepared books of the slot. Pointers address those shells.
+[[nodiscard]] Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDesc> legs);
 
 }  // namespace te

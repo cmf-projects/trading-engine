@@ -105,6 +105,28 @@ void TestSlotDiffDoesNotLeak() {
     CHECK(b->bids[0].qty == 5);
 }
 
+void TestPrepareKeepsBookAddress() {
+    te::Books books;
+    const std::string ids[] = {"SPOT", "FUT"};
+    books.Prepare(1, ids);
+    const te::Book* spot = books.Find(1, "SPOT");
+    CHECK(spot != nullptr);
+
+    transport::BusTick tick;
+    tick.slots.push_back(transport::BusSlotTick{
+        .slot_id = 1,
+        .n_books = 2,
+        .books = {Keyframe("SPOT", {Lvl(10, 1)}, {Lvl(11, 1)}),
+                  Keyframe("OTHER", {Lvl(1, 1)}, {Lvl(2, 1)})},
+        .trades = {},
+    });
+    books.Apply(tick);
+    CHECK(books.Find(1, "SPOT") == spot);
+    CHECK(spot->bids.size() == 1);
+    CHECK(books.Find(1, "OTHER") == nullptr);
+    CHECK(books.Find(1, "FUT") != nullptr);
+}
+
 void TestIgnoresStoragePastLivePrefix() {
     transport::BusTick tick;
     tick.n_books = 0;
@@ -123,6 +145,7 @@ int main() {
     TestKeyframeSortsBestFirst();
     TestDiffUpdatesAndRemoves();
     TestSlotDiffDoesNotLeak();
+    TestPrepareKeepsBookAddress();
     TestIgnoresStoragePastLivePrefix();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";

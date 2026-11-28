@@ -1,0 +1,38 @@
+#pragma once
+
+// One strategy per slot. On each tick the slot passes the chain built from
+// the flat books (spot, then expiries, each with one future and its strikes)
+// and the position already held. The strategy returns the position it wants.
+// The future target is the delta hedge of the option already held.
+// A future has no vanna and no volga, so those stay on the option.
+
+#include "book/chain.hpp"
+
+#include <cstdint>
+
+namespace te {
+
+struct Position {
+    int option = 0;
+    double future = 0;
+};
+
+struct Target {
+    int option = 0;
+    double future = 0;
+};
+
+struct Market {
+    Chain chain;
+    // Venue clock of this tick. Realized vol samples the futures mid on it.
+    std::uint64_t time_ns = 0;
+};
+
+class Strategy {
+public:
+    virtual ~Strategy() = default;
+
+    [[nodiscard]] virtual Target OnTick(const Market& market, Position position) = 0;
+};
+
+}  // namespace te

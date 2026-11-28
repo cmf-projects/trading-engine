@@ -1,6 +1,6 @@
 #include "config/config.hpp"
 #include "control/conn.hpp"
-#include "consumer/run.hpp"
+#include "app/run.hpp"
 #include "log/log.hpp"
 
 #include <cstdlib>

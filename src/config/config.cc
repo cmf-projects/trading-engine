@@ -82,6 +82,8 @@ Config LoadConfig(const std::string& path) {
         throw std::runtime_error("toml: population_id must match [A-Za-z0-9_-]+");
     }
     cfg.dataset = OptionalString(table, "dataset", cfg.dataset);
+    cfg.fut_dataset = OptionalString(table, "fut_dataset", cfg.fut_dataset);
+    cfg.opt_dataset = OptionalString(table, "opt_dataset", cfg.opt_dataset);
     cfg.class_code = OptionalString(table, "class_code", cfg.class_code);
     cfg.sec_code = OptionalString(table, "sec_code", cfg.sec_code);
     cfg.tick_size = OptionalString(table, "tick_size", cfg.tick_size);

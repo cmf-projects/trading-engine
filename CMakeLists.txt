@@ -5,7 +5,7 @@ project(trading-engine
   DESCRIPTION "Trading engine control client for the population venue"
   LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -66,20 +66,37 @@ target_compile_options(te_config PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_config PUBLIC tomlplusplus::tomlplusplus)
 
 add_library(te_book
-  src/book/book.cc)
+  src/book/book.cc
+  src/book/chain.cc)
 target_include_directories(te_book PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_book PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(te_book PUBLIC cmf_wire)
+target_link_libraries(te_book PUBLIC cmf_wire te_log)
 
-# Market data consumer: read the tape and fold it into the book.
+add_library(te_strategy
+  src/strategy/black76.cc
+  src/strategy/filter.cc
+  src/strategy/vol_misprice.cc)
+target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(te_strategy PUBLIC te_book)
+
+# IOC sizing from strategy targets and fill/cancel accounting.
 add_library(te_consumer
-  src/consumer/run.cc)
+  src/consumer/orders.cc)
 target_include_directories(te_consumer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_consumer PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(te_consumer PUBLIC te_book te_control te_config te_log)
+target_link_libraries(te_consumer PUBLIC te_strategy te_book)
+
+# Feed session: validate/open population, drive ticks, place IOCs.
+add_library(te_app
+  src/app/open.cc
+  src/app/run.cc)
+target_include_directories(te_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(te_app PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(te_app PUBLIC te_consumer te_control te_config te_log)
 
 add_executable(listen cmd/listen/main.cc)
-target_link_libraries(listen PRIVATE te_consumer)
+target_link_libraries(listen PRIVATE te_app)
 target_compile_options(listen PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(control_test tests/control_test.cc)
@@ -89,6 +106,26 @@ target_compile_options(control_test PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(config_test tests/config_test.cc)
 target_link_libraries(config_test PRIVATE te_config)
 target_compile_options(config_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(black76_test tests/black76_test.cc)
+target_link_libraries(black76_test PRIVATE te_strategy)
+target_compile_options(black76_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(vol_filter_test tests/vol_filter_test.cc)
+target_link_libraries(vol_filter_test PRIVATE te_strategy)
+target_compile_options(vol_filter_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(chain_test tests/chain_test.cc)
+target_link_libraries(chain_test PRIVATE te_strategy)
+target_compile_options(chain_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(orders_test tests/orders_test.cc)
+target_link_libraries(orders_test PRIVATE te_consumer)
+target_compile_options(orders_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(vol_misprice_test tests/vol_misprice_test.cc)
+target_link_libraries(vol_misprice_test PRIVATE te_strategy)
+target_compile_options(vol_misprice_test PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(book_test tests/book_test.cc)
 target_link_libraries(book_test PRIVATE te_book)
@@ -101,5 +138,10 @@ target_compile_options(bus_test PRIVATE -Wall -Wextra -Wpedantic)
 enable_testing()
 add_test(NAME control COMMAND control_test)
 add_test(NAME config COMMAND config_test)
+add_test(NAME black76 COMMAND black76_test)
+add_test(NAME vol_filter COMMAND vol_filter_test)
+add_test(NAME chain COMMAND chain_test)
+add_test(NAME orders COMMAND orders_test)
+add_test(NAME vol_misprice COMMAND vol_misprice_test)
 add_test(NAME book COMMAND book_test)
 add_test(NAME bus COMMAND bus_test)

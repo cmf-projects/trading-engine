@@ -8,8 +8,11 @@ namespace te {
 struct Config {
     std::string uds_path;
     std::string population_id;
-    // Path the venue opens. Empty until a feed run needs it.
+    // Legacy single-dataset path; feed runs require fut_dataset + opt_dataset.
     std::string dataset;
+    // Future and option deliveries. Both required to open a feed.
+    std::string fut_dataset;
+    std::string opt_dataset;
     std::string class_code = "TQBR";
     std::string sec_code = "SBER";
     std::string tick_size = "0.01";

@@ -5,12 +5,12 @@ uds_path = "/tmp/cmf-population.sock"
 # Venue accepts [A-Za-z0-9_-] only. The id becomes part of the shm queue name.
 population_id = "te-1"
 
-# Opened by the venue process, so the path is relative to the venue's cwd
-# or absolute. One file is registered as SPOT, FUT and OPT.
-dataset = "testdata/population/smoke.jsonl"
-class_code = "TQBR"
-sec_code = "SBER"
-tick_size = "0.01"
+# Absolute so listen (any cwd) and venue can both open the deliveries.
+fut_dataset = "/home/alexander/Projects/backtest-engine/data-xeur/fut"
+opt_dataset = "/home/alexander/Projects/backtest-engine/data-xeur/opt"
+class_code = "XEUR"
+sec_code = "FCEU"
+tick_size = "0.0001"
 md_lag_ns = 60000000
 delta_ns = 30000000
 step_ns = 100000000

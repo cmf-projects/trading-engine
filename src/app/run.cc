@@ -1,0 +1,522 @@
+#include "app/run.hpp"
+
+#include "app/open.hpp"
+#include "consumer/orders.hpp"
+#include "log/hot_log.hpp"
+#include "log/log.hpp"
+#include "strategy/vol_misprice.hpp"
+#include "transport/bus_framing.hpp"
+#include "transport/shm_queue.hpp"
+#include "transport/spsc_bus.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <unordered_set>
+#include <expected>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace te {
+namespace {
+
+[[nodiscard]] bool Recv(transport::SpscBus& bus, transport::BusMsgType& type,
+                        std::vector<std::uint8_t>& payload, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const transport::BusRecvResult result = bus.TryRecv(type, payload);
+        if (result == transport::BusRecvResult::Message) {
+            return true;
+        }
+        if (result == transport::BusRecvResult::ProtocolError) {
+            return false;
+        }
+        bus.Wait(deadline);
+    }
+    return false;
+}
+
+[[nodiscard]] std::string Touch(const std::vector<Level>& levels) {
+    if (levels.empty()) {
+        return "-";
+    }
+    const Level& top = levels.front();
+    return std::to_string(top.price.whole) + "+" + std::to_string(top.price.frac) + "x" +
+           std::to_string(top.qty);
+}
+
+void LogBooks(std::uint64_t pop_ts, const Books& books, int trades) {
+    for (const SlotBooks& slot : books.slots()) {
+        for (const Book& book : slot.books) {
+            LOG_INFO("tick pop_ts={} slot={} {} bid={} ask={} levels={}/{} trades={}", pop_ts,
+                     slot.slot_id, book.component_id, Touch(book.bids), Touch(book.asks),
+                     book.bids.size(), book.asks.size(), trades);
+        }
+    }
+}
+
+[[nodiscard]] int DaysFromCivil(int year, unsigned month, unsigned day) {
+    year -= month <= 2;
+    const int era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(year - era * 400);
+    const unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<int>(doe) - 719468;
+}
+
+[[nodiscard]] double YearFraction(int yyyymmdd, std::uint64_t now_ns) {
+    if (yyyymmdd <= 0) {
+        return 0;
+    }
+    const int year = yyyymmdd / 10000;
+    const unsigned month = static_cast<unsigned>((yyyymmdd / 100) % 100);
+    const unsigned day = static_cast<unsigned>(yyyymmdd % 100);
+    if (month < 1 || month > 12 || day < 1 || day > 31) {
+        return 0;
+    }
+    const double expiry_ns = static_cast<double>(DaysFromCivil(year, month, day)) * 86400.0 * 1e9;
+    return (expiry_ns - static_cast<double>(now_ns)) / (365.0 * 86400.0 * 1e9);
+}
+
+void Arm(VolMisprice& strategy, const Chain& chain) {
+    const ExpiryNode* node = nullptr;
+    if (strategy.expiry_date == 0) {
+        for (const ExpiryNode& expiry : chain.expiries) {
+            if (expiry.future != nullptr && !expiry.strikes.empty()) {
+                strategy.expiry_date = expiry.expiry;
+                break;
+            }
+        }
+    }
+    for (const ExpiryNode& expiry : chain.expiries) {
+        if (expiry.expiry == strategy.expiry_date) {
+            node = &expiry;
+            break;
+        }
+    }
+    if (node == nullptr || node->strikes.empty() || strategy.strike > 0.0) {
+        return;
+    }
+    strategy.strike = node->strikes.front().strike;
+    if (node->strikes.front().call == nullptr && node->strikes.front().put != nullptr) {
+        strategy.right = OptionRight::Put;
+    }
+}
+
+[[nodiscard]] int CountTrades(const transport::BusTick& tick) {
+    int n = 0;
+    for (const transport::BusSlotTick& slot : tick.slots) {
+        n += static_cast<int>(slot.trades.size());
+    }
+    return n;
+}
+
+constexpr auto kBusWait = std::chrono::milliseconds(60'000);
+
+template <typename T>
+using OkOr = std::expected<T, std::string>;
+using Status = OkOr<void>;
+
+[[nodiscard]] std::unexpected<std::string> Err(std::string message) {
+    LOG_ERROR("{}", message);
+    return std::unexpected(std::move(message));
+}
+
+struct FeedLink {
+    transport::ShmQueueMapping out_map;
+    transport::ShmQueueMapping in_map;
+    transport::SpscBus from_venue;
+    transport::SpscBus to_venue;
+    std::vector<std::uint8_t> encode_buf;
+    std::vector<std::uint8_t> payload;
+
+    FeedLink(transport::ShmQueueMapping out, transport::ShmQueueMapping in)
+        : out_map(std::move(out)),
+          in_map(std::move(in)),
+          from_venue(out_map.get()),
+          to_venue(in_map.get()) {
+        encode_buf.reserve(1024);
+        payload.reserve(4096);
+    }
+};
+
+[[nodiscard]] OkOr<FeedLink> AttachLink(const transport::CreateAck& ack) {
+    auto out_map = transport::AttachShmQueue(ack.out_queue);
+    auto in_map = transport::AttachShmQueue(ack.in_queue);
+    if (!out_map || !in_map) {
+        return Err("attach shm failed");
+    }
+    return FeedLink(std::move(*out_map), std::move(*in_map));
+}
+
+[[nodiscard]] OkOr<transport::BusOpen> OpenPopulation(FeedLink& link, const Config& cfg) {
+    transport::BusOpen opened = MakeOpen(cfg);
+    LOG_INFO("open components={}", opened.components.size());
+    transport::EncodeBusOpenInto(opened, link.encode_buf);
+    if (!link.to_venue.TrySend(transport::BusMsgType::Open, link.encode_buf)) {
+        return Err("Open send failed");
+    }
+    transport::BusMsgType type{};
+    if (!Recv(link.from_venue, type, link.payload, kBusWait) || type != transport::BusMsgType::OpenAck) {
+        return Err("expected OpenAck");
+    }
+    transport::BusOpenAck open_ack;
+    if (!transport::DecodeBusOpenAck(link.payload.data(), link.payload.size(), open_ack) ||
+        open_ack.status != transport::AckStatus::Ok) {
+        return Err("OpenAck error: " + open_ack.message);
+    }
+    return opened;
+}
+
+void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint64_t, LiveOrder>& live,
+                   Position& filled) {
+    for (const transport::BusSlotTick& slot : tick.slots) {
+        for (const transport::BusTrade& trade : slot.trades) {
+            const auto it = live.find(trade.client_order_id);
+            if (it == live.end()) {
+                continue;
+            }
+            if (trade.exec_type == transport::BusExecType::Fill) {
+                LOG_INFO("fill pop_ts={} id={} {} {} qty={} leaves={} px={}+{}", tick.pop_ts_ns,
+                         trade.client_order_id, trade.component_id,
+                         it->second.sign > 0 ? "buy" : "sell", trade.qty, trade.leaves, trade.price.whole,
+                         trade.price.frac);
+            }
+            ApplyOwnTrade(trade, it->second, filled);
+            if (it->second.leaves == 0) {
+                live.erase(it);
+            }
+        }
+    }
+}
+
+[[nodiscard]] Status SendOrders(FeedLink& link, const std::vector<TouchOrder>& intentions,
+                                std::unordered_map<std::uint64_t, LiveOrder>& live, std::uint64_t& next_id,
+                                FeedResult& result) {
+    if (intentions.empty()) {
+        return {};
+    }
+    transport::BusOrderBatch batch;
+    batch.orders.reserve(intentions.size());
+    for (const TouchOrder& intention : intentions) {
+        transport::BusOrder order;
+        order.slot_id = intention.slot_id;
+        order.client_order_id = next_id++;
+        order.component_id = intention.component_id;
+        order.side = intention.side;
+        order.price = intention.price;
+        order.qty = intention.qty;
+        order.tif = transport::BusTimeInForce::Ioc;
+        const int sign = intention.side == transport::BusSide::Buy ? 1 : -1;
+        live.emplace(order.client_order_id,
+                     LiveOrder{.option = intention.option, .sign = sign, .leaves = order.qty});
+        LOG_INFO("order id={} {} {} qty={} px={}+{}", order.client_order_id, order.component_id,
+                 sign > 0 ? "buy" : "sell", order.qty, order.price.whole, order.price.frac);
+        batch.orders.push_back(std::move(order));
+    }
+    transport::EncodeBusOrderBatchInto(batch, link.encode_buf);
+    if (!link.to_venue.TrySend(transport::BusMsgType::OrderBatch, link.encode_buf)) {
+        return Err("OrderBatch send failed");
+    }
+    transport::BusMsgType type{};
+    if (!Recv(link.from_venue, type, link.payload, kBusWait) || type != transport::BusMsgType::OrdersAck) {
+        return Err("expected OrdersAck");
+    }
+    transport::BusOrdersAck ack_orders;
+    if (!transport::DecodeBusOrdersAck(link.payload.data(), link.payload.size(), ack_orders) ||
+        ack_orders.status != transport::AckStatus::Ok) {
+        return Err("OrdersAck error: " + ack_orders.message);
+    }
+    result.orders += static_cast<int>(batch.orders.size());
+    return {};
+}
+
+[[nodiscard]] int ClockDay(std::uint64_t ns) {
+    const std::time_t sec = static_cast<std::time_t>(ns / 1000000000ULL);
+    std::tm tm{};
+    gmtime_r(&sec, &tm);
+    return (tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday;
+}
+
+// First time this component id is a real leg. Directory names and ids already
+// in `seen` are skipped. Returns true when a leg was added.
+[[nodiscard]] bool NoteInstrument(const std::string& id, double tick_size, std::vector<LegDesc>& legs,
+                                  std::unordered_set<std::string>& seen) {
+    if (id.empty() || id == "futures" || id == "options" || seen.contains(id)) {
+        return false;
+    }
+    std::optional<LegDesc> leg = DescribeEncoded(id, tick_size);
+    if (!leg) {
+        return false;
+    }
+    legs.push_back(std::move(*leg));
+    seen.insert(id);
+#if CMF_HOT_LOG
+    LOG_INFO("instrument arrive {}", id);
+#endif
+    return true;
+}
+
+[[nodiscard]] bool NoteArrivals(const transport::BusTick& tick, double tick_size, std::vector<LegDesc>& legs,
+                                std::unordered_set<std::string>& seen) {
+    bool changed = false;
+    const std::uint32_t n_shared = std::min(tick.n_books, static_cast<std::uint32_t>(tick.books.size()));
+    for (std::uint32_t i = 0; i < n_shared; ++i) {
+        changed = NoteInstrument(tick.books[i].component_id, tick_size, legs, seen) || changed;
+    }
+    for (const transport::BusSlotTick& slot : tick.slots) {
+        const std::uint32_t n_books = std::min(slot.n_books, static_cast<std::uint32_t>(slot.books.size()));
+        for (std::uint32_t i = 0; i < n_books; ++i) {
+            changed = NoteInstrument(slot.books[i].component_id, tick_size, legs, seen) || changed;
+        }
+    }
+    return changed;
+}
+
+[[nodiscard]] bool DropExpired(Books& books, std::vector<LegDesc>& legs, std::unordered_set<std::string>& seen,
+                               int day) {
+    bool changed = false;
+    for (auto it = legs.begin(); it != legs.end();) {
+        if (it->expiry <= 0 || day <= it->expiry) {
+            ++it;
+            continue;
+        }
+        for (const SlotBooks& slot : books.slots()) {
+            books.Drop(slot.slot_id, it->component_id);
+        }
+        seen.erase(it->component_id);
+#if CMF_HOT_LOG
+        LOG_INFO("instrument drop {}", it->component_id);
+#endif
+        it = legs.erase(it);
+        changed = true;
+    }
+    return changed;
+}
+
+void BindLegs(Books& books, VolMisprice& strategy, std::span<const LegDesc> legs) {
+    for (const SlotBooks& slot : books.slots()) {
+        books.Bind(slot.slot_id, legs);
+    }
+    if (strategy.strike != 0.0) {
+        return;
+    }
+    for (const SlotBooks& slot : books.slots()) {
+        Arm(strategy, slot.chain);
+        if (strategy.strike == 0.0) {
+            continue;
+        }
+        LOG_INFO("strategy strike={} expiry={} right={}", strategy.strike, strategy.expiry_date,
+                 strategy.right == OptionRight::Call ? "C" : "P");
+        return;
+    }
+}
+
+void CollectOrders(VolMisprice& strategy, const Books& books, const Position& filled,
+                   const std::unordered_map<std::uint64_t, LiveOrder>& live, std::uint64_t time_ns,
+                   std::vector<TouchOrder>& intentions) {
+    intentions.clear();
+    Position held = SeenPosition(filled, live);
+    for (const SlotBooks& slot : books.slots()) {
+        if (strategy.expiry_date != 0 && strategy.strike > 0.0) {
+            strategy.expiry = YearFraction(strategy.expiry_date, time_ns);
+        }
+        Market market;
+        market.chain = slot.chain;
+        market.time_ns = time_ns;
+        const Target target = strategy.OnTick(market, held);
+        const ChainQuote quote = FindQuote(slot.chain, strategy.expiry_date, strategy.strike,
+                                            strategy.right == OptionRight::Call);
+        const std::size_t from = intentions.size();
+        OrdersForTarget(target, held, quote.option, quote.future, intentions);
+        for (std::size_t i = from; i < intentions.size(); ++i) {
+            TouchOrder& order = intentions[i];
+            order.slot_id = slot.slot_id;
+            order.option = quote.option != nullptr && quote.option->component_id == order.component_id;
+            const int sign = order.side == transport::BusSide::Buy ? 1 : -1;
+            if (order.option) {
+                held.option += sign * static_cast<int>(order.qty);
+            } else {
+                held.future += static_cast<double>(sign) * static_cast<double>(order.qty);
+            }
+        }
+    }
+}
+
+[[nodiscard]] Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& result,
+                                VolMisprice& strategy, Position& filled,
+                                std::unordered_map<std::uint64_t, LiveOrder>& live, std::uint64_t& next_id,
+                                std::vector<TouchOrder>& intentions, std::vector<LegDesc>& legs,
+                                std::unordered_set<std::string>& seen, int& last_day, double tick_size) {
+#if CMF_HOT_LOG
+    const auto t0 = std::chrono::steady_clock::now();
+#endif
+    const int trades = CountTrades(tick);
+    result.books.Apply(tick);
+    ApplyOwnFills(tick, live, filled);
+    if (result.books.slots().empty()) {
+        return Err("tick has no slots");
+    }
+#if CMF_HOT_LOG
+    const auto t1 = std::chrono::steady_clock::now();
+#endif
+    bool changed = NoteArrivals(tick, tick_size, legs, seen);
+    const int day = ClockDay(tick.pop_ts_ns);
+    if (last_day != 0 && day != last_day) {
+        changed = DropExpired(result.books, legs, seen, day) || changed;
+    }
+    last_day = day;
+    if (changed) {
+        BindLegs(result.books, strategy, legs);
+    }
+    result.trades += trades;
+    ++result.ticks;
+    if (result.ticks <= 1 || result.ticks % 5000 == 0) {
+        LogBooks(tick.pop_ts_ns, result.books, trades);
+    }
+#if CMF_HOT_LOG
+    const auto t2 = std::chrono::steady_clock::now();
+    const auto t3 = t2;
+#endif
+    CollectOrders(strategy, result.books, filled, live, tick.pop_ts_ns, intentions);
+#if CMF_HOT_LOG
+    const auto t4 = std::chrono::steady_clock::now();
+#endif
+    if (Status status = SendOrders(link, intentions, live, next_id, result); !status) {
+        return status;
+    }
+    transport::EncodeBusAdvanceInto(link.encode_buf);
+    if (!link.to_venue.TrySend(transport::BusMsgType::Advance, link.encode_buf)) {
+        return Err("Advance send failed");
+    }
+#if CMF_HOT_LOG
+    const auto t5 = std::chrono::steady_clock::now();
+    static std::uint64_t apply_ns = 0;
+    static std::uint64_t log_ns = 0;
+    static std::uint64_t strat_ns = 0;
+    static std::uint64_t rest_ns = 0;
+    static std::uint64_t n = 0;
+    static auto last = t5;
+    apply_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    log_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
+    strat_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t4 - t3).count());
+    rest_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t5 - t4).count());
+    ++n;
+    if (t5 - last >= std::chrono::seconds(5)) {
+        std::fprintf(stderr, "hot listen apply_ms=%.0f log_ms=%.0f strategy_ms=%.0f send_ms=%.0f n=%llu\n",
+                     apply_ns / 1e6, log_ns / 1e6, strat_ns / 1e6, rest_ns / 1e6,
+                     static_cast<unsigned long long>(n));
+        apply_ns = log_ns = strat_ns = rest_ns = n = 0;
+        last = t5;
+    }
+#endif
+    return {};
+}
+
+[[nodiscard]] Status DriveTicks(FeedLink& link, FeedResult& result, VolMisprice& strategy,
+                                  double tick_size) {
+    Position filled;
+    std::unordered_map<std::uint64_t, LiveOrder> live;
+    std::uint64_t next_id = 1;
+    std::vector<TouchOrder> intentions;
+    std::vector<LegDesc> legs;
+    std::unordered_set<std::string> seen;
+    int last_day = 0;
+    transport::BusTick tick;
+    transport::BusMsgType type{};
+    for (;;) {
+        if (!Recv(link.from_venue, type, link.payload, kBusWait)) {
+            return Err("recv timeout");
+        }
+        if (type == transport::BusMsgType::End) {
+            if (!transport::DecodeBusEnd(link.payload.data(), link.payload.size())) {
+                return Err("bad End");
+            }
+            return {};
+        }
+        if (type == transport::BusMsgType::Error) {
+            transport::BusError error;
+            if (transport::DecodeBusError(link.payload.data(), link.payload.size(), error)) {
+                return Err("venue error: " + error.message);
+            }
+            return Err("venue error");
+        }
+        if (type != transport::BusMsgType::Tick) {
+            return Err("unexpected bus message");
+        }
+        if (!transport::DecodeBusTick(link.payload.data(), link.payload.size(), tick)) {
+            return Err("bad Tick");
+        }
+        if (Status status = HandleTick(link, tick, result, strategy, filled, live, next_id, intentions, legs,
+                                       seen, last_day, tick_size);
+            !status) {
+            return status;
+        }
+    }
+}
+
+[[nodiscard]] Status FinishSession(ControlConn& conn, FeedLink& link, FeedResult& result) {
+    transport::ParsedFrame ended_frame;
+    if (!conn.Recv(ended_frame) || ended_frame.type != transport::ControlMsgType::SessionEnded) {
+        return Err("expected SessionEnded");
+    }
+    transport::SessionEnded ended;
+    if (!transport::DecodeSessionEnded(ended_frame.payload.data(), ended_frame.payload.size(), ended)) {
+        return Err("bad SessionEnded");
+    }
+    transport::EncodeBusCloseInto(link.encode_buf);
+    (void)link.to_venue.TrySend(transport::BusMsgType::Close, link.encode_buf);
+    if (ended.status != transport::SessionEndStatus::Ok) {
+        return Err("SessionEnded fatal: " + ended.message);
+    }
+    if (result.ticks < 1) {
+        return Err("no ticks");
+    }
+    result.ok = true;
+    return {};
+}
+
+}  // namespace
+
+FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::CreateAck& ack) {
+    FeedResult result;
+    auto fail = [&](std::string message) {
+        result.error = std::move(message);
+        return result;
+    };
+
+    if (std::expected<void, std::string> valid = ValidateFeedConfig(cfg); !valid) {
+        return fail(Err(std::move(valid.error())).error());
+    }
+
+    OkOr<FeedLink> link = AttachLink(ack);
+    if (!link) {
+        return fail(std::move(link.error()));
+    }
+
+    OkOr<transport::BusOpen> opened = OpenPopulation(*link, cfg);
+    if (!opened) {
+        return fail(std::move(opened.error()));
+    }
+
+    VolMisprice strategy;
+    strategy.Reset();
+
+    if (Status status = DriveTicks(*link, result, strategy, std::stod(cfg.tick_size)); !status) {
+        return fail(std::move(status.error()));
+    }
+    if (Status status = FinishSession(conn, *link, result); !status) {
+        return fail(std::move(status.error()));
+    }
+    return result;
+}
+
+}  // namespace te

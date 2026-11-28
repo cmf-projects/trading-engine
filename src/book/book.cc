@@ -1,6 +1,7 @@
 #include "book/book.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace te {
 namespace {
@@ -27,12 +28,18 @@ namespace {
     return nullptr;
 }
 
-Book& EnsureBook(std::vector<Book>& books, const std::string& id) {
+Book* EnsureBook(std::vector<Book>& books, const std::string& id, bool prepared) {
     if (Book* found = FindBook(books, id)) {
-        return *found;
+        return found;
+    }
+    if (prepared) {
+        return nullptr;
+    }
+    if (books.empty()) {
+        books.reserve(64);
     }
     books.push_back(Book{.component_id = id, .bids = {}, .asks = {}});
-    return books.back();
+    return &books.back();
 }
 
 void SortSide(std::vector<Level>& levels, bool higher_first) {
@@ -87,7 +94,9 @@ SlotBooks& EnsureSlot(std::vector<SlotBooks>& slots, std::uint32_t slot_id) {
             return slot;
         }
     }
-    slots.push_back(SlotBooks{.slot_id = slot_id, .books = {}});
+    SlotBooks created;
+    created.slot_id = slot_id;
+    slots.push_back(std::move(created));
     return slots.back();
 }
 
@@ -106,7 +115,11 @@ void Books::Apply(const transport::BusTick& tick) {
                 if (update.component_id.empty()) {
                     continue;
                 }
-                ApplyUpdate(EnsureBook(slot.books, update.component_id), update);
+                Book* book = EnsureBook(slot.books, update.component_id, slot.prepared);
+                if (book == nullptr) {
+                    continue;
+                }
+                ApplyUpdate(*book, update);
             }
         }
         const std::uint32_t n_books =
@@ -116,9 +129,59 @@ void Books::Apply(const transport::BusTick& tick) {
             if (update.component_id.empty()) {
                 continue;
             }
-            ApplyUpdate(EnsureBook(slot.books, update.component_id), update);
+            Book* book = EnsureBook(slot.books, update.component_id, slot.prepared);
+            if (book == nullptr) {
+                continue;
+            }
+            ApplyUpdate(*book, update);
         }
     }
+}
+
+void Books::Prepare(std::uint32_t slot_id, std::span<const std::string> component_ids) {
+    SlotBooks& slot = EnsureSlot(slots_, slot_id);
+    slot.books.clear();
+    slot.books.reserve(component_ids.size());
+    for (const std::string& id : component_ids) {
+        if (id.empty() || FindBook(slot.books, id) != nullptr) {
+            continue;
+        }
+        slot.books.push_back(Book{.component_id = id, .bids = {}, .asks = {}});
+    }
+    slot.prepared = true;
+}
+
+bool Books::Drop(std::uint32_t slot_id, const std::string& component_id) {
+    for (SlotBooks& slot : slots_) {
+        if (slot.slot_id != slot_id) {
+            continue;
+        }
+        for (auto it = slot.books.begin(); it != slot.books.end(); ++it) {
+            if (it->component_id == component_id) {
+                slot.books.erase(it);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void Books::Bind(std::uint32_t slot_id, std::span<const LegDesc> legs) {
+    for (SlotBooks& slot : slots_) {
+        if (slot.slot_id == slot_id) {
+            slot.chain = BindChain(*this, slot_id, legs);
+            return;
+        }
+    }
+}
+
+const Chain* Books::chain(std::uint32_t slot_id) const {
+    for (const SlotBooks& slot : slots_) {
+        if (slot.slot_id == slot_id) {
+            return &slot.chain;
+        }
+    }
+    return nullptr;
 }
 
 const Book* Books::Find(std::uint32_t slot_id, const std::string& component_id) const {
