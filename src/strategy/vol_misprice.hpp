@@ -10,6 +10,14 @@
 // A zero bid, a missing side, or a premium Black-76 cannot solve leaves that
 // vol empty. Empty is not stored as zero.
 //
+// Observation noise of a strike is
+//   R = max(R_min, ((IV_ask - IV_bid) / 2)^2)
+// with vol in absolute units (0.30 is 30%). A wider book is trusted less.
+// R_min keeps a zero-width book from a zero variance. The diagonal of R is
+// obs_r, one entry per strike that has both a bid and an ask vol. The call
+// is used when it has both; otherwise the put. Off-diagonal entries are zero
+// and are not stored. This variance is a heuristic until it is fit on history.
+//
 // OnTick reads its strike from the chain (expiry_date 0 means the chain has
 // one expiry). Deeper levels stay on the book. The option bid, ask, and mid become
 // implied vol. The mid and the width IV(ask)-IV(bid) go into the Kalman filter.
@@ -46,12 +54,17 @@ struct QuoteVol {
     std::optional<double> bid;
     std::optional<double> ask;
     std::optional<double> mid;
+    // max(R_min, ((ask - bid) / 2)^2). Empty when either wing vol is missing.
+    std::optional<double> r;
 };
 
 struct StrikeVol {
     double strike = 0;
     QuoteVol call;
     QuoteVol put;
+    // Diagonal entry for this strike: the call noise, or the put if the call
+    // has no spread. Empty when neither side has both wing vols.
+    std::optional<double> r;
 };
 
 class VolMisprice final : public Strategy {
@@ -72,9 +85,14 @@ public:
     int expiry_date = 0;
     double expiry = 0;
     double discount = 1;
+    // Floor of the observation variance. A zero bid-ask vol spread still
+    // reports this, not zero.
+    double r_min = 1e-8;
     VolFilter filter;
     // Rebuilt every OnTick. One row per strike of the active expiry.
     std::vector<StrikeVol> strike_vols;
+    // Diagonal of R, in strike order, skipping strikes with no noise.
+    std::vector<double> obs_r;
 
     // Clears the accumulated returns, fair_vol, the filter, and strike vols.
     void Reset();

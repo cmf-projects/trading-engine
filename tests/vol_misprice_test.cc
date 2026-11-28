@@ -2,6 +2,7 @@
 
 #include "book/book.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -311,6 +312,57 @@ void TestEachStrikeBidAskMidVol() {
     CHECK(strategy.strike_vols[1].call.ask && *strategy.strike_vols[1].call.ask > 0.0);
 }
 
+void TestObservationNoise() {
+    te::VolMisprice strategy = MakeStrategy();
+    strategy.expiry_date = 20260615;
+    const te::Book future = MakeBook(100, 100);
+    const te::Book call90 =
+        MakeBook(PremiumAt(te::OptionRight::Call, 90, 0.28), PremiumAt(te::OptionRight::Call, 90, 0.32));
+    const te::Book call100 =
+        MakeBook(PremiumAt(te::OptionRight::Call, 100, 0.24), PremiumAt(te::OptionRight::Call, 100, 0.26));
+    const te::Book call110 =
+        MakeBook(PremiumAt(te::OptionRight::Call, 110, 0.26), PremiumAt(te::OptionRight::Call, 110, 0.34));
+    const te::Book tight =
+        MakeBook(PremiumAt(te::OptionRight::Call, 80, 0.20), PremiumAt(te::OptionRight::Call, 80, 0.20));
+    const te::Book put70 =
+        MakeBook(PremiumAt(te::OptionRight::Put, 70, 0.22), PremiumAt(te::OptionRight::Put, 70, 0.26));
+    te::Book bid_only;
+    bid_only.bids.push_back({Grid(PremiumAt(te::OptionRight::Call, 120, 0.30)), 1});
+    const te::Leg legs[] = {
+        {&future, kTick, te::LegKind::Future, 20260615, 0},
+        {&put70, kTick, te::LegKind::Put, 20260615, 70},
+        {&tight, kTick, te::LegKind::Call, 20260615, 80},
+        {&call90, kTick, te::LegKind::Call, 20260615, 90},
+        {&call100, kTick, te::LegKind::Call, 20260615, 100},
+        {&call110, kTick, te::LegKind::Call, 20260615, 110},
+        {&bid_only, kTick, te::LegKind::Call, 20260615, 120},
+    };
+    te::Market market;
+    market.chain = te::BuildChain(legs);
+    market.time_ns = 1;
+    (void)strategy.OnTick(market, {});
+    CHECK(strategy.strike_vols.size() == 6);
+    CHECK(strategy.obs_r.size() == 5);
+    CHECK(strategy.strike_vols[0].r && strategy.strike_vols[0].put.r &&
+          Near(*strategy.strike_vols[0].r, *strategy.strike_vols[0].put.r, 1e-15));
+    CHECK(!strategy.strike_vols[0].call.r);
+    CHECK(strategy.strike_vols[1].r && Near(*strategy.strike_vols[1].r, strategy.r_min, 1e-15));
+    CHECK(strategy.strike_vols[2].r && Near(*strategy.strike_vols[2].r, 0.0004, 5e-4));
+    CHECK(strategy.strike_vols[3].r && Near(*strategy.strike_vols[3].r, 0.0001, 5e-4));
+    CHECK(strategy.strike_vols[4].r && Near(*strategy.strike_vols[4].r, 0.0016, 5e-4));
+    CHECK(!strategy.strike_vols[5].r);
+    CHECK(Near(strategy.obs_r[1], strategy.r_min, 1e-15));
+    CHECK(Near(strategy.obs_r[2], 0.0004, 5e-4));
+    CHECK(Near(strategy.obs_r[3], 0.0001, 5e-4));
+    CHECK(Near(strategy.obs_r[4], 0.0016, 5e-4));
+    for (std::size_t i = 0; i < strategy.obs_r.size(); ++i) {
+        const te::QuoteVol& quote =
+            strategy.strike_vols[i].call.r ? strategy.strike_vols[i].call : strategy.strike_vols[i].put;
+        const double half = 0.5 * (*quote.ask - *quote.bid);
+        CHECK(Near(strategy.obs_r[i], std::max(strategy.r_min, half * half), 1e-12));
+    }
+}
+
 void TestMissingBookKeepsPosition() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
@@ -338,6 +390,7 @@ int main() {
     TestFuturePositionStays();
     TestGapAccumulates();
     TestEachStrikeBidAskMidVol();
+    TestObservationNoise();
     TestMissingBookKeepsPosition();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";

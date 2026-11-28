@@ -68,6 +68,18 @@ void KeepPositive(std::optional<double>& slot, std::optional<double> vol) {
     return out;
 }
 
+[[nodiscard]] std::optional<double> ObsNoise(const QuoteVol& quote, double r_min) {
+    if (!quote.bid || !quote.ask || !(*quote.ask >= *quote.bid) || !(r_min >= 0.0)) {
+        return std::nullopt;
+    }
+    const double half = 0.5 * (*quote.ask - *quote.bid);
+    const double noise = half * half;
+    if (!std::isfinite(noise)) {
+        return std::nullopt;
+    }
+    return std::max(r_min, noise);
+}
+
 [[nodiscard]] std::optional<Touch> Best(const Book* book, double tick_size) {
     if (book == nullptr || book->bids.empty() || book->asks.empty()) {
         return std::nullopt;
@@ -89,6 +101,7 @@ void KeepPositive(std::optional<double>& slot, std::optional<double> vol) {
 
 void VolMisprice::FillStrikeVols(const ExpiryNode* node, double forward) {
     strike_vols.clear();
+    obs_r.clear();
     if (node == nullptr || !(forward > 0.0) || !(expiry > 0.0)) {
         return;
     }
@@ -100,6 +113,12 @@ void VolMisprice::FillStrikeVols(const ExpiryNode* node, double forward) {
                          discount);
         row.put = Imply(OptionRight::Put, level.put, level.put_tick, forward, level.strike, expiry,
                         discount);
+        row.call.r = ObsNoise(row.call, r_min);
+        row.put.r = ObsNoise(row.put, r_min);
+        row.r = row.call.r ? row.call.r : row.put.r;
+        if (row.r) {
+            obs_r.push_back(*row.r);
+        }
         strike_vols.push_back(std::move(row));
     }
 }
@@ -109,6 +128,7 @@ void VolMisprice::Reset() {
     filter.variance = 0.0;
     fair_vol = 0.0;
     strike_vols.clear();
+    obs_r.clear();
     has_mid_ = false;
     last_mid_ = 0.0;
     last_bar_ns_ = 0;
@@ -165,6 +185,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         FillStrikeVols(ActiveExpiry(market.chain, expiry_date), forward);
     } else {
         strike_vols.clear();
+        obs_r.clear();
     }
     const std::optional<Touch> option = Best(quote.option, quote.option_tick);
     if (!future || !option || !(fair_vol > 0.0)) {
