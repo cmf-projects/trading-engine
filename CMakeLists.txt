@@ -79,7 +79,8 @@ add_library(te_strategy
   src/strategy/vol_misprice.cc
   src/strategy/smile.cc
   src/strategy/gamma_score.cc
-  src/strategy/hedge_cost.cc)
+  src/strategy/hedge_cost.cc
+  src/strategy/break_even.cc)
 target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
 if(NOT Eigen3_FOUND)
@@ -157,6 +158,14 @@ add_executable(hedge_cost_bench tests/hedge_cost_bench.cc)
 target_link_libraries(hedge_cost_bench PRIVATE te_strategy)
 target_compile_options(hedge_cost_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
 
+add_executable(break_even_test tests/break_even_test.cc)
+target_link_libraries(break_even_test PRIVATE te_strategy)
+target_compile_options(break_even_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(break_even_bench tests/break_even_bench.cc)
+target_link_libraries(break_even_bench PRIVATE te_strategy)
+target_compile_options(break_even_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
+
 add_executable(effective_greeks_test tests/effective_greeks_test.cc)
 target_link_libraries(effective_greeks_test PRIVATE te_strategy)
 target_compile_options(effective_greeks_test PRIVATE -Wall -Wextra -Wpedantic)
@@ -197,5 +206,6 @@ add_test(NAME smile COMMAND smile_test)
 add_test(NAME effective_greeks COMMAND effective_greeks_test)
 add_test(NAME gamma_score COMMAND gamma_score_test)
 add_test(NAME hedge_cost COMMAND hedge_cost_test)
+add_test(NAME break_even COMMAND break_even_test)
 add_test(NAME book COMMAND book_test)
 add_test(NAME bus COMMAND bus_test)
