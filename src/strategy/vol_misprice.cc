@@ -80,6 +80,40 @@ void KeepPositive(std::optional<double>& slot, std::optional<double> vol) {
     return std::max(r_min, noise);
 }
 
+// Four grid steps in log-moneyness. F cancels, so plain log strike is enough.
+// Fewer than five strikes: four times the median one-step gap.
+[[nodiscard]] double FourStepLength(const ExpiryNode& node) {
+    std::vector<double> log_k;
+    log_k.reserve(node.strikes.size());
+    for (const StrikeNode& level : node.strikes) {
+        if (level.strike > 0.0) {
+            log_k.push_back(std::log(level.strike));
+        }
+    }
+    const std::size_t n = log_k.size();
+    if (n < 2) {
+        return 0;
+    }
+    std::vector<double> spans;
+    if (n >= 5) {
+        spans.reserve(n - 4);
+        for (std::size_t i = 0; i + 4 < n; ++i) {
+            spans.push_back(log_k[i + 4] - log_k[i]);
+        }
+    } else {
+        spans.reserve(n - 1);
+        for (std::size_t i = 0; i + 1 < n; ++i) {
+            spans.push_back(4.0 * (log_k[i + 1] - log_k[i]));
+        }
+    }
+    std::sort(spans.begin(), spans.end());
+    const std::size_t mid = spans.size() / 2;
+    if (spans.size() % 2 == 1) {
+        return spans[mid];
+    }
+    return 0.5 * (spans[mid - 1] + spans[mid]);
+}
+
 [[nodiscard]] std::optional<Touch> Best(const Book* book, double tick_size) {
     if (book == nullptr || book->bids.empty() || book->asks.empty()) {
         return std::nullopt;
@@ -99,9 +133,56 @@ void KeepPositive(std::optional<double>& slot, std::optional<double> vol) {
 
 }  // namespace
 
+std::vector<double> ProcessNoise(std::span<const double> k, double q, double l) {
+    const std::size_t n = k.size();
+    if (n == 0 || !std::isfinite(q) || !std::isfinite(l)) {
+        return {};
+    }
+    const double q2 = q * q;
+    const double denom = 2.0 * l * l;
+    std::vector<double> out(n * n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i * n + i] = q2;
+        for (std::size_t j = i + 1; j < n; ++j) {
+            double cov = 0;
+            if (denom > 0.0) {
+                const double dk = k[i] - k[j];
+                cov = q2 * std::exp(-(dk * dk) / denom);
+            }
+            out[i * n + j] = cov;
+            out[j * n + i] = cov;
+        }
+    }
+    return out;
+}
+
+void VolMisprice::FillProcessNoise(const ExpiryNode* node, double forward) {
+    obs_q.clear();
+    obs_l = 0;
+    if (node == nullptr || !(forward > 0.0) || !std::isfinite(q)) {
+        return;
+    }
+    std::vector<double> moneyness;
+    moneyness.reserve(obs_r.size());
+    for (const StrikeVol& row : strike_vols) {
+        if (!row.r || !(row.strike > 0.0)) {
+            continue;
+        }
+        moneyness.push_back(std::log(row.strike / forward));
+    }
+    const std::size_t n = moneyness.size();
+    if (n == 0) {
+        return;
+    }
+    obs_l = FourStepLength(*node);
+    obs_q = ProcessNoise(moneyness, q, obs_l);
+}
+
 void VolMisprice::FillStrikeVols(const ExpiryNode* node, double forward) {
     strike_vols.clear();
     obs_r.clear();
+    obs_q.clear();
+    obs_l = 0;
     if (node == nullptr || !(forward > 0.0) || !(expiry > 0.0)) {
         return;
     }
@@ -121,6 +202,7 @@ void VolMisprice::FillStrikeVols(const ExpiryNode* node, double forward) {
         }
         strike_vols.push_back(std::move(row));
     }
+    FillProcessNoise(node, forward);
 }
 
 void VolMisprice::Reset() {
@@ -129,6 +211,8 @@ void VolMisprice::Reset() {
     fair_vol = 0.0;
     strike_vols.clear();
     obs_r.clear();
+    obs_q.clear();
+    obs_l = 0;
     has_mid_ = false;
     last_mid_ = 0.0;
     last_bar_ns_ = 0;
@@ -186,6 +270,8 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     } else {
         strike_vols.clear();
         obs_r.clear();
+        obs_q.clear();
+        obs_l = 0;
     }
     const std::optional<Touch> option = Best(quote.option, quote.option_tick);
     if (!future || !option || !(fair_vol > 0.0)) {

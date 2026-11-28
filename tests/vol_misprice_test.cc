@@ -363,6 +363,136 @@ void TestObservationNoise() {
     }
 }
 
+bool IsPsd(const std::vector<double>& a, std::size_t n) {
+    std::vector<double> chol(n * n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j <= i; ++j) {
+            double sum = a[i * n + j];
+            for (std::size_t k = 0; k < j; ++k) {
+                sum -= chol[i * n + k] * chol[j * n + k];
+            }
+            if (i == j) {
+                if (sum < -1e-10) {
+                    return false;
+                }
+                chol[i * n + j] = std::sqrt(std::max(0.0, sum));
+            } else if (chol[j * n + j] > 1e-18) {
+                chol[i * n + j] = sum / chol[j * n + j];
+            } else if (std::abs(sum) > 1e-8) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void CheckNoiseInvariants(const std::vector<double>& got, std::size_t n, double q_std) {
+    const double q2 = q_std * q_std;
+    CHECK(got.size() == n * n);
+    for (std::size_t i = 0; i < n; ++i) {
+        CHECK(Near(got[i * n + i], q2, 1e-15));
+        for (std::size_t j = 0; j < n; ++j) {
+            CHECK(Near(got[i * n + j], got[j * n + i], 1e-15));
+            CHECK(got[i * n + j] >= -1e-15);
+            CHECK(got[i * n + j] <= q2 + 1e-12);
+        }
+    }
+    CHECK(IsPsd(got, n));
+}
+
+void TestProcessNoiseFormula() {
+    const double k3[] = {std::log(90.0 / 100.0), 0.0, std::log(110.0 / 100.0)};
+    CHECK(Near(k3[0], -0.10536052, 1e-8));
+    CHECK(Near(k3[1], 0.0, 1e-15));
+    CHECK(Near(k3[2], 0.09531018, 1e-8));
+    const std::vector<double> q3 = te::ProcessNoise(k3, 0.001, 0.1);
+    CheckNoiseInvariants(q3, 3, 0.001);
+    const double q2 = 1e-6;
+    const double denom = 2.0 * 0.1 * 0.1;
+    auto coef = [&](int i, int j) {
+        const double dk = k3[i] - k3[j];
+        return std::exp(-(dk * dk) / denom);
+    };
+    CHECK(Near(q3[1] / q2, coef(0, 1), 1e-12));
+    CHECK(Near(q3[2] / q2, coef(0, 2), 1e-12));
+    CHECK(Near(q3[5] / q2, coef(1, 2), 1e-12));
+    CHECK(Near(q3[1] / q2, 0.5740, 5e-5));
+    CHECK(Near(q3[2] / q2, 0.1335, 5e-5));
+    CHECK(Near(q3[5] / q2, 0.6350, 5e-5));
+
+    const double k5[] = {-0.2, -0.1, 0.0, 0.1, 0.2};
+    const std::vector<double> wide = te::ProcessNoise(k5, 0.002, 0.1);
+    CheckNoiseInvariants(wide, 5, 0.002);
+    const double scale = 4e-6;
+    const double step[] = {std::exp(-0.5), std::exp(-2.0), std::exp(-4.5), std::exp(-8.0)};
+    for (int d = 1; d <= 4; ++d) {
+        CHECK(Near(wide[d] / scale, step[d - 1], 1e-9));
+    }
+    CHECK(Near(wide[5 * 1 + 2] / scale, step[0], 1e-9));
+    CHECK(Near(wide[5 * 2 + 4] / scale, step[1], 1e-9));
+
+    const double k_narrow[] = {-0.1, 0.0, 0.1};
+    const std::vector<double> apart = te::ProcessNoise(k_narrow, 0.001, 0.001);
+    CheckNoiseInvariants(apart, 3, 0.001);
+    CHECK(apart[1] < 1e-12);
+    CHECK(apart[2] < 1e-12);
+    CHECK(apart[5] < 1e-12);
+
+    const std::vector<double> locked = te::ProcessNoise(k_narrow, 0.001, 100.0);
+    CheckNoiseInvariants(locked, 3, 0.001);
+    CHECK(Near(locked[1] / q2, 0.9999995, 1e-7));
+    CHECK(Near(locked[2] / q2, 0.9999980, 1e-7));
+    CHECK(Near(locked[5] / q2, 0.9999995, 1e-7));
+
+    double shifted[3];
+    for (int i = 0; i < 3; ++i) {
+        shifted[i] = k3[i] - std::log(1.25);
+    }
+    const std::vector<double> moved = te::ProcessNoise(shifted, 0.001, 0.1);
+    for (std::size_t i = 0; i < q3.size(); ++i) {
+        CHECK(Near(moved[i], q3[i], 1e-12));
+    }
+    const std::vector<double> doubled = te::ProcessNoise(k3, 0.002, 0.1);
+    for (std::size_t i = 0; i < q3.size(); ++i) {
+        CHECK(Near(doubled[i], 4.0 * q3[i], 1e-12));
+    }
+    const std::vector<double> longer = te::ProcessNoise(k3, 0.001, 0.2);
+    CHECK(longer[1] > q3[1]);
+    CHECK(longer[2] > q3[2]);
+    CHECK(longer[5] > q3[5]);
+}
+
+void TestProcessNoise() {
+    te::VolMisprice strategy = MakeStrategy();
+    strategy.expiry_date = 20260615;
+    const te::Book future = MakeBook(100, 100);
+    te::Book books[5];
+    te::Leg legs[6];
+    legs[0] = {&future, kTick, te::LegKind::Future, 20260615, 0};
+    for (int i = 0; i < 5; ++i) {
+        const double strike = 100.0 * std::exp(0.01 * i);
+        books[i] = MakeBook(PremiumAt(te::OptionRight::Call, strike, 0.20),
+                            PremiumAt(te::OptionRight::Call, strike, 0.21));
+        legs[i + 1] = {&books[i], kTick, te::LegKind::Call, 20260615, strike};
+    }
+    te::Market market;
+    market.chain = te::BuildChain(legs);
+    market.time_ns = 1;
+    (void)strategy.OnTick(market, {});
+    constexpr int kN = 5;
+    CHECK(strategy.obs_r.size() == kN);
+    CHECK(strategy.obs_q.size() == kN * kN);
+    CHECK(Near(strategy.obs_l, 0.04, 1e-12));
+    const double q2 = strategy.q * strategy.q;
+    CHECK(Near(strategy.obs_q[0], q2, 1e-15));
+    const double near = q2 * std::exp(-0.0001 / (2.0 * 0.04 * 0.04));
+    const double far = q2 * std::exp(-0.0016 / (2.0 * 0.04 * 0.04));
+    CHECK(Near(strategy.obs_q[1], near, 1e-12));
+    CHECK(Near(strategy.obs_q[kN], near, 1e-12));
+    CHECK(Near(strategy.obs_q[4], far, 1e-12));
+    CHECK(strategy.obs_q[1] > strategy.obs_q[4]);
+}
+
 void TestMissingBookKeepsPosition() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
@@ -391,6 +521,8 @@ int main() {
     TestGapAccumulates();
     TestEachStrikeBidAskMidVol();
     TestObservationNoise();
+    TestProcessNoiseFormula();
+    TestProcessNoise();
     TestMissingBookKeepsPosition();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";

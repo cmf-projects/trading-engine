@@ -18,6 +18,13 @@
 // is used when it has both; otherwise the put. Off-diagonal entries are zero
 // and are not stored. This variance is a heuristic until it is fit on history.
 //
+// Process noise Q is the full symmetric matrix on those same strikes:
+//   Q_ij = q^2 exp(-(k_i - k_j)^2 / (2 l^2)),  k = ln(K / F).
+// q is the standard deviation of an IV change per filter step. l is four
+// neighbouring steps of the strike grid, measured in log-moneyness. Closer
+// strikes move together. Q is per step, not per unit time: asynchronous
+// quotes would scale it by the elapsed time. q and l are provisional.
+//
 // OnTick reads its strike from the chain (expiry_date 0 means the chain has
 // one expiry). Deeper levels stay on the book. The option bid, ask, and mid become
 // implied vol. The mid and the width IV(ask)-IV(bid) go into the Kalman filter.
@@ -44,9 +51,14 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace te {
+
+// Row-major process-noise matrix. k is log-moneyness ln(K/F).
+// Diagonal is q^2. Off-diagonal is zero when l is not positive.
+[[nodiscard]] std::vector<double> ProcessNoise(std::span<const double> k, double q, double l);
 
 // Implied vol of one option side. Empty when that premium is missing or
 // Black-76 has no non-negative solution.
@@ -88,11 +100,18 @@ public:
     // Floor of the observation variance. A zero bid-ask vol spread still
     // reports this, not zero.
     double r_min = 1e-8;
+    // Standard deviation of IV per filter step, in absolute vol. 0.001 is
+    // 0.1 percentage point.
+    double q = 0.001;
     VolFilter filter;
     // Rebuilt every OnTick. One row per strike of the active expiry.
     std::vector<StrikeVol> strike_vols;
     // Diagonal of R, in strike order, skipping strikes with no noise.
     std::vector<double> obs_r;
+    // Row-major Q, size N*N, same strike order as obs_r. Symmetric.
+    std::vector<double> obs_q;
+    // Log-moneyness length used for Q this tick. Zero when the grid has one strike.
+    double obs_l = 0;
 
     // Clears the accumulated returns, fair_vol, the filter, and strike vols.
     void Reset();
@@ -105,6 +124,7 @@ public:
 private:
     void NoteFuture(double mid, std::uint64_t time_ns);
     void FillStrikeVols(const ExpiryNode* expiry, double forward);
+    void FillProcessNoise(const ExpiryNode* expiry, double forward);
 
     bool quoted_ = false;
     bool has_mid_ = false;
