@@ -83,7 +83,8 @@ add_library(te_strategy
   src/strategy/break_even.cc
   src/strategy/dynamic_hedge.cc
   src/strategy/discrete_hedge.cc
-  src/strategy/realized_vol.cc)
+  src/strategy/realized_vol.cc
+  src/strategy/expected_pnl.cc)
 target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
 if(NOT Eigen3_FOUND)
@@ -193,6 +194,14 @@ add_executable(realized_vol_bench tests/realized_vol_bench.cc)
 target_link_libraries(realized_vol_bench PRIVATE te_strategy)
 target_compile_options(realized_vol_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
 
+add_executable(expected_pnl_test tests/expected_pnl_test.cc)
+target_link_libraries(expected_pnl_test PRIVATE te_strategy)
+target_compile_options(expected_pnl_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(expected_pnl_bench tests/expected_pnl_bench.cc)
+target_link_libraries(expected_pnl_bench PRIVATE te_strategy)
+target_compile_options(expected_pnl_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
+
 add_executable(effective_greeks_test tests/effective_greeks_test.cc)
 target_link_libraries(effective_greeks_test PRIVATE te_strategy)
 target_compile_options(effective_greeks_test PRIVATE -Wall -Wextra -Wpedantic)
@@ -237,5 +246,6 @@ add_test(NAME break_even COMMAND break_even_test)
 add_test(NAME dynamic_hedge COMMAND dynamic_hedge_test)
 add_test(NAME discrete_hedge COMMAND discrete_hedge_test)
 add_test(NAME realized_vol COMMAND realized_vol_test)
+add_test(NAME expected_pnl COMMAND expected_pnl_test)
 add_test(NAME book COMMAND book_test)
 add_test(NAME bus COMMAND bus_test)
