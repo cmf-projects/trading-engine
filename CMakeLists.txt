@@ -77,7 +77,8 @@ add_library(te_strategy
   src/strategy/black76.cc
   src/strategy/filter.cc
   src/strategy/vol_misprice.cc
-  src/strategy/smile.cc)
+  src/strategy/smile.cc
+  src/strategy/gamma_score.cc)
 target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
 if(NOT Eigen3_FOUND)
@@ -139,6 +140,10 @@ add_executable(kalman_bench tests/kalman_bench.cc)
 target_link_libraries(kalman_bench PRIVATE te_strategy)
 target_compile_options(kalman_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
 
+add_executable(gamma_score_test tests/gamma_score_test.cc)
+target_link_libraries(gamma_score_test PRIVATE te_strategy)
+target_compile_options(gamma_score_test PRIVATE -Wall -Wextra -Wpedantic)
+
 add_executable(effective_greeks_test tests/effective_greeks_test.cc)
 target_link_libraries(effective_greeks_test PRIVATE te_strategy)
 target_compile_options(effective_greeks_test PRIVATE -Wall -Wextra -Wpedantic)
@@ -177,5 +182,6 @@ add_test(NAME orders COMMAND orders_test)
 add_test(NAME vol_misprice COMMAND vol_misprice_test)
 add_test(NAME smile COMMAND smile_test)
 add_test(NAME effective_greeks COMMAND effective_greeks_test)
+add_test(NAME gamma_score COMMAND gamma_score_test)
 add_test(NAME book COMMAND book_test)
 add_test(NAME bus COMMAND bus_test)
