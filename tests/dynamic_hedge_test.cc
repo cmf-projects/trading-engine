@@ -1,4 +1,6 @@
+#include "strategy/break_even.hpp"
 #include "strategy/dynamic_hedge.hpp"
+#include "strategy/gamma_score.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -23,14 +25,15 @@ bool Near(double got, double want, double tol) { return std::abs(got - want) <= 
 
 struct Spec {
     te::DeltaHedgeModel model = te::DeltaHedgeModel::Standard;
+    double forward = 100;
     double gamma = 0.02;
     double delta = 0;
-    double futures_position = 0;
+    double hedge_position = 0;
     double unit = 0.05;
     double multiplier = 5;
-    double min_threshold = 0.001;
-    double max_threshold = 0.10;
-    std::optional<double> with_costs;
+    double min_threshold = 1e-8;
+    double max_threshold = 1;
+    std::optional<double> critical;
     bool fresh = true;
     bool model_ok = true;
 };
@@ -38,11 +41,12 @@ struct Spec {
 te::DynamicHedge Eval(const Spec& spec) {
     te::DynamicHedgeView view;
     view.model = spec.model;
+    view.forward = spec.forward;
     view.gamma = spec.gamma;
     view.delta = spec.delta;
-    view.futures_position = spec.futures_position;
+    view.hedge_position = spec.hedge_position;
     view.hedge_unit_cost = spec.unit;
-    view.break_even_rv_with_costs = spec.with_costs;
+    view.critical_delta_threshold = spec.critical;
     view.quotes_fresh = spec.fresh;
     view.model_ok = spec.model_ok;
     const std::optional<te::DeltaThresholdBand> band =
@@ -60,15 +64,21 @@ te::DynamicHedge Eval(const Spec& spec) {
 void TestBasic() {
     const te::DynamicHedge row = Eval(Spec{});
     CHECK(row.status == te::DynamicHedgeStatus::Valid);
-    CHECK(!row.min_threshold_applied);
-    CHECK(!row.max_threshold_applied);
+    CHECK(!row.is_min_threshold_applied);
+    CHECK(!row.is_max_threshold_applied);
+    CHECK(!row.is_below_critical_threshold);
     CHECK(Near(row.critical_delta_threshold, 0.002, 1e-12));
     CHECK(Near(row.raw_delta_threshold, 0.01, 1e-12));
-    CHECK(Near(row.applied_delta_threshold, 0.01, 1e-12));
+    CHECK(Near(row.dynamic_delta_threshold, 0.01, 1e-12));
+    CHECK(row.actual_threshold_multiplier && Near(*row.actual_threshold_multiplier, 5, 1e-12));
     CHECK(row.hedge_price_threshold && Near(*row.hedge_price_threshold, 0.5, 1e-12));
-    CHECK(row.hedge_cost_ratio && Near(*row.hedge_cost_ratio, 0.20, 1e-12));
-    CHECK(row.gamma_retention_factor && Near(*row.gamma_retention_factor, 0.80, 1e-12));
-    CHECK(Near(*row.hedge_cost_ratio + *row.gamma_retention_factor, 1.0, 1e-12));
+    CHECK(row.hedge_relative_price_threshold && Near(*row.hedge_relative_price_threshold, 0.005, 1e-12));
+    CHECK(row.hedge_price_threshold_bps && Near(*row.hedge_price_threshold_bps, 50, 1e-9));
+    CHECK(row.hedge_cost_ratio && Near(*row.hedge_cost_ratio, 0.2, 1e-12));
+    CHECK(row.gamma_retention_factor && Near(*row.gamma_retention_factor, 0.8, 1e-12));
+    CHECK(Near(row.residual_delta_rms, 0.01 / std::sqrt(6.0), 1e-12));
+    CHECK(Near(row.residual_delta_rms, 0.0040824829, 1e-10));
+    CHECK(Near(row.max_residual_delta, 0.01, 1e-12));
     CHECK(Near(*row.hedge_price_threshold, 2.0 * 5.0 * 0.05, 1e-12));
 }
 
@@ -77,256 +87,305 @@ void TestMultipliers() {
         double multiplier;
         double threshold;
         double price;
-        double ratio;
+        double retention;
+        double rms;
     };
     const Want table[] = {
-        {1.25, 0.0025, 0.125, 0.80}, {1.5, 0.003, 0.15, 1.0 / 1.5}, {2, 0.004, 0.20, 0.50},
-        {3, 0.006, 0.30, 1.0 / 3.0}, {5, 0.010, 0.50, 0.20},         {10, 0.020, 1.00, 0.10},
-        {20, 0.040, 2.00, 0.05},
+        {1.5, 0.003, 0.15, 1.0 / 3.0, 0.001225}, {2, 0.004, 0.20, 0.50, 0.001633},
+        {3, 0.006, 0.30, 2.0 / 3.0, 0.002449},   {5, 0.010, 0.50, 0.80, 0.004082},
+        {10, 0.020, 1.00, 0.90, 0.008165},       {20, 0.040, 2.00, 0.95, 0.016330},
     };
     Spec spec;
-    spec.min_threshold = 1e-8;
-    spec.max_threshold = 1;
+    double previous_rms = 0;
+    double previous_ratio = 1;
     for (const Want& want : table) {
         spec.multiplier = want.multiplier;
         const te::DynamicHedge row = Eval(spec);
         CHECK(row.status == te::DynamicHedgeStatus::Valid);
-        CHECK(!row.min_threshold_applied);
-        CHECK(!row.max_threshold_applied);
-        CHECK(Near(row.applied_delta_threshold, want.threshold, 1e-12));
+        CHECK(!row.is_min_threshold_applied);
+        CHECK(!row.is_max_threshold_applied);
+        CHECK(Near(row.dynamic_delta_threshold, want.threshold, 1e-12));
         CHECK(row.hedge_price_threshold && Near(*row.hedge_price_threshold, want.price, 1e-12));
-        CHECK(row.hedge_cost_ratio && Near(*row.hedge_cost_ratio, want.ratio, 1e-12));
-        CHECK(row.gamma_retention_factor && Near(*row.gamma_retention_factor, 1.0 - want.ratio, 1e-12));
-        CHECK(Near(*row.hedge_cost_ratio, 1.0 / want.multiplier, 1e-12));
+        CHECK(row.gamma_retention_factor && Near(*row.gamma_retention_factor, want.retention, 1e-12));
+        CHECK(row.hedge_cost_ratio && Near(*row.hedge_cost_ratio, 1.0 - want.retention, 1e-12));
+        CHECK(Near(row.residual_delta_rms, want.threshold / std::sqrt(6.0), 1e-12));
+        CHECK(Near(row.residual_delta_rms, want.rms, 5e-7));
+        CHECK(row.residual_delta_rms > previous_rms);
+        CHECK(*row.hedge_cost_ratio < previous_ratio);
+        previous_rms = row.residual_delta_rms;
+        previous_ratio = *row.hedge_cost_ratio;
     }
-    CHECK(!te::MakeHedgeMultiplier(1.0));
+    CHECK(te::MakeHedgeMultiplier(1.0));
     CHECK(!te::MakeHedgeMultiplier(0.5));
+    spec.multiplier = 1;
+    const te::DynamicHedge edge = Eval(spec);
+    CHECK(edge.status == te::DynamicHedgeStatus::Valid);
+    CHECK(edge.is_below_critical_threshold);
+    CHECK(edge.gamma_retention_factor && Near(*edge.gamma_retention_factor, 0.0, 1e-12));
+    CHECK(Near(edge.dynamic_delta_threshold, edge.critical_delta_threshold, 1e-12));
 }
 
 void TestUnitCost() {
     struct Want {
         double unit;
-        double critical;
         double threshold;
         double price;
     };
     const Want table[] = {
-        {0.01, 0.0004, 0.002, 0.10},
-        {0.05, 0.0020, 0.010, 0.50},
-        {0.10, 0.0040, 0.020, 1.00},
-        {0.20, 0.0080, 0.040, 2.00},
+        {0.01, 0.002, 0.10}, {0.025, 0.005, 0.25}, {0.05, 0.010, 0.50},
+        {0.10, 0.020, 1.00}, {0.20, 0.040, 2.00},
     };
     Spec spec;
-    spec.min_threshold = 1e-8;
-    spec.max_threshold = 1;
     double previous = 0;
     for (const Want& want : table) {
         spec.unit = want.unit;
         const te::DynamicHedge row = Eval(spec);
         CHECK(row.status == te::DynamicHedgeStatus::Valid);
-        CHECK(Near(row.critical_delta_threshold, want.critical, 1e-12));
-        CHECK(Near(row.applied_delta_threshold, want.threshold, 1e-12));
+        CHECK(Near(row.dynamic_delta_threshold, want.threshold, 1e-12));
         CHECK(row.hedge_price_threshold && Near(*row.hedge_price_threshold, want.price, 1e-12));
-        CHECK(row.hedge_cost_ratio && Near(*row.hedge_cost_ratio, 0.20, 1e-12));
-        CHECK(row.gamma_retention_factor && Near(*row.gamma_retention_factor, 0.80, 1e-12));
-        CHECK(row.applied_delta_threshold > previous);
-        previous = row.applied_delta_threshold;
+        CHECK(row.gamma_retention_factor && Near(*row.gamma_retention_factor, 0.8, 1e-12));
+        CHECK(row.dynamic_delta_threshold > previous);
+        previous = row.dynamic_delta_threshold;
     }
-    spec.unit = 0.20;
-    spec.max_threshold = 0.01;
-    const te::DynamicHedge capped = Eval(spec);
-    CHECK(capped.max_threshold_applied);
-    CHECK(Near(capped.applied_delta_threshold, 0.01, 1e-12));
-    CHECK(capped.applied_delta_threshold < 0.04);
 }
 
-void TestGamma() {
-    const double gammas[] = {0.01, 0.02, 0.04, 0.08};
-    const double thresholds[] = {0.005, 0.010, 0.020, 0.040};
+void TestGammas() {
+    Spec standard;
+    Spec effective = standard;
+    effective.model = te::DeltaHedgeModel::StickyMoneyness;
+    effective.gamma = 0.03;
+    const te::DynamicHedge classic = Eval(standard);
+    const te::DynamicHedge sticky = Eval(effective);
+    CHECK(Near(classic.critical_delta_threshold, 0.002, 1e-12));
+    CHECK(Near(sticky.critical_delta_threshold, 0.003, 1e-12));
+    CHECK(Near(classic.dynamic_delta_threshold, 0.010, 1e-12));
+    CHECK(Near(sticky.dynamic_delta_threshold, 0.015, 1e-12));
+    CHECK(classic.hedge_price_threshold && sticky.hedge_price_threshold);
+    CHECK(Near(*classic.hedge_price_threshold, 0.50, 1e-12));
+    CHECK(Near(*sticky.hedge_price_threshold, *classic.hedge_price_threshold, 1e-12));
+    CHECK(classic.hedge_cost_ratio && Near(*classic.hedge_cost_ratio, 0.20, 1e-12));
+    CHECK(sticky.hedge_cost_ratio && Near(*sticky.hedge_cost_ratio, 0.20, 1e-12));
+    CHECK(classic.gamma_retention_factor && Near(*classic.gamma_retention_factor, 0.80, 1e-12));
+    CHECK(sticky.gamma_retention_factor && Near(*sticky.gamma_retention_factor, 0.80, 1e-12));
+}
+
+void TestSignal() {
     Spec spec;
-    spec.min_threshold = 1e-8;
-    spec.max_threshold = 1;
-    for (int i = 0; i < 4; ++i) {
-        spec.gamma = gammas[i];
-        const te::DynamicHedge row = Eval(spec);
-        CHECK(row.status == te::DynamicHedgeStatus::Valid);
-        CHECK(Near(row.applied_delta_threshold, thresholds[i], 1e-12));
-        CHECK(row.hedge_price_threshold && Near(*row.hedge_price_threshold, 0.50, 1e-12));
-        CHECK(Near(*row.hedge_price_threshold, 2.0 * spec.multiplier * spec.unit, 1e-12));
+    spec.delta = 0.52;
+    spec.hedge_position = -0.50;
+    const te::DynamicHedge row = Eval(spec);
+    CHECK(row.status == te::DynamicHedgeStatus::Valid);
+    CHECK(Near(row.dynamic_delta_threshold, 0.01, 1e-12));
+    CHECK(Near(row.net_delta, 0.02, 1e-12));
+    CHECK(row.should_hedge);
+    CHECK(Near(row.target_hedge_trade, -0.02, 1e-12));
+    CHECK(Near(row.estimated_hedge_trade_cost, 0.001, 1e-12));
+    const double booked = spec.hedge_position + row.target_hedge_trade;
+    CHECK(Near(booked, -0.52, 1e-12));
+    CHECK(Near(spec.delta + booked, 0.0, 1e-12));
+
+    struct Want {
+        double net;
+        bool hedge;
+        double trade;
+    };
+    const Want table[] = {
+        {0.005, false, 0}, {0.010, true, -0.010}, {0.020, true, -0.020}, {-0.020, true, 0.020}, {0.0, false, 0},
+    };
+    for (const Want& want : table) {
+        spec.delta = want.net;
+        spec.hedge_position = 0;
+        const te::DynamicHedge signal = Eval(spec);
+        CHECK(signal.should_hedge == want.hedge);
+        CHECK(Near(signal.target_hedge_trade, want.trade, 1e-12));
+        if (!want.hedge) {
+            CHECK(signal.target_hedge_trade == 0.0);
+            CHECK(signal.estimated_hedge_trade_cost == 0.0);
+        } else {
+            CHECK(Near(signal.net_delta + signal.target_hedge_trade, 0.0, 1e-15));
+            CHECK(signal.target_hedge_trade > 0.0 || want.net > 0.0);
+        }
     }
 }
 
 void TestClamp() {
     Spec spec;
+    spec.min_threshold = 0.02;
+    spec.max_threshold = 0.10;
+    const te::DynamicHedge raised = Eval(spec);
+    CHECK(raised.status == te::DynamicHedgeStatus::Valid);
+    CHECK(Near(raised.raw_delta_threshold, 0.01, 1e-12));
+    CHECK(Near(raised.dynamic_delta_threshold, 0.02, 1e-12));
+    CHECK(raised.is_min_threshold_applied);
+    CHECK(!raised.is_max_threshold_applied);
+    CHECK(raised.actual_threshold_multiplier && Near(*raised.actual_threshold_multiplier, 10, 1e-12));
+    CHECK(raised.hedge_cost_ratio && Near(*raised.hedge_cost_ratio, 0.1, 1e-12));
+    CHECK(raised.gamma_retention_factor && Near(*raised.gamma_retention_factor, 0.9, 1e-12));
+
+    spec.min_threshold = 0.001;
     spec.max_threshold = 0.005;
-    spec.with_costs = 0.40;
-    const te::DynamicHedge row = Eval(spec);
-    CHECK(row.status == te::DynamicHedgeStatus::Valid);
-    CHECK(Near(row.raw_delta_threshold, 0.01, 1e-12));
-    CHECK(Near(row.applied_delta_threshold, 0.005, 1e-12));
-    CHECK(row.max_threshold_applied);
-    CHECK(!row.min_threshold_applied);
-    CHECK(row.hedge_price_threshold && Near(*row.hedge_price_threshold, 0.25, 1e-12));
-    CHECK(row.hedge_cost_ratio && Near(*row.hedge_cost_ratio, 0.40, 1e-12));
-    CHECK(row.gamma_retention_factor && Near(*row.gamma_retention_factor, 0.60, 1e-12));
-    CHECK(row.break_even_rv_total && Near(*row.break_even_rv_total, 0.40 / std::sqrt(0.60), 1e-12));
+    const te::DynamicHedge capped = Eval(spec);
+    CHECK(capped.status == te::DynamicHedgeStatus::Valid);
+    CHECK(Near(capped.dynamic_delta_threshold, 0.005, 1e-12));
+    CHECK(capped.is_max_threshold_applied);
+    CHECK(!capped.is_below_critical_threshold);
+    CHECK(capped.actual_threshold_multiplier && Near(*capped.actual_threshold_multiplier, 2.5, 1e-12));
+    CHECK(capped.hedge_cost_ratio && Near(*capped.hedge_cost_ratio, 0.4, 1e-12));
+    CHECK(capped.gamma_retention_factor && Near(*capped.gamma_retention_factor, 0.6, 1e-12));
 
-    spec.max_threshold = 0.0015;
-    spec.delta = 0.50;
-    spec.futures_position = -0.50 + 0.002;
-    const te::DynamicHedge conflict = Eval(spec);
-    CHECK(conflict.status == te::DynamicHedgeStatus::RiskCostConflict);
-    CHECK(Near(conflict.applied_delta_threshold, 0.0015, 1e-12));
-    CHECK(conflict.hedge_cost_ratio && Near(*conflict.hedge_cost_ratio, 1.333333, 1e-6));
-    CHECK(conflict.gamma_retention_factor && Near(*conflict.gamma_retention_factor, -0.333333, 1e-6));
-    CHECK(!conflict.break_even_rv_total);
-    CHECK(conflict.hedge_required);
-    CHECK(Near(conflict.residual_delta + conflict.hedge_quantity, 0.0, 1e-15));
-}
+    spec.min_threshold = 0.0005;
+    spec.max_threshold = 0.001;
+    const te::DynamicHedge blocked = Eval(spec);
+    CHECK(blocked.status == te::DynamicHedgeStatus::Valid);
+    CHECK(Near(blocked.dynamic_delta_threshold, 0.001, 1e-12));
+    CHECK(blocked.is_max_threshold_applied);
+    CHECK(blocked.is_below_critical_threshold);
+    CHECK(blocked.gamma_retention_factor && Near(*blocked.gamma_retention_factor, -1.0, 1e-12));
 
-void TestSignal() {
-    struct Want {
-        double delta;
-        double position;
-        double residual;
-        bool required;
-        double quantity;
-    };
-    const Want table[] = {
-        {0.500, -0.500, 0.000, false, 0},  {0.505, -0.500, 0.005, false, 0},
-        {0.510, -0.500, 0.010, true, -0.010}, {0.515, -0.500, 0.015, true, -0.015},
-        {0.485, -0.500, -0.015, true, 0.015},
-    };
-    Spec spec;
-    for (const Want& want : table) {
-        spec.delta = want.delta;
-        spec.futures_position = want.position;
-        const te::DynamicHedge row = Eval(spec);
-        CHECK(row.status == te::DynamicHedgeStatus::Valid);
-        CHECK(Near(row.applied_delta_threshold, 0.01, 1e-12));
-        CHECK(Near(row.residual_delta, want.residual, 1e-12));
-        CHECK(row.hedge_required == want.required);
-        CHECK(Near(row.hedge_quantity, want.quantity, 1e-12));
-        if (!want.required) {
-            CHECK(row.hedge_quantity == 0.0);
-        } else {
-            CHECK(Near(row.residual_delta + row.hedge_quantity, 0.0, 1e-15));
-        }
-    }
-
-    spec.delta = 0.508;
-    spec.futures_position = -0.500;
-    spec.multiplier = 5;
-    const te::DynamicHedge wide = Eval(spec);
-    CHECK(!wide.hedge_required);
-    spec.multiplier = 2;
-    const te::DynamicHedge tight = Eval(spec);
-    CHECK(tight.hedge_required);
-    CHECK(Near(tight.residual_delta, wide.residual_delta, 0.0));
+    te::TotalBreakEvenMarket market;
+    market.forward = 100;
+    market.theta = -6;
+    market.option_round_trip = 0.22;
+    market.hedge_unit_cost = 0.05;
+    market.quotes_ok = true;
+    te::TotalBreakEvenModel model;
+    model.gamma = 0.02;
+    model.break_even_rv = std::sqrt(0.06);
+    const te::HoldingHorizon week = *te::MakeHoldingHorizon(7.0 * 86400.0);
+    te::TotalBreakEven priced;
+    te::FillTotalBreakEven(market, model, std::sqrt(0.174714285714), blocked.dynamic_delta_threshold, week, 1,
+                           priced);
+    CHECK(priced.status == te::TotalBreakEvenStatus::HedgeCostsExceedGammaIncome);
+    CHECK(!priced.break_even_rv_total);
 }
 
 void TestBreakEven() {
-    struct Want {
-        double multiplier;
-        double percent;
-    };
-    const Want table[] = {
-        {1.25, 89.4427}, {1.5, 69.2820}, {2, 56.5685}, {3, 48.9898},
-        {5, 44.7214},    {10, 42.1637},  {20, 41.0391},
-    };
-    Spec spec;
-    spec.min_threshold = 1e-8;
-    spec.max_threshold = 1;
-    spec.with_costs = 0.40;
-    double previous = 1e9;
-    for (const Want& want : table) {
-        spec.multiplier = want.multiplier;
-        const te::DynamicHedge row = Eval(spec);
-        const double retention = 1.0 - 1.0 / want.multiplier;
-        const double rv = 0.40 / std::sqrt(retention);
-        CHECK(row.status == te::DynamicHedgeStatus::Valid);
-        CHECK(row.break_even_rv_total && Near(*row.break_even_rv_total, rv, 1e-12));
-        CHECK(Near(*row.break_even_rv_total * 100.0, want.percent, 5e-4));
-        CHECK(*row.break_even_rv_total < previous);
-        previous = *row.break_even_rv_total;
-    }
+    const te::DynamicHedge hedge = Eval(Spec{});
+    CHECK(Near(hedge.dynamic_delta_threshold, 0.01, 1e-12));
+    CHECK(hedge.gamma_retention_factor && Near(*hedge.gamma_retention_factor, 0.8, 1e-12));
+
+    te::StrikeAnalytics analytics;
+    analytics.gamma = 0.02;
+    CHECK(te::FillGammaScores(analytics, 100, -6, 1e-12, false));
+    const te::TradeCost cost = te::MakeTradeCost(2.90, 3.10, 0.01, true);
+    CHECK(cost.round_trip && Near(*cost.round_trip, 0.22, 1e-12));
+    const te::HoldingHorizon week = *te::MakeHoldingHorizon(7.0 * 86400.0);
+    te::HorizonCost horizon;
+    te::FillCostBreakEven(analytics, 100, -6, 1, cost, week, horizon);
+    const double inside = 2.0 * (6.0 + 0.22 / (7.0 / 365.0)) / (0.02 * 100.0 * 100.0);
+    CHECK(horizon.break_even_rv_with_costs && Near(*horizon.break_even_rv_with_costs, std::sqrt(inside), 1e-12));
+    CHECK(Near(*horizon.break_even_rv_with_costs, std::sqrt(0.174714285714), 1e-12));
+
+    te::TotalBreakEvenMarket market;
+    market.forward = 100;
+    market.theta = -6;
+    market.option_round_trip = *cost.round_trip;
+    market.hedge_unit_cost = 0.05;
+    market.quotes_ok = true;
+    te::TotalBreakEvenModel model;
+    model.gamma = 0.02;
+    model.break_even_rv = analytics.break_even_rv;
+    te::TotalBreakEven linked;
+    te::FillTotalBreakEven(market, model, horizon.break_even_rv_with_costs, hedge.dynamic_delta_threshold, week, 1,
+                           linked);
+    te::TotalBreakEven fixed;
+    te::FillTotalBreakEven(market, model, horizon.break_even_rv_with_costs, 0.01, week, 1, fixed);
+    CHECK(linked.status == te::TotalBreakEvenStatus::Valid);
+    CHECK(fixed.status == te::TotalBreakEvenStatus::Valid);
+    CHECK(linked.break_even_rv_total && fixed.break_even_rv_total);
+    CHECK(Near(*linked.break_even_rv_total, *fixed.break_even_rv_total, 1e-12));
+    CHECK(Near(*linked.break_even_rv_total, std::sqrt(0.218392857143), 1e-12));
+    CHECK(Near(*linked.break_even_rv_total * 100.0, 46.73, 0.005));
+    CHECK(linked.gamma_retention_factor && Near(*linked.gamma_retention_factor, 0.8, 1e-12));
 }
 
-void TestEdges() {
+void TestProperties() {
+    Spec base;
+    const te::DynamicHedge first = Eval(base);
+    Spec richer = base;
+    richer.gamma = 0.04;
+    const te::DynamicHedge doubled_gamma = Eval(richer);
+    CHECK(Near(doubled_gamma.raw_delta_threshold, 2.0 * first.raw_delta_threshold, 1e-12));
+    CHECK(Near(*doubled_gamma.hedge_price_threshold, *first.hedge_price_threshold, 1e-12));
+
+    richer = base;
+    richer.unit = 0.10;
+    const te::DynamicHedge doubled_cost = Eval(richer);
+    CHECK(Near(doubled_cost.raw_delta_threshold, 2.0 * first.raw_delta_threshold, 1e-12));
+    CHECK(Near(*doubled_cost.hedge_price_threshold, 2.0 * *first.hedge_price_threshold, 1e-12));
+
+    richer = base;
+    richer.multiplier = 10;
+    const te::DynamicHedge doubled_m = Eval(richer);
+    CHECK(Near(doubled_m.raw_delta_threshold, 2.0 * first.raw_delta_threshold, 1e-12));
+
     Spec spec;
     spec.gamma = 0;
     spec.min_threshold = 0.001;
     spec.delta = 0.01;
-    spec.futures_position = 0;
     const te::DynamicHedge flat = Eval(spec);
     CHECK(flat.status == te::DynamicHedgeStatus::Valid);
     CHECK(flat.critical_delta_threshold == 0.0);
     CHECK(flat.raw_delta_threshold == 0.0);
-    CHECK(Near(flat.applied_delta_threshold, 0.001, 1e-15));
-    CHECK(flat.min_threshold_applied);
+    CHECK(Near(flat.dynamic_delta_threshold, 0.001, 1e-15));
+    CHECK(flat.is_min_threshold_applied);
     CHECK(!flat.hedge_price_threshold);
+    CHECK(!flat.hedge_relative_price_threshold);
+    CHECK(!flat.hedge_price_threshold_bps);
     CHECK(!flat.hedge_cost_ratio);
     CHECK(!flat.gamma_retention_factor);
-    CHECK(!flat.break_even_rv_total);
-    CHECK(flat.hedge_required);
-    CHECK(Near(flat.hedge_quantity, -0.01, 1e-15));
+    CHECK(!flat.actual_threshold_multiplier);
+    CHECK(flat.should_hedge);
+    CHECK(Near(flat.target_hedge_trade, -0.01, 1e-15));
 
     spec = Spec{};
     spec.unit = 0;
-    spec.with_costs = 0.40;
     spec.min_threshold = 0.001;
     const te::DynamicHedge free = Eval(spec);
-    CHECK(free.status == te::DynamicHedgeStatus::Valid);
     CHECK(free.critical_delta_threshold == 0.0);
     CHECK(free.raw_delta_threshold == 0.0);
-    CHECK(Near(free.applied_delta_threshold, 0.001, 1e-15));
+    CHECK(Near(free.dynamic_delta_threshold, 0.001, 1e-15));
     CHECK(free.hedge_cost_ratio && *free.hedge_cost_ratio == 0.0);
     CHECK(free.gamma_retention_factor && *free.gamma_retention_factor == 1.0);
-    CHECK(free.hedge_price_threshold && Near(*free.hedge_price_threshold, 0.001 / 0.02, 1e-12));
-    CHECK(free.break_even_rv_total && Near(*free.break_even_rv_total, 0.40, 1e-12));
+    CHECK(!free.actual_threshold_multiplier);
 
     spec = Spec{};
     spec.gamma = -0.02;
-    spec.with_costs = 0.40;
-    spec.min_threshold = 1e-8;
-    spec.max_threshold = 1;
     const te::DynamicHedge negative = Eval(spec);
     CHECK(negative.status == te::DynamicHedgeStatus::Valid);
-    CHECK(Near(negative.critical_delta_threshold, 0.002, 1e-12));
-    CHECK(Near(negative.applied_delta_threshold, 0.01, 1e-12));
+    CHECK(Near(negative.dynamic_delta_threshold, 0.01, 1e-12));
     CHECK(negative.hedge_price_threshold && Near(*negative.hedge_price_threshold, 0.5, 1e-12));
     CHECK(!negative.hedge_cost_ratio);
     CHECK(!negative.gamma_retention_factor);
-    CHECK(!negative.break_even_rv_total);
 
     spec = Spec{};
     spec.fresh = false;
     spec.delta = 0.6;
-    spec.futures_position = -0.5;
+    spec.hedge_position = -0.5;
     const te::DynamicHedge stale = Eval(spec);
     CHECK(stale.status == te::DynamicHedgeStatus::StaleMarketData);
-    CHECK(!stale.hedge_required);
-    CHECK(stale.hedge_quantity == 0.0);
-    CHECK(Near(stale.applied_delta_threshold, 0.01, 1e-12));
+    CHECK(!stale.should_hedge);
+    CHECK(stale.target_hedge_trade == 0.0);
+    CHECK(Near(stale.dynamic_delta_threshold, 0.01, 1e-12));
 
     spec = Spec{};
     spec.model = te::DeltaHedgeModel::StickyMoneyness;
     spec.model_ok = false;
-    spec.delta = 0.6;
-    const te::DynamicHedge blind = Eval(spec);
-    CHECK(blind.status == te::DynamicHedgeStatus::InvalidSmile);
-    CHECK(!blind.hedge_required);
-    CHECK(!blind.hedge_price_threshold);
-
+    CHECK(Eval(spec).status == te::DynamicHedgeStatus::InvalidSmile);
     spec.model = te::DeltaHedgeModel::Standard;
     spec.model_ok = false;
     CHECK(Eval(spec).status == te::DynamicHedgeStatus::Valid);
 
+    spec = Spec{};
+    spec.critical = 0.002;
+    const te::DynamicHedge reused = Eval(spec);
+    CHECK(Near(reused.critical_delta_threshold, 0.002, 1e-15));
+    CHECK(Near(reused.dynamic_delta_threshold, 0.01, 1e-12));
+
     CHECK(!te::MakeDeltaThresholdBand(0, 0.1));
     CHECK(!te::MakeDeltaThresholdBand(0.2, 0.1));
-    CHECK(!te::MakeDeltaThresholdBand(-0.01, 0.1));
     spec = Spec{};
-    spec.min_threshold = 0;
+    spec.forward = 0;
     CHECK(Eval(spec).status == te::DynamicHedgeStatus::InvalidInput);
     spec = Spec{};
     spec.unit = -0.01;
@@ -341,82 +400,85 @@ void TestNonFinite() {
     CHECK(!te::MakeDeltaThresholdBand(kNan, 0.1));
     CHECK(!te::MakeDeltaThresholdBand(0.01, kInf));
 
-    const te::DeltaThresholdBand band = *te::MakeDeltaThresholdBand(0.001, 0.1);
+    const te::DeltaThresholdBand band = *te::MakeDeltaThresholdBand(1e-8, 1);
     const te::HedgeMultiplier multiplier = *te::MakeHedgeMultiplier(5);
     te::DynamicHedgeView view;
+    view.forward = 100;
     view.gamma = 0.02;
     view.delta = 0.1;
-    view.futures_position = 0;
     view.hedge_unit_cost = 0.05;
     view.quotes_fresh = true;
     te::DynamicHedge row;
 
-    view.gamma = kNan;
+    view.forward = kNan;
     te::FillDynamicHedge(view, band, multiplier, row);
     CHECK(row.status == te::DynamicHedgeStatus::InvalidInput);
-    CHECK(!row.hedge_required);
-    view.gamma = kInf;
+    CHECK(!row.should_hedge);
+    view.forward = kInf;
     te::FillDynamicHedge(view, band, multiplier, row);
     CHECK(row.status == te::DynamicHedgeStatus::InvalidInput);
 
+    view.forward = 100;
+    view.gamma = kNan;
+    te::FillDynamicHedge(view, band, multiplier, row);
+    CHECK(row.status == te::DynamicHedgeStatus::InvalidInput);
+    view.gamma = kInf;
+    te::FillDynamicHedge(view, band, multiplier, row);
+    CHECK(row.status == te::DynamicHedgeStatus::InvalidInput);
     view.gamma = 0.02;
     view.delta = kNan;
     te::FillDynamicHedge(view, band, multiplier, row);
     CHECK(row.status == te::DynamicHedgeStatus::InvalidInput);
     view.delta = 0.1;
-    view.futures_position = kInf;
+    view.hedge_position = kInf;
     te::FillDynamicHedge(view, band, multiplier, row);
     CHECK(row.status == te::DynamicHedgeStatus::InvalidInput);
-    view.futures_position = 0;
+    view.hedge_position = 0;
     view.hedge_unit_cost = kNan;
     te::FillDynamicHedge(view, band, multiplier, row);
     CHECK(row.status == te::DynamicHedgeStatus::InvalidInput);
     view.hedge_unit_cost = 0.05;
-    view.break_even_rv_with_costs = kNan;
+    view.critical_delta_threshold = kNan;
     te::FillDynamicHedge(view, band, multiplier, row);
     CHECK(row.status == te::DynamicHedgeStatus::InvalidInput);
-    CHECK(!row.break_even_rv_total);
+    CHECK(!row.should_hedge);
 }
 
 void TestGrid() {
     const std::vector<te::HedgeMultiplier> multipliers = te::MakeHedgeMultipliers(te::DefaultHedgeMultipliers());
-    CHECK(multipliers.size() == 7);
-    CHECK(multipliers.front().multiplier == 1.25);
+    CHECK(multipliers.size() == 6);
+    CHECK(multipliers.front().multiplier == 1.5);
     CHECK(multipliers.back().multiplier == 20);
     const te::DeltaThresholdBand band = *te::MakeDeltaThresholdBand(1e-8, 1);
     te::DynamicHedgeView view;
+    view.forward = 100;
     view.gamma = 0.02;
-    view.delta = 0;
     view.hedge_unit_cost = 0.05;
-    view.break_even_rv_with_costs = 0.40;
     view.quotes_fresh = true;
     std::vector<te::DynamicHedge> rows(multipliers.size());
     CHECK(te::FillDynamicHedgeGrid(view, band, multipliers, rows));
-    double best = 1e9;
-    std::size_t best_at = 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         CHECK(rows[i].status == te::DynamicHedgeStatus::Valid);
-        CHECK(rows[i].hedge_threshold_multiplier == multipliers[i].multiplier);
-        CHECK(rows[i].break_even_rv_total);
-        if (*rows[i].break_even_rv_total < best) {
-            best = *rows[i].break_even_rv_total;
-            best_at = i;
+        CHECK(rows[i].threshold_multiplier == multipliers[i].multiplier);
+        if (i > 0) {
+            CHECK(rows[i].dynamic_delta_threshold > rows[i - 1].dynamic_delta_threshold);
+            CHECK(rows[i].residual_delta_rms > rows[i - 1].residual_delta_rms);
         }
     }
-    CHECK(best_at == rows.size() - 1);
-    CHECK(rows[4].hedge_threshold_multiplier == 5);
-    CHECK(Near(rows[4].applied_delta_threshold, 0.01, 1e-12));
-
+    CHECK(Near(rows[3].dynamic_delta_threshold, 0.01, 1e-12));
     te::DynamicHedge one;
-    te::FillDynamicHedge(view, band, multipliers[4], one);
-    CHECK(*one.break_even_rv_total == *rows[4].break_even_rv_total);
+    te::FillDynamicHedge(view, band, multipliers[3], one);
+    CHECK(one.dynamic_delta_threshold == rows[3].dynamic_delta_threshold);
 
-    rows[0].applied_delta_threshold = 123;
-    CHECK(!te::FillDynamicHedgeGrid(view, band, multipliers, std::span<te::DynamicHedge>(rows.data(), rows.size() - 1)));
-    CHECK(rows[0].applied_delta_threshold == 123);
+    rows[0].dynamic_delta_threshold = 123;
+    CHECK(!te::FillDynamicHedgeGrid(view, band, multipliers,
+                                    std::span<te::DynamicHedge>(rows.data(), rows.size() - 1)));
+    CHECK(rows[0].dynamic_delta_threshold == 123);
 
-    const double mixed[] = {2.0, 1.0, 5.0};
-    CHECK(te::MakeHedgeMultipliers(mixed).size() == 2);
+    const double mixed[] = {2.0, 1.0, 0.5, 5.0};
+    const std::vector<te::HedgeMultiplier> kept = te::MakeHedgeMultipliers(mixed);
+    CHECK(kept.size() == 3);
+    CHECK(kept[1].multiplier == 1.0);
 }
 
 }  // namespace
@@ -425,11 +487,11 @@ int main() {
     TestBasic();
     TestMultipliers();
     TestUnitCost();
-    TestGamma();
-    TestClamp();
+    TestGammas();
     TestSignal();
+    TestClamp();
     TestBreakEven();
-    TestEdges();
+    TestProperties();
     TestNonFinite();
     TestGrid();
     if (g_failures != 0) {
