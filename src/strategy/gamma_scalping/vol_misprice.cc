@@ -276,13 +276,34 @@ void VolMisprice::Reset() {
     filter.level = 0.0;
     filter.variance = 0.0;
     fair_vol = 0.0;
-    Clear(strike_vols, obs_r, obs_q, state_x, state_p, state_strikes_, kalman_col_, kalman_gain_);
+    Clear(strike_vols, obs_r, obs_q, state_x, state_p, state_strikes_, kalman_col_, kalman_gain_, sides_);
     obs_l = 0;
     has_mid_ = false;
     last_mid_ = 0.0;
     last_bar_ns_ = 0;
     sumsq_ = 0.0;
     n_bars_ = 0.0;
+}
+
+bool SameStrike(double left, double right) noexcept {
+    const double scale = std::max(1.0, std::max(std::abs(left), std::abs(right)));
+    return std::abs(left - right) <= 1e-6 * scale;
+}
+
+VolMisprice::SideLevel& VolMisprice::FindSide(double strike_k, OptionRight side) {
+    for (SideLevel& row : sides_) {
+        if (row.right == side && SameStrike(row.strike, strike_k)) {
+            return row;
+        }
+    }
+    SideLevel created;
+    created.strike = strike_k;
+    created.right = side;
+    if (!(created.filter.level > 0.0) && fair_vol > 0.0) {
+        created.filter.level = fair_vol;
+    }
+    sides_.push_back(std::move(created));
+    return sides_.back();
 }
 
 void VolMisprice::NoteFuture(double mid, std::uint64_t time_ns) {
@@ -318,56 +339,136 @@ void VolMisprice::NoteFuture(double mid, std::uint64_t time_ns) {
     }
 }
 
+void ApplyGap(VolMisprice& strategy, Target& target, double gap) {
+    const int size = std::max(strategy.qty, 0);
+    if (gap >= strategy.edge_in) {
+        target.option = -size;
+    } else if (gap <= -strategy.edge_in) {
+        target.option = size;
+    } else if (std::abs(gap) <= strategy.edge_out) {
+        target.option = 0;
+    }
+    const int limit = std::max(strategy.position_limit, 0);
+    target.option = std::clamp(target.option, -limit, limit);
+}
+
+void Hedge(VolMisprice& strategy, Target& target, Position position, double forward) {
+    if (!(strategy.filter.level > 0.0)) {
+        return;
+    }
+    const Black76 spec{
+        .forward = forward,
+        .strike = strategy.strike,
+        .vol = strategy.filter.level,
+        .expiry = strategy.expiry,
+        .discount = strategy.discount,
+    };
+    const double delta = PriceGreeks(strategy.right, spec).delta;
+    const double net = position.option * delta + position.future;
+    if (std::abs(net) > strategy.hedge_band) {
+        target.future = -position.option * delta;
+    }
+}
+
+// False when this touch has no usable mid vol. Updates `slot` when it does.
+bool Observe(VolMisprice& strategy, VolFilter& slot, OptionRight side, double strike_k, const Touch& option,
+             double forward) {
+    const double mid = 0.5 * (option.bid + option.ask);
+    const auto iv_bid = ImpliedVol(side, forward, strike_k, strategy.expiry, option.bid, strategy.discount);
+    const auto iv_ask = ImpliedVol(side, forward, strike_k, strategy.expiry, option.ask, strategy.discount);
+    const auto iv_mid = ImpliedVol(side, forward, strike_k, strategy.expiry, mid, strategy.discount);
+    if (!iv_bid || !iv_ask || !iv_mid || !(*iv_ask >= *iv_bid)) {
+        return false;
+    }
+    return UpdateVol(slot, *iv_mid, *iv_ask - *iv_bid);
+}
+
 Target VolMisprice::OnTick(const Market& market, Position position) {
     quoted_ = false;
     Target target;
     target.option = position.option;
     target.future = position.future;
-    const ChainQuote quote = FindQuote(market.chain, expiry_date, strike, right == OptionRight::Call);
-    const std::optional<Touch> future = Best(quote.future, quote.future_tick);
+    const ExpiryNode* node = ActiveExpiry(market.chain, expiry_date);
+    const std::optional<Touch> future = node == nullptr ? std::nullopt : Best(node->future, node->future_tick);
     const double forward = future ? 0.5 * (future->bid + future->ask) : 0.0;
     if (future) {
         NoteFuture(forward, market.time_ns);
-        FillStrikeVols(ActiveExpiry(market.chain, expiry_date), forward);
+        FillStrikeVols(node, forward);
     } else {
         Clear(strike_vols, obs_r, obs_q, state_x, state_p, state_strikes_, kalman_col_, kalman_gain_);
         obs_l = 0;
     }
-    const std::optional<Touch> option = Best(quote.option, quote.option_tick);
-    if (!future || !option || !(fair_vol > 0.0)) {
+    if (!future || !(fair_vol > 0.0) || node == nullptr) {
         return target;
     }
 
-    const double mid = 0.5 * (option->bid + option->ask);
-    const auto iv_bid = ImpliedVol(right, forward, strike, expiry, option->bid, discount);
-    const auto iv_ask = ImpliedVol(right, forward, strike, expiry, option->ask, discount);
-    const auto iv_mid = ImpliedVol(right, forward, strike, expiry, mid, discount);
-    if (!iv_bid || !iv_ask || !iv_mid || !(*iv_ask >= *iv_bid) || !UpdateVol(filter, *iv_mid, *iv_ask - *iv_bid)) {
+    // An open option stays on its contract. The position is one integer, so
+    // another strike cannot be entered until this one is flat.
+    if (position.option != 0 && strike > 0.0) {
+        const ChainQuote quote = FindQuote(market.chain, expiry_date, strike, right == OptionRight::Call);
+        const std::optional<Touch> option = Best(quote.option, quote.option_tick);
+        if (!option || !Observe(*this, filter, right, strike, *option, forward)) {
+            return target;
+        }
+        quoted_ = true;
+        ApplyGap(*this, target, filter.level - fair_vol);
+        Hedge(*this, target, position, forward);
         return target;
     }
 
+    bool touched_current = false;
+    bool any = false;
+    double best_gap = 0;
+    double best_strike = 0;
+    OptionRight best_right = OptionRight::Call;
+    const auto consider = [&](OptionRight side, const Book* book, double tick, double strike_k) {
+        const std::optional<Touch> option = Best(book, tick);
+        if (!option) {
+            return;
+        }
+        const bool current = strike > 0.0 && side == right && SameStrike(strike, strike_k);
+        VolFilter* slot = current ? &filter : &FindSide(strike_k, side).filter;
+        if (!Observe(*this, *slot, side, strike_k, *option, forward)) {
+            return;
+        }
+        if (current) {
+            touched_current = true;
+        }
+        const double gap = slot->level - fair_vol;
+        if (std::abs(gap) < edge_in) {
+            return;
+        }
+        const bool closer_strike = any && std::abs(std::abs(gap) - std::abs(best_gap)) <= 1e-15 &&
+                                   (strike_k < best_strike ||
+                                    (SameStrike(strike_k, best_strike) && side == OptionRight::Call &&
+                                     best_right == OptionRight::Put));
+        if (!any || std::abs(gap) > std::abs(best_gap) + 1e-15 || closer_strike) {
+            any = true;
+            best_gap = gap;
+            best_strike = strike_k;
+            best_right = side;
+        }
+    };
+    for (const StrikeNode& level : node->strikes) {
+        consider(OptionRight::Call, level.call, level.call_tick, level.strike);
+        consider(OptionRight::Put, level.put, level.put_tick, level.strike);
+    }
+    if (any && !(strike > 0.0 && best_right == right && SameStrike(strike, best_strike))) {
+        if (strike > 0.0) {
+            FindSide(strike, right).filter = filter;
+        }
+        filter = FindSide(best_strike, best_right).filter;
+        strike = best_strike;
+        right = best_right;
+    }
+    if (!any && !touched_current) {
+        return target;
+    }
     quoted_ = true;
-    const double gap = filter.level - fair_vol;
-    const int size = std::max(qty, 0);
-    if (gap >= edge_in) {
-        target.option = -size;
-    } else if (gap <= -edge_in) {
-        target.option = size;
-    } else if (std::abs(gap) <= edge_out) {
-        target.option = 0;
+    if (any) {
+        ApplyGap(*this, target, filter.level - fair_vol);
     }
-    const int limit = std::max(position_limit, 0);
-    target.option = std::clamp(target.option, -limit, limit);
-
-    if (!(filter.level > 0.0)) {
-        return target;
-    }
-    const Black76 spec{.forward = forward, .strike = strike, .vol = filter.level, .expiry = expiry, .discount = discount};
-    const double delta = PriceGreeks(right, spec).delta;
-    const double net = position.option * delta + position.future;
-    if (std::abs(net) > hedge_band) {
-        target.future = -position.option * delta;
-    }
+    Hedge(*this, target, position, forward);
     return target;
 }
 

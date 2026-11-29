@@ -31,6 +31,11 @@ private:
         std::uint64_t time_ns = 0;
         std::uint64_t order_id = 0;
         std::string instrument;
+        // 'C' or 'P' for an option. Zero for a future.
+        char right = 0;
+        bool has_strike = false;
+        double strike = 0;
+        int expiry = 0;
         int sign = 0;
         std::uint64_t qty = 0;
         double price = 0;

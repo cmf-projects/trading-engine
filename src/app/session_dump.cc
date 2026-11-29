@@ -1,12 +1,14 @@
 #include "app/session_dump.hpp"
 
 #include "book/book.hpp"
+#include "book/chain.hpp"
 #include "log/log.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 
 namespace te {
 namespace {
@@ -31,6 +33,14 @@ void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::ui
     fill.time_ns = time_ns;
     fill.order_id = order_id;
     fill.instrument = std::move(instrument);
+    if (const std::optional<LegDesc> leg = DescribeEncoded(fill.instrument, tick_size_)) {
+        fill.expiry = leg->expiry;
+        if (leg->kind == LegKind::Call || leg->kind == LegKind::Put) {
+            fill.right = leg->kind == LegKind::Call ? 'C' : 'P';
+            fill.has_strike = true;
+            fill.strike = leg->strike;
+        }
+    }
     fill.sign = sign;
     fill.qty = qty;
     fill.price = px.value_or(0.0);
@@ -86,13 +96,34 @@ void SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass
         out << "mode\t" << Mode(cfg_) << "\n";
         out << "population\t" << cfg_.population_id << "\n";
         out << "slot\t" << slot_id << "\n";
-        out << "kind\ttime_ns\tid\tinstrument\tsign\tqty\tprice\n";
+        out << "kind\ttime_ns\tid\tinstrument\tright\tstrike\texpiry\tsign\tqty\tprice\n";
         slot.wrote = true;
     }
     for (std::size_t i = slot.flushed; i < slot.fills.size(); ++i) {
         const Fill& fill = slot.fills[i];
-        out << "fill\t" << fill.time_ns << "\t" << fill.order_id << "\t" << fill.instrument << "\t" << fill.sign
-            << "\t" << fill.qty << "\t" << fill.price << "\n";
+        out << "fill\t" << fill.time_ns << "\t" << fill.order_id << "\t" << fill.instrument << "\t";
+        if (fill.right == 'C' || fill.right == 'P') {
+            out << fill.right;
+        } else {
+            out << '-';
+        }
+        out << '\t';
+        if (fill.has_strike) {
+            const auto flags = out.flags();
+            const auto precision = out.precision();
+            out << std::defaultfloat << std::setprecision(8) << fill.strike;
+            out.flags(flags);
+            out.precision(precision);
+        } else {
+            out << '-';
+        }
+        out << '\t';
+        if (fill.expiry > 0) {
+            out << fill.expiry;
+        } else {
+            out << '-';
+        }
+        out << "\t" << fill.sign << "\t" << fill.qty << "\t" << fill.price << "\n";
     }
     slot.flushed = slot.fills.size();
 }
@@ -252,8 +283,6 @@ void SessionDump::WriteModel(std::uint32_t slot_id, const VolMisprice& strategy)
     out << "kalman_level = " << strategy.filter.level << "\n";
     out << "kalman_variance = " << strategy.filter.variance << "\n";
     out << "q = " << strategy.q << "\n";
-    out << "strike = " << strategy.strike << "\n";
-    out << "expiry_date = " << strategy.expiry_date << "\n";
     out << "edge_in = " << strategy.edge_in << "\n";
     out << "edge_out = " << strategy.edge_out << "\n";
     out << "hedge_band = " << strategy.hedge_band << "\n";

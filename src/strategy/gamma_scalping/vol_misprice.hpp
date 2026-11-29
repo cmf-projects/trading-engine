@@ -30,9 +30,13 @@
 // observation the IV has no drift. x and P stay put while the strike set is
 // unchanged. A new set of strikes initializes them again.
 //
-// OnTick reads its strike from the chain (expiry_date 0 means the chain has
-// one expiry). Deeper levels stay on the book. The option bid, ask, and mid become
-// implied vol. The mid and the width IV(ask)-IV(bid) go into the Kalman filter.
+// While the option position is flat, OnTick walks every two-sided call and
+// put on the expiry (expiry_date 0 means the chain has one expiry). Each side
+// keeps its own Kalman level. The side whose level sits farthest outside
+// edge_in of fair_vol becomes strike and right, and that is the option traded.
+// An open option position stays on that contract until edge_out flattens it.
+// Deeper levels stay on the book. The option bid, ask, and mid become implied
+// vol. The mid and the width IV(ask)-IV(bid) go into that side's Kalman filter.
 // The remembered level is compared with realized vol of the futures mid.
 // Each step of at least one bar adds r^2 to the sum and the elapsed bars to
 // the count, including a gap. Nothing is dropped. fair_vol =
@@ -154,6 +158,16 @@ private:
     // correct() does not allocate.
     std::vector<double> kalman_col_;
     std::vector<double> kalman_gain_;
+
+    // Kalman level of a call or put that is not the contract in `filter`.
+    // `filter` itself is the level of strike/right once one has been chosen.
+    struct SideLevel {
+        double strike = 0;
+        OptionRight right = OptionRight::Call;
+        VolFilter filter;
+    };
+    std::vector<SideLevel> sides_;
+    [[nodiscard]] SideLevel& FindSide(double strike, OptionRight side);
 
     bool quoted_ = false;
     bool has_mid_ = false;

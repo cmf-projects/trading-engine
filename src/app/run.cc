@@ -84,27 +84,14 @@ void LogBooks(std::uint64_t pop_ts, const Books& books, int trades) {
 }
 
 void Arm(VolMisprice& strategy, const Chain& chain) {
-    const ExpiryNode* node = nullptr;
-    if (strategy.expiry_date == 0) {
-        for (const ExpiryNode& expiry : chain.expiries) {
-            if (expiry.future != nullptr && !expiry.strikes.empty()) {
-                strategy.expiry_date = expiry.expiry;
-                break;
-            }
-        }
-    }
-    for (const ExpiryNode& expiry : chain.expiries) {
-        if (expiry.expiry == strategy.expiry_date) {
-            node = &expiry;
-            break;
-        }
-    }
-    if (node == nullptr || node->strikes.empty() || strategy.strike > 0.0) {
+    if (strategy.expiry_date != 0) {
         return;
     }
-    strategy.strike = node->strikes.front().strike;
-    if (node->strikes.front().call == nullptr && node->strikes.front().put != nullptr) {
-        strategy.right = OptionRight::Put;
+    for (const ExpiryNode& expiry : chain.expiries) {
+        if (expiry.future != nullptr && !expiry.strikes.empty()) {
+            strategy.expiry_date = expiry.expiry;
+            return;
+        }
     }
 }
 
@@ -305,17 +292,14 @@ void BindLegs(Books& books, VolMisprice& strategy, std::span<const LegDesc> legs
     for (const SlotBooks& slot : books.slots()) {
         books.Bind(slot.slot_id, legs);
     }
-    if (strategy.strike != 0.0) {
+    if (strategy.expiry_date != 0) {
         return;
     }
     for (const SlotBooks& slot : books.slots()) {
         Arm(strategy, slot.chain);
-        if (strategy.strike == 0.0) {
-            continue;
+        if (strategy.expiry_date != 0) {
+            return;
         }
-        LOG_INFO("strategy strike={} expiry={} right={}", strategy.strike, strategy.expiry_date,
-                 strategy.right == OptionRight::Call ? "C" : "P");
-        return;
     }
 }
 
@@ -325,13 +309,20 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
     intentions.clear();
     Position held = SeenPosition(filled, live);
     for (const SlotBooks& slot : books.slots()) {
-        if (strategy.expiry_date != 0 && strategy.strike > 0.0) {
+        if (strategy.expiry_date != 0) {
             strategy.expiry = YearFraction(strategy.expiry_date, time_ns);
         }
         Market market;
         market.chain = slot.chain;
         market.time_ns = time_ns;
+        const double strike_before = strategy.strike;
+        const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, held);
+        if (strategy.strike > 0.0 &&
+            (strategy.strike != strike_before || strategy.right != right_before)) {
+            LOG_INFO("strategy strike={} expiry={} right={}", strategy.strike, strategy.expiry_date,
+                     strategy.right == OptionRight::Call ? "C" : "P");
+        }
         const ChainQuote quote = FindQuote(slot.chain, strategy.expiry_date, strategy.strike,
                                             strategy.right == OptionRight::Call);
         const std::size_t from = intentions.size();

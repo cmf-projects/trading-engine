@@ -667,6 +667,53 @@ void TestCorrect() {
     }
 }
 
+void TestFlatScanPicksRicherStrike() {
+    te::VolMisprice strategy = MakeStrategy();
+    const std::uint64_t now = WarmRv(strategy);
+    const te::Book future = MakeBook(100, 100);
+    const te::Book calm =
+        MakeBook(PremiumAt(te::OptionRight::Call, 100, 0.199), PremiumAt(te::OptionRight::Call, 100, 0.201));
+    const te::Book rich =
+        MakeBook(PremiumAt(te::OptionRight::Call, 110, 0.249), PremiumAt(te::OptionRight::Call, 110, 0.251));
+    const te::Leg legs[] = {
+        {&future, kTick, te::LegKind::Future, 20260615, 0},
+        {&calm, kTick, te::LegKind::Call, 20260615, 100},
+        {&rich, kTick, te::LegKind::Call, 20260615, 110},
+    };
+    te::Market market;
+    market.chain = te::BuildChain(legs);
+    market.time_ns = now;
+    const te::Target target = strategy.OnTick(market, {});
+    CHECK(strategy.quoted());
+    CHECK(Near(strategy.strike, 110, 1e-9));
+    CHECK(strategy.right == te::OptionRight::Call);
+    CHECK(target.option == -1);
+    CHECK(strategy.filter.level - strategy.fair_vol >= strategy.edge_in);
+}
+
+void TestOpenPositionDoesNotSwitchStrike() {
+    te::VolMisprice strategy = MakeStrategy();
+    const std::uint64_t now = WarmRv(strategy);
+    strategy.filter.level = 0.206;
+    const te::Book future = MakeBook(100, 100);
+    const te::Book held =
+        MakeBook(PremiumAt(te::OptionRight::Call, 100, 0.205), PremiumAt(te::OptionRight::Call, 100, 0.207));
+    const te::Book rich =
+        MakeBook(PremiumAt(te::OptionRight::Call, 110, 0.249), PremiumAt(te::OptionRight::Call, 110, 0.251));
+    const te::Leg legs[] = {
+        {&future, kTick, te::LegKind::Future, 20260615, 0},
+        {&held, kTick, te::LegKind::Call, 20260615, 100},
+        {&rich, kTick, te::LegKind::Call, 20260615, 110},
+    };
+    te::Market market;
+    market.chain = te::BuildChain(legs);
+    market.time_ns = now;
+    const te::Position position{.option = 1, .future = 0};
+    const te::Target target = strategy.OnTick(market, position);
+    CHECK(Near(strategy.strike, 100, 1e-9));
+    CHECK(target.option == 1);
+}
+
 void TestMissingBookKeepsPosition() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
@@ -700,6 +747,8 @@ int main() {
     TestFilterInit();
     TestPredict();
     TestCorrect();
+    TestFlatScanPicksRicherStrike();
+    TestOpenPositionDoesNotSwitchStrike();
     TestMissingBookKeepsPosition();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
