@@ -54,7 +54,10 @@ enum class PortfolioViolation : std::uint8_t {
     Vanna,
     Volga,
     Step,
-    Nan
+    Nan,
+    SkewVega,
+    CurvatureVega,
+    VolatilityStress
 };
 
 enum class PoolMode { AllHardValid, TopStrikeScore, TopConservativePnL, Union, Pareto };
@@ -101,6 +104,8 @@ struct PortfolioLeg {
     double strike_score = 0;
     double conservative_pnl = 0;
     bool on_pareto = false;
+    // Absolute IV. Zero means the leg has no vol input for a stress limit.
+    double filtered_iv = 0;
 };
 
 struct PortfolioLimits {
@@ -116,8 +121,11 @@ struct PortfolioLimits {
     std::optional<double> max_portfolio_vega;
     std::optional<double> max_abs_portfolio_vanna;
     std::optional<double> max_portfolio_volga;
-    // Accepted and stored. A volatility-surface stress is step 21.
     std::optional<double> max_volatility_stress_loss;
+    std::optional<double> max_abs_skew_vega;
+    std::optional<double> max_abs_curvature_vega;
+    std::optional<double> max_volatility_risk_ratio;
+    std::optional<double> min_break_even_iv_drop;
 };
 
 // One expiration, one future, one forecast. The forecast is the future's,

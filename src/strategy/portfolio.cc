@@ -1,4 +1,5 @@
 #include "strategy/portfolio.hpp"
+#include "strategy/vol_risk.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -606,6 +607,26 @@ PortfolioSnapshot PriceFromTotals(const PortfolioTotals& totals, std::span<const
     }
     if (limits.max_portfolio_volga && totals.volga > *limits.max_portfolio_volga) {
         AddViolation(snap, PortfolioViolation::Volga);
+    }
+    if ((limits.max_abs_skew_vega || limits.max_abs_curvature_vega) && spec.forward > 0.0) {
+        const double k_scale = 0.10;
+        double skew = 0;
+        double curvature = 0;
+        for (std::size_t i = 0; i < legs.size() && i < quantities.size(); ++i) {
+            if (!(quantities[i] > 0.0) || !(legs[i].strike > 0.0)) {
+                continue;
+            }
+            const double z = std::log(legs[i].strike / spec.forward) / k_scale;
+            const double money = quantities[i] * legs[i].option_multiplier * legs[i].vega;
+            skew += money * z;
+            curvature += money * z * z;
+        }
+        if (limits.max_abs_skew_vega && std::abs(skew) > *limits.max_abs_skew_vega) {
+            AddViolation(snap, PortfolioViolation::SkewVega);
+        }
+        if (limits.max_abs_curvature_vega && std::abs(curvature) > *limits.max_abs_curvature_vega) {
+            AddViolation(snap, PortfolioViolation::CurvatureVega);
+        }
     }
     bool liquidity = totals.steps_ok;
     for (std::size_t i = 0; i < legs.size() && i < quantities.size(); ++i) {
@@ -1352,6 +1373,70 @@ void OptimizePortfolio(std::span<const PortfolioLeg> legs, const PortfolioSpec& 
         const HedgeComparison hedges = CompareHedging(book, best, spec, limits);
         CopySnapshot(chosen_snap, hedges, out);
         FillPositions(book, best, out);
+        const bool stress_limit = limits.max_volatility_stress_loss.has_value() ||
+                                  limits.max_volatility_risk_ratio.has_value() ||
+                                  limits.min_break_even_iv_drop.has_value();
+        if (stress_limit) {
+            std::vector<VolLeg> vol_legs;
+            vol_legs.reserve(book.size());
+            bool missing_iv = false;
+            for (std::size_t i = 0; i < book.size(); ++i) {
+                if (!(best[i] > 0.0)) {
+                    continue;
+                }
+                if (!(book[i].filtered_iv > 0.0)) {
+                    missing_iv = true;
+                }
+                VolLeg leg;
+                leg.instrument_id = book[i].instrument_id;
+                leg.strike = book[i].strike;
+                leg.option_type = book[i].option_type;
+                leg.quantity = best[i];
+                leg.multiplier = book[i].option_multiplier;
+                leg.expiry = book[i].time_to_expiration > 0.0 ? book[i].time_to_expiration : spec.expiration;
+                leg.iv = book[i].filtered_iv;
+                leg.delta = book[i].delta;
+                leg.gamma = book[i].gamma;
+                leg.theta = book[i].theta;
+                leg.vega = book[i].vega;
+                leg.vanna = book[i].vanna;
+                leg.volga = book[i].volga;
+                vol_legs.push_back(leg);
+            }
+            PortfolioRiskView view;
+            view.forward = spec.forward;
+            view.expiration = spec.expiration;
+            view.conservative_pnl = out.portfolio_conservative_expected_pnl;
+            view.expected_net_pnl = out.portfolio_expected_net_pnl;
+            view.futures_position = out.target_futures_position;
+            view.futures_multiplier = spec.futures.multiplier;
+            view.book = BookKind::Target;
+            ShockSpec mandatory;
+            mandatory.kind = IvShockKind::Factor;
+            mandatory.factor.level = -0.03;
+            VolRiskLimits gate;
+            gate.enabled = true;
+            gate.max_volatility_stress_loss = limits.max_volatility_stress_loss;
+            gate.max_volatility_risk_ratio = limits.max_volatility_risk_ratio;
+            gate.min_break_even_iv_drop = limits.min_break_even_iv_drop;
+            const PortfolioVolatilityRiskResult risk =
+                missing_iv ? PortfolioVolatilityRiskResult{}
+                           : AssessBook(view, vol_legs, mandatory, gate, {}, {});
+            if (missing_iv || !risk.is_risk_limit_satisfied) {
+                out = {};
+                out.is_valid = true;
+                out.is_empty_portfolio = true;
+                out.status = PortfolioStatus::Valid;
+                out.objective_value = 0;
+                out.is_budget_satisfied = true;
+                out.is_liquidity_satisfied = true;
+                out.is_risk_satisfied = false;
+                out.constraint_violations[0] = PortfolioViolation::VolatilityStress;
+                out.violation_count = 1;
+                out.expiration = spec.expiration;
+                out.underlying_instrument_id = spec.underlying_instrument_id;
+            }
+        }
     }
     if (out.termination_reason == StopReason::Completed && !config.run_exhaustive && !config.run_local &&
         !config.run_greedy && !config.run_pairs && !config.run_single) {
