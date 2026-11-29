@@ -229,6 +229,12 @@ void TestAbsoluteAndReturn() {
     int top[] = {0, 1, 2};
     te::PartialSortCandidateIds(view, te::RankKey::StrikeScore, top, 2);
     CHECK(rows[top[0]].strike == 100 && rows[top[1]].strike == 90);
+
+    rows[0].break_even_rv_with_boundary_costs = 0.30;
+    rows[1].break_even_rv_with_boundary_costs = 0.10;
+    rows[2].break_even_rv_with_boundary_costs = 0.20;
+    te::SortCandidateIds(view, te::RankKey::BreakEven, ids);
+    CHECK(rows[ids[0]].strike == 100 && rows[ids[1]].strike == 110 && rows[ids[2]].strike == 90);
 }
 
 void TestVolMargin() {
@@ -336,6 +342,24 @@ void TestLiquidity() {
 
     const te::Liquidity posted_zero = te::MeasureLiquidity(2.80, 3.00, 2.90, 20, 0.0, 0.0);
     CHECK(posted_zero.entry_coverage && *posted_zero.entry_coverage == 0.0);
+
+    te::StrikeOffer offer = Option(100, 2.90, 3.00);
+    offer.ask_quantity = 10;
+    offer.bid_quantity = 30;
+    te::RankPolicy policy = Policy();
+    policy.option_quantity = 20;
+    policy.filter.min_entry_coverage = 1;
+    te::RankResult ranked;
+    te::RankOffers(std::span<const te::StrikeOffer>(&offer, 1), policy, ranked);
+    CHECK(ranked.candidates.size() == 1);
+    CHECK(!ranked.candidates[0].is_eligible);
+    CHECK(ranked.groups[0].by_strike_score.empty());
+    CHECK(te::HasRejectReason(ranked.candidates[0], te::RejectReason::EntryCoverage));
+    CHECK(te::HasRejectReason(ranked.candidates[0], te::RejectReason::AskSize));
+    CHECK(ranked.candidates[0].entry_liquidity_coverage &&
+          Near(*ranked.candidates[0].entry_liquidity_coverage, 0.5, 1e-12));
+    CHECK(ranked.candidates[0].exit_liquidity_coverage &&
+          Near(*ranked.candidates[0].exit_liquidity_coverage, 1.5, 1e-12));
 }
 
 void TestBudget() {

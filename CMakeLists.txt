@@ -85,7 +85,8 @@ add_library(te_strategy
   src/strategy/discrete_hedge.cc
   src/strategy/realized_vol.cc
   src/strategy/expected_pnl.cc
-  src/strategy/strike_rank.cc)
+  src/strategy/strike_rank.cc
+  src/strategy/portfolio.cc)
 target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
 if(NOT Eigen3_FOUND)
@@ -207,6 +208,14 @@ add_executable(strike_rank_test tests/strike_rank_test.cc)
 target_link_libraries(strike_rank_test PRIVATE te_strategy)
 target_compile_options(strike_rank_test PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(portfolio_test tests/portfolio_test.cc)
+target_link_libraries(portfolio_test PRIVATE te_strategy)
+target_compile_options(portfolio_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(portfolio_bench tests/portfolio_bench.cc)
+target_link_libraries(portfolio_bench PRIVATE te_strategy)
+target_compile_options(portfolio_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
+
 add_executable(strike_rank_bench tests/strike_rank_bench.cc)
 target_link_libraries(strike_rank_bench PRIVATE te_strategy)
 target_compile_options(strike_rank_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
@@ -257,5 +266,6 @@ add_test(NAME discrete_hedge COMMAND discrete_hedge_test)
 add_test(NAME realized_vol COMMAND realized_vol_test)
 add_test(NAME expected_pnl COMMAND expected_pnl_test)
 add_test(NAME strike_rank COMMAND strike_rank_test)
+add_test(NAME portfolio COMMAND portfolio_test)
 add_test(NAME book COMMAND book_test)
 add_test(NAME bus COMMAND bus_test)

@@ -369,6 +369,9 @@ struct RankPolicy {
     int top_k = 0;
     bool keep_rejected = true;
     bool pareto = false;
+    // ExistingEstimate keeps step 16. Brownian recomputes the final hedge from
+    // the forecast variance so a single name stays comparable with a portfolio.
+    FinalHedgeModel final_hedge = FinalHedgeModel::ExistingEstimate;
     // Empty selects DefaultStrikeScenarioMultipliers. The memory must outlive the call.
     std::span<const double> scenario_multipliers{};
 };

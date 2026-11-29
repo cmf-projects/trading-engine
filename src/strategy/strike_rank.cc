@@ -206,8 +206,18 @@ enum class OptionalOrder { Ascending, Descending };
     return 0;
 }
 
+struct ScenarioHedge {
+    bool brownian = false;
+    double delta_fut = 0;
+    double gamma_fut = 0;
+    double forward = 0;
+    double cost_per_contract = 0;
+    double base_final = 0;
+};
+
 void SummarizeScenarios(const PnLFactors& factors, double integrated, double forecast_rv, double base_pnl,
-                        std::span<const double> multipliers, StrikeCandidate& row) noexcept {
+                        std::span<const double> multipliers, StrikeCandidate& row,
+                        const ScenarioHedge& hedge = {}) noexcept {
     row.base_expected_pnl = base_pnl;
     row.worst_scenario_pnl = base_pnl;
     row.positive_scenario_count = 0;
@@ -227,16 +237,25 @@ void SummarizeScenarios(const PnLFactors& factors, double integrated, double for
         if (!scenario.is_valid) {
             continue;
         }
-        if (!any || scenario.expected_net_pnl < row.worst_scenario_pnl) {
-            row.worst_scenario_pnl = scenario.expected_net_pnl;
+        double pnl = scenario.expected_net_pnl;
+        if (hedge.brownian) {
+            const BrownianFinal close = EstimateBrownianFinal(hedge.delta_fut, hedge.gamma_fut, hedge.forward, variance,
+                                                              hedge.cost_per_contract);
+            if (!close.ok) {
+                continue;
+            }
+            pnl += hedge.base_final - close.estimated_cost;
+        }
+        if (!any || pnl < row.worst_scenario_pnl) {
+            row.worst_scenario_pnl = pnl;
         }
         any = true;
         ++row.total_scenario_count;
-        if (scenario.expected_net_pnl > 0.0) {
+        if (pnl > 0.0) {
             ++row.positive_scenario_count;
         }
         if (Close(multiplier, 1.0)) {
-            row.base_expected_pnl = scenario.expected_net_pnl;
+            row.base_expected_pnl = pnl;
         }
     }
 }
@@ -326,7 +345,22 @@ void PriceQuantity(const StrikeOffer& offer, const RankPolicy& policy, double qu
         return;
     }
     const double premium = scale * offer.ask;
-    const double final_cost = std::abs(initial.futures_position) * trade->cost_per_contract;
+    const double delta_fut = sticky ? futures->delta_effective : futures->delta;
+    const double gamma_fut = sticky ? futures->gamma_effective : futures->gamma;
+    const double years = policy.holding_seconds / kSecondsPerYear;
+    const double integrated = offer.forecast_has_integrated ? offer.forecast_integrated_variance
+                                                            : offer.forecast_rv * offer.forecast_rv * years;
+    const bool brownian = policy.final_hedge == FinalHedgeModel::Brownian;
+    double final_cost = std::abs(initial.futures_position) * trade->cost_per_contract;
+    if (brownian) {
+        const BrownianFinal close =
+            EstimateBrownianFinal(delta_fut, gamma_fut, offer.forward, integrated, trade->cost_per_contract);
+        if (!close.ok) {
+            row.setup_ok = false;
+            return;
+        }
+        final_cost = close.estimated_cost;
+    }
     if (!Finite(premium) || premium < 0.0 || !Finite(final_cost)) {
         row.setup_ok = false;
         return;
@@ -387,9 +421,6 @@ void PriceQuantity(const StrikeOffer& offer, const RankPolicy& policy, double qu
 
     PnLStatus status = PnLStatus::InvalidInput;
     const PnLFactors factors = PrepareExpectedPnL(input, status);
-    const double years = policy.holding_seconds / kSecondsPerYear;
-    const double integrated = offer.forecast_has_integrated ? offer.forecast_integrated_variance
-                                                            : offer.forecast_rv * offer.forecast_rv * years;
     const ConservativeForecast cut = MakeConservativeForecast(offer.forecast_rv, policy.forecast_haircut, years,
                                                               integrated, true);
     if (!factors.ready || !cut.ok) {
@@ -406,11 +437,48 @@ void PriceQuantity(const StrikeOffer& offer, const RankPolicy& policy, double qu
     } else {
         row.conservative_ok = true;
         row.conservative_expected_pnl = conservative.expected_net_pnl;
+        if (brownian) {
+            const BrownianFinal cons_close = EstimateBrownianFinal(
+                delta_fut, gamma_fut, offer.forward, cut.conservative_integrated_variance, trade->cost_per_contract);
+            if (!cons_close.ok) {
+                row.conservative_ok = false;
+            } else {
+                row.conservative_expected_pnl += final_cost - cons_close.estimated_cost;
+            }
+        }
     }
 
     const std::span<const double> scenarios = policy.scenario_multipliers.empty() ? DefaultStrikeScenarioMultipliers()
                                                                                   : policy.scenario_multipliers;
-    SummarizeScenarios(factors, integrated, offer.forecast_rv, priced.expected_net_pnl, scenarios, row);
+    ScenarioHedge scenario_hedge;
+    if (brownian) {
+        scenario_hedge.brownian = true;
+        scenario_hedge.delta_fut = delta_fut;
+        scenario_hedge.gamma_fut = gamma_fut;
+        scenario_hedge.forward = offer.forward;
+        scenario_hedge.cost_per_contract = trade->cost_per_contract;
+        scenario_hedge.base_final = final_cost;
+        auto net_at = [&](double rv) {
+            ExpectedPnLResult tmp;
+            const double variance = rv * rv * years;
+            EvaluateExpectedPnL(factors, variance, rv, tmp);
+            if (!tmp.is_valid) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            const BrownianFinal close =
+                EstimateBrownianFinal(delta_fut, gamma_fut, offer.forward, variance, trade->cost_per_contract);
+            if (!close.ok) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            return tmp.expected_net_pnl + final_cost - close.estimated_cost;
+        };
+        const BreakEvenRoot root = BisectBreakEven(net_at, 5.0, 1e-8, 60);
+        row.break_even_rv_with_boundary_costs.reset();
+        if (root.search == BreakEvenSearch::Found && root.rv && *root.rv > 0.0) {
+            row.break_even_rv_with_boundary_costs = root.rv;
+        }
+    }
+    SummarizeScenarios(factors, integrated, offer.forecast_rv, priced.expected_net_pnl, scenarios, row, scenario_hedge);
 
     const DeltaStress stress = ResidualDeltaStress(row.initial_residual_delta, offer.futures.multiplier, offer.forward,
                                                    policy.stress_move_fraction);

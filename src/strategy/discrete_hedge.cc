@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 
 namespace te {
 namespace {
@@ -343,6 +344,35 @@ FinalHedge PlanFinalHedge(double futures_position, const LotRules& rules, double
         plan.status = DiscreteHedgeStatus::NumericalError;
     }
     return plan;
+}
+
+BrownianFinal EstimateBrownianFinal(double delta_in_futures, double gamma_in_futures, double forward,
+                                    double integrated_variance, double cost_per_contract) {
+    BrownianFinal out;
+    if (!Finite(delta_in_futures) || !Finite(gamma_in_futures) || !Finite(forward) || !(forward > 0.0) ||
+        !Finite(integrated_variance) || integrated_variance < 0.0 || !Finite(cost_per_contract) ||
+        cost_per_contract < 0.0) {
+        return out;
+    }
+    out.price_move_std = forward * std::sqrt(integrated_variance);
+    out.delta_move_std = std::abs(gamma_in_futures) * out.price_move_std;
+    const double mu = delta_in_futures;
+    const double width = out.delta_move_std;
+    if (!(width > 0.0)) {
+        out.expected_absolute_position = std::abs(mu);
+    } else {
+        const double z = std::abs(mu) / (std::sqrt(2.0) * width);
+        const double gaussian = std::exp(-(mu * mu) / (2.0 * width * width));
+        out.expected_absolute_position =
+            width * std::sqrt(2.0 / std::numbers::pi) * gaussian + std::abs(mu) * std::erf(z);
+    }
+    out.estimated_cost = cost_per_contract * out.expected_absolute_position;
+    out.ok = Finite(out.price_move_std) && Finite(out.delta_move_std) && Finite(out.expected_absolute_position) &&
+             Finite(out.estimated_cost);
+    if (!out.ok) {
+        return {};
+    }
+    return out;
 }
 
 BoundaryBreakEven BreakEvenWithBoundaryCosts(double forward, double position_gamma, double position_theta,

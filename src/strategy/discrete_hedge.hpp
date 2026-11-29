@@ -17,6 +17,7 @@
 
 #include "strategy/dynamic_hedge.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
@@ -188,6 +189,78 @@ void FillDiscreteHedge(DeltaHedgeModel model, const PositionExposure& position, 
 
 [[nodiscard]] FinalHedge PlanFinalHedge(double futures_position, const LotRules& rules, double cost_per_contract,
                                         bool allow_close_below_min);
+
+// ExistingEstimate repeats the opening futures size. Brownian is the mean
+// absolute ending futures position if the option delta is normal: mean mu,
+// standard deviation |gamma| * F * sqrt(V). It ignores the lot, the hedge
+// threshold, and gamma convexity. A zero opening delta does not make it zero.
+enum class FinalHedgeModel { ExistingEstimate, Brownian };
+
+enum class BreakEvenSearch : std::uint8_t { Found, BeyondRange, NoFiniteRoot, Invalid };
+
+struct BreakEvenRoot {
+    BreakEvenSearch search = BreakEvenSearch::Invalid;
+    std::optional<double> rv;
+    int iterations = 0;
+};
+
+struct BrownianFinal {
+    double price_move_std = 0;
+    double delta_move_std = 0;
+    double expected_absolute_position = 0;
+    double estimated_cost = 0;
+    bool ok = false;
+};
+
+// mu is the option delta in futures, before the lot rounding.
+[[nodiscard]] BrownianFinal EstimateBrownianFinal(double delta_in_futures, double gamma_in_futures, double forward,
+                                                  double integrated_variance, double cost_per_contract);
+
+// net_at_rv(0) and net_at_rv(max) decide the bracket. A negative value at the
+// top of an increasing curve is BeyondRange, not proof that no root exists.
+template <class Fn>
+[[nodiscard]] BreakEvenRoot BisectBreakEven(Fn&& net_at_rv, double max_rv, double tolerance, int max_iterations) {
+    BreakEvenRoot out;
+    if (!(max_rv > 0.0) || !std::isfinite(max_rv) || !(tolerance > 0.0) || max_iterations < 1) {
+        return out;
+    }
+    const double low_pnl = net_at_rv(0.0);
+    const double high_pnl = net_at_rv(max_rv);
+    out.iterations = 2;
+    if (!std::isfinite(low_pnl) || !std::isfinite(high_pnl)) {
+        return out;
+    }
+    if (low_pnl >= 0.0) {
+        out.search = BreakEvenSearch::Found;
+        out.rv = 0.0;
+        return out;
+    }
+    if (high_pnl < 0.0) {
+        out.search = high_pnl > low_pnl ? BreakEvenSearch::BeyondRange : BreakEvenSearch::NoFiniteRoot;
+        return out;
+    }
+    double lo = 0.0;
+    double hi = max_rv;
+    for (int i = 0; i < max_iterations; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        const double pnl = net_at_rv(mid);
+        ++out.iterations;
+        if (!std::isfinite(pnl)) {
+            return out;
+        }
+        if (pnl >= 0.0) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+        if (hi - lo <= tolerance) {
+            break;
+        }
+    }
+    out.search = BreakEvenSearch::Found;
+    out.rv = hi;
+    return out;
+}
 
 // position_gamma and position_theta are monetary. option_round_trip_monetary is too.
 [[nodiscard]] BoundaryBreakEven BreakEvenWithBoundaryCosts(double forward, double position_gamma,

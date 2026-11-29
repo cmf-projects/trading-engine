@@ -13,7 +13,7 @@ std::uint64_t g_allocs = 0;
 
 }  // namespace
 
-void* operator new(std::size_t n) {
+__attribute__((noinline)) void* operator new(std::size_t n) {
     ++g_allocs;
     if (void* ptr = std::malloc(n == 0 ? 1 : n)) {
         return ptr;
@@ -23,13 +23,13 @@ void* operator new(std::size_t n) {
 
 void* operator new[](std::size_t n) { return operator new(n); }
 
-void operator delete(void* ptr) noexcept { std::free(ptr); }
+__attribute__((noinline)) void operator delete(void* ptr) noexcept { std::free(ptr); }
 
-void operator delete[](void* ptr) noexcept { std::free(ptr); }
+__attribute__((noinline)) void operator delete[](void* ptr) noexcept { std::free(ptr); }
 
-void operator delete(void* ptr, std::size_t) noexcept { operator delete(ptr); }
+__attribute__((noinline)) void operator delete(void* ptr, std::size_t) noexcept { operator delete(ptr); }
 
-void operator delete[](void* ptr, std::size_t) noexcept { operator delete[](ptr); }
+__attribute__((noinline)) void operator delete[](void* ptr, std::size_t) noexcept { operator delete[](ptr); }
 
 int main() {
     constexpr int kRows = 10000;
