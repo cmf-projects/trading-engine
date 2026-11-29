@@ -198,6 +198,40 @@ void TestDeltaHedge() {
     CHECK(Near(target.future, -delta, 1e-9));
 }
 
+void TestZeroBandFollowsGamma() {
+    te::VolMisprice strategy = MakeStrategy();
+    strategy.hedge_band = 0;
+    strategy.hedge_cost_ticks = 1;
+    strategy.hedge_multiple = 10'000;
+    const std::uint64_t now = WarmRv(strategy);
+    strategy.filter.level = 0.206;
+    const te::Book future = MakeBook(100, 100);
+    const te::Book option = MakeBook(Premium(0.205), Premium(0.207));
+    te::Market market = MakeMarket(future, option);
+    market.time_ns = now;
+    const te::Position held{.option = 100, .future = 0};
+    const te::Target hedged = strategy.OnTick(market, held);
+    CHECK(strategy.live_hedge_band > 0.5);
+    const double delta = te::PriceGreeks(te::OptionRight::Call,
+                                          {.forward = 100,
+                                           .strike = 100,
+                                           .vol = strategy.filter.level,
+                                           .expiry = 1,
+                                           .discount = 1})
+                             .delta;
+    CHECK(Near(hedged.future, -100 * delta, 1e-6));
+
+    te::Position matched = held;
+    matched.future = hedged.future;
+    const te::Target still = strategy.OnTick(market, matched);
+    CHECK(Near(still.future, matched.future, 1e-9));
+
+    te::Position late = matched;
+    late.future += strategy.live_hedge_band + 1;
+    const te::Target again = strategy.OnTick(market, late);
+    CHECK(std::abs(again.future - late.future) > 1);
+}
+
 void TestFuturePositionStays() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
@@ -738,6 +772,7 @@ int main() {
     TestGapInsideBandExits();
     TestHoldsBetweenThresholds();
     TestDeltaHedge();
+    TestZeroBandFollowsGamma();
     TestFuturePositionStays();
     TestGapAccumulates();
     TestEachStrikeBidAskMidVol();

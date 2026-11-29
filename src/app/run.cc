@@ -518,6 +518,9 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     strategy.qty = cfg.qty;
     strategy.position_limit = cfg.position_limit;
     strategy.hedge_band = cfg.hedge_band;
+    strategy.live_hedge_band = cfg.hedge_band;
+    strategy.hedge_cost_ticks = cfg.hedge_cost_ticks;
+    strategy.hedge_multiple = cfg.hedge_multiple;
     strategy.rv_bars = cfg.rv_bars;
     strategy.q = cfg.strategy_q;
     LOG_INFO("strategy mode={} edge_in={} edge_out={} qty={} hedge_band={} q={}", cfg.strategy_mode, strategy.edge_in,

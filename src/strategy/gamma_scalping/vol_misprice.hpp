@@ -49,8 +49,12 @@
 //   otherwise the current option position is kept.
 // The target is clamped to +/- position_limit. edge_out must be below edge_in.
 // Delta of the option already held is hedged with the future: when
-// |option * delta + future| exceeds hedge_band, the future target becomes
-// -option * delta. Gamma is the bet and is not hedged. A future's vanna and
+// |option * delta + future| exceeds the hedge band, the future target becomes
+// -option * delta. A positive hedge_band is that band, in futures. Zero
+// recomputes it each tick as
+//   max(0.5, hedge_multiple * hedge_cost_ticks * |option| * gamma * tick)
+// so the euro must move several round-trip costs before a one-future
+// adjustment is worth paying. Gamma is the bet and is not hedged. A future's vanna and
 // volga are zero, so one future cannot take them off. A one-sided book or an
 // unsolvable premium leaves the option target unchanged.
 
@@ -102,7 +106,14 @@ public:
     double edge_out = 0.003;
     int qty = 1;
     int position_limit = 1;
+    // Positive: fixed band in futures. Zero: recompute from gamma each tick.
     double hedge_band = 0.2;
+    // Round trip of one future, in price ticks. Used only when hedge_band is 0.
+    double hedge_cost_ticks = 1;
+    // How many round trips the euro move must be worth before a rehedge.
+    double hedge_multiple = 12;
+    // Band used on the last hedge decision. Equals hedge_band when that is positive.
+    double live_hedge_band = 0.2;
     OptionRight right = OptionRight::Call;
     double strike = 0;
     // YYYYMMDD of the expiry node. Zero selects the chain when it has one expiry.

@@ -352,7 +352,28 @@ void ApplyGap(VolMisprice& strategy, Target& target, double gap) {
     target.option = std::clamp(target.option, -limit, limit);
 }
 
-void Hedge(VolMisprice& strategy, Target& target, Position position, double forward) {
+// Fixed hedge_band, or a gamma band when that config value is zero.
+// The gamma band is how many futures of error equal hedge_multiple round trips.
+// Rounding to a whole future cannot express less than half a contract.
+double HedgeBand(VolMisprice& strategy, double gamma, Position position, double tick) {
+    if (strategy.hedge_band > 0.0) {
+        strategy.live_hedge_band = strategy.hedge_band;
+        return strategy.hedge_band;
+    }
+    const double contracts = std::abs(static_cast<double>(position.option));
+    double band = 0.5;
+    if (contracts > 0.0 && gamma > 0.0 && tick > 0.0 && strategy.hedge_cost_ticks > 0.0 &&
+        strategy.hedge_multiple > 0.0) {
+        band = strategy.hedge_multiple * strategy.hedge_cost_ticks * contracts * gamma * tick;
+        if (band < 0.5) {
+            band = 0.5;
+        }
+    }
+    strategy.live_hedge_band = band;
+    return band;
+}
+
+void Hedge(VolMisprice& strategy, Target& target, Position position, double forward, double tick) {
     if (!(strategy.filter.level > 0.0)) {
         return;
     }
@@ -363,10 +384,10 @@ void Hedge(VolMisprice& strategy, Target& target, Position position, double forw
         .expiry = strategy.expiry,
         .discount = strategy.discount,
     };
-    const double delta = PriceGreeks(strategy.right, spec).delta;
-    const double net = position.option * delta + position.future;
-    if (std::abs(net) > strategy.hedge_band) {
-        target.future = -position.option * delta;
+    const Black76Greeks greeks = PriceGreeks(strategy.right, spec);
+    const double net = position.option * greeks.delta + position.future;
+    if (std::abs(net) > HedgeBand(strategy, greeks.gamma, position, tick)) {
+        target.future = -position.option * greeks.delta;
     }
 }
 
@@ -412,7 +433,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
         quoted_ = true;
         ApplyGap(*this, target, filter.level - fair_vol);
-        Hedge(*this, target, position, forward);
+        Hedge(*this, target, position, forward, node->future_tick);
         return target;
     }
 
@@ -468,7 +489,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     if (any) {
         ApplyGap(*this, target, filter.level - fair_vol);
     }
-    Hedge(*this, target, position, forward);
+    Hedge(*this, target, position, forward, node->future_tick);
     return target;
 }
 

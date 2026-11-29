@@ -285,7 +285,7 @@ void SessionDump::WriteModel(std::uint32_t slot_id, const VolMisprice& strategy)
     out << "q = " << strategy.q << "\n";
     out << "edge_in = " << strategy.edge_in << "\n";
     out << "edge_out = " << strategy.edge_out << "\n";
-    out << "hedge_band = " << strategy.hedge_band << "\n";
+    out << "hedge_band = " << strategy.live_hedge_band << "\n";
 }
 
 void SessionDump::Finish(const VolMisprice& strategy) {

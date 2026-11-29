@@ -28,6 +28,8 @@ struct Config {
     int qty = 1;
     int position_limit = 1;
     double hedge_band = 0.2;
+    double hedge_cost_ticks = 1;
+    double hedge_multiple = 12;
     int rv_bars = 15;
     double strategy_q = 0.001;
     std::string dump_dir = "dump";

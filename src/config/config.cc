@@ -119,6 +119,8 @@ Config LoadConfig(const std::string& path) {
         number("edge_in", cfg.edge_in);
         number("edge_out", cfg.edge_out);
         number("hedge_band", cfg.hedge_band);
+        number("hedge_cost_ticks", cfg.hedge_cost_ticks);
+        number("hedge_multiple", cfg.hedge_multiple);
         number("q", cfg.strategy_q);
         integer("qty", cfg.qty);
         integer("position_limit", cfg.position_limit);
