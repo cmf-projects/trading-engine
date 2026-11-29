@@ -87,7 +87,8 @@ add_library(te_strategy
   src/strategy/expected_pnl.cc
   src/strategy/strike_rank.cc
   src/strategy/portfolio.cc
-  src/strategy/vol_risk.cc)
+  src/strategy/vol_risk.cc
+  src/strategy/open_book.cc)
 target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
 if(NOT Eigen3_FOUND)
@@ -217,6 +218,14 @@ add_executable(vol_risk_test tests/vol_risk_test.cc)
 target_link_libraries(vol_risk_test PRIVATE te_strategy)
 target_compile_options(vol_risk_test PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(open_book_test tests/open_book_test.cc)
+target_link_libraries(open_book_test PRIVATE te_strategy)
+target_compile_options(open_book_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(open_book_bench tests/open_book_bench.cc)
+target_link_libraries(open_book_bench PRIVATE te_strategy)
+target_compile_options(open_book_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
+
 add_executable(vol_risk_bench tests/vol_risk_bench.cc)
 target_link_libraries(vol_risk_bench PRIVATE te_strategy)
 target_compile_options(vol_risk_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
@@ -277,5 +286,6 @@ add_test(NAME expected_pnl COMMAND expected_pnl_test)
 add_test(NAME strike_rank COMMAND strike_rank_test)
 add_test(NAME portfolio COMMAND portfolio_test)
 add_test(NAME vol_risk COMMAND vol_risk_test)
+add_test(NAME open_book COMMAND open_book_test)
 add_test(NAME book COMMAND book_test)
 add_test(NAME bus COMMAND bus_test)
