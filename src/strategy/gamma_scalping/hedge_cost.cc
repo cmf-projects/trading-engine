@@ -1,4 +1,4 @@
-#include "strategy/hedge_cost.hpp"
+#include "strategy/gamma_scalping/hedge_cost.hpp"
 
 #include <cmath>
 #include <limits>

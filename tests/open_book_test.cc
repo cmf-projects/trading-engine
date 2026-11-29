@@ -1,5 +1,5 @@
-#include "strategy/gamma_score.hpp"
-#include "strategy/open_book.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
+#include "strategy/gamma_scalping/open_book.hpp"
 
 #include <cmath>
 #include <fstream>

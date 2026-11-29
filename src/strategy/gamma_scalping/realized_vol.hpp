@@ -14,7 +14,7 @@
 // variance across the holding period. A horizon that crosses a close without
 // an overnight model is incomplete.
 
-#include "strategy/gamma_score.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include <cstddef>
 #include <cstdint>

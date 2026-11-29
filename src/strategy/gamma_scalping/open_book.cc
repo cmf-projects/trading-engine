@@ -1,9 +1,9 @@
-#include "strategy/open_book.hpp"
+#include "strategy/gamma_scalping/open_book.hpp"
 
 #include "book/book.hpp"
 #include "log/log.hpp"
-#include "strategy/gamma_score.hpp"
-#include "strategy/portfolio.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
+#include "strategy/gamma_scalping/portfolio.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -24,7 +24,7 @@
 // and slippage are already in futures price units, on the same position size
 // as gamma.
 
-#include "strategy/gamma_score.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include <cstddef>
 #include <optional>

@@ -20,6 +20,18 @@ struct Config {
     std::uint64_t delta_ns = 30'000'000;
     std::int64_t step_ns = 100'000'000;
     std::string impact_lambda = "1e-15";
+    // Present when the file has [strategy]. The feed still runs with these defaults otherwise.
+    bool has_strategy = false;
+    std::string strategy_mode = "train";
+    double edge_in = 0.01;
+    double edge_out = 0.003;
+    int qty = 1;
+    int position_limit = 1;
+    double hedge_band = 0.2;
+    int rv_bars = 15;
+    double strategy_q = 0.001;
+    std::string dump_dir = "dump";
+    int dump_batch_trades = 20;
 };
 
 // Reads uds_path and population_id. The feed keys are optional and keep the

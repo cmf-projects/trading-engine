@@ -1,4 +1,4 @@
-#include "strategy/gamma_score.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include <chrono>
 #include <cstdint>

@@ -10,8 +10,8 @@
 // position, or consume a fill. A full search is not meant to run on every
 // quote. Reoptimize gates use the market clock.
 
-#include "strategy/expected_pnl.hpp"
-#include "strategy/strike_rank.hpp"
+#include "strategy/gamma_scalping/expected_pnl.hpp"
+#include "strategy/gamma_scalping/strike_rank.hpp"
 
 #include <cstdint>
 #include <limits>

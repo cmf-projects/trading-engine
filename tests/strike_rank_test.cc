@@ -1,4 +1,4 @@
-#include "strategy/strike_rank.hpp"
+#include "strategy/gamma_scalping/strike_rank.hpp"
 
 #include <cmath>
 #include <iostream>

@@ -1,4 +1,4 @@
-#include "strategy/discrete_hedge.hpp"
+#include "strategy/gamma_scalping/discrete_hedge.hpp"
 
 #include <chrono>
 #include <cstdint>

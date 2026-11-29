@@ -1,4 +1,4 @@
-#include "strategy/expected_pnl.hpp"
+#include "strategy/gamma_scalping/expected_pnl.hpp"
 
 #include <chrono>
 #include <cstdint>

@@ -13,8 +13,8 @@
 // Save, load and the diagnostic dump are explicit. A book tick does not write
 // a file. Rows later than the market clock are not part of a fit.
 
-#include "strategy/filter.hpp"
-#include "strategy/realized_vol.hpp"
+#include "strategy/gamma_scalping/filter.hpp"
+#include "strategy/gamma_scalping/realized_vol.hpp"
 
 #include <cstdint>
 #include <string>

@@ -1,6 +1,6 @@
-#include "strategy/black76.hpp"
-#include "strategy/break_even.hpp"
-#include "strategy/gamma_score.hpp"
+#include "strategy/gamma_scalping/black76.hpp"
+#include "strategy/gamma_scalping/break_even.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include <cmath>
 #include <iostream>

@@ -50,8 +50,8 @@
 // volga are zero, so one future cannot take them off. A one-sided book or an
 // unsolvable premium leaves the option target unchanged.
 
-#include "strategy/black76.hpp"
-#include "strategy/filter.hpp"
+#include "strategy/gamma_scalping/black76.hpp"
+#include "strategy/gamma_scalping/filter.hpp"
 #include "strategy/strategy.hpp"
 
 #include <cstdint>

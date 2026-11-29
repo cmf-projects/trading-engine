@@ -1,6 +1,6 @@
-#include "strategy/break_even.hpp"
-#include "strategy/dynamic_hedge.hpp"
-#include "strategy/gamma_score.hpp"
+#include "strategy/gamma_scalping/break_even.hpp"
+#include "strategy/gamma_scalping/dynamic_hedge.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include <cmath>
 #include <iostream>

@@ -5,7 +5,7 @@
 // SVI model can replace it without changing callers. P is accepted and ignored
 // by the spline; a weighted SVI fit may use it later.
 
-#include "strategy/black76.hpp"
+#include "strategy/gamma_scalping/black76.hpp"
 
 #include <cstddef>
 #include <optional>

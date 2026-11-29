@@ -74,22 +74,22 @@ target_compile_options(te_book PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_book PUBLIC cmf_wire te_log)
 
 add_library(te_strategy
-  src/strategy/black76.cc
-  src/strategy/filter.cc
-  src/strategy/vol_misprice.cc
-  src/strategy/smile.cc
-  src/strategy/gamma_score.cc
-  src/strategy/hedge_cost.cc
-  src/strategy/break_even.cc
-  src/strategy/dynamic_hedge.cc
-  src/strategy/discrete_hedge.cc
-  src/strategy/realized_vol.cc
-  src/strategy/expected_pnl.cc
-  src/strategy/strike_rank.cc
-  src/strategy/portfolio.cc
-  src/strategy/vol_risk.cc
-  src/strategy/open_book.cc
-  src/strategy/strategy_state.cc)
+  src/strategy/gamma_scalping/black76.cc
+  src/strategy/gamma_scalping/filter.cc
+  src/strategy/gamma_scalping/vol_misprice.cc
+  src/strategy/gamma_scalping/smile.cc
+  src/strategy/gamma_scalping/gamma_score.cc
+  src/strategy/gamma_scalping/hedge_cost.cc
+  src/strategy/gamma_scalping/break_even.cc
+  src/strategy/gamma_scalping/dynamic_hedge.cc
+  src/strategy/gamma_scalping/discrete_hedge.cc
+  src/strategy/gamma_scalping/realized_vol.cc
+  src/strategy/gamma_scalping/expected_pnl.cc
+  src/strategy/gamma_scalping/strike_rank.cc
+  src/strategy/gamma_scalping/portfolio.cc
+  src/strategy/gamma_scalping/vol_risk.cc
+  src/strategy/gamma_scalping/open_book.cc
+  src/strategy/gamma_scalping/strategy_state.cc)
 target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
 if(NOT Eigen3_FOUND)
@@ -114,7 +114,8 @@ target_link_libraries(te_consumer PUBLIC te_strategy te_book)
 # Feed session: validate/open population, drive ticks, place IOCs.
 add_library(te_app
   src/app/open.cc
-  src/app/run.cc)
+  src/app/run.cc
+  src/app/session_dump.cc)
 target_include_directories(te_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_app PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_app PUBLIC te_consumer te_control te_config te_log)

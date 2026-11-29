@@ -15,7 +15,7 @@
 // initial futures position. Break-even with that cost sits beside step 14,
 // it does not replace it. No orders are sent.
 
-#include "strategy/dynamic_hedge.hpp"
+#include "strategy/gamma_scalping/dynamic_hedge.hpp"
 
 #include <cmath>
 #include <cstdint>

@@ -18,7 +18,7 @@
 // reported when the result is finite, and unstable is set. A large finite
 // break-even is not capped.
 
-#include "strategy/gamma_score.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include <optional>
 #include <span>

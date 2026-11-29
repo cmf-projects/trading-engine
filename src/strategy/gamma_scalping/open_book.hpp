@@ -13,7 +13,7 @@
 // options, and projected futures so a working hedge is not sent twice.
 // Market time is the venue clock. No orders leave this machine by themselves.
 
-#include "strategy/discrete_hedge.hpp"
+#include "strategy/gamma_scalping/discrete_hedge.hpp"
 #include "transport/bus_messages.hpp"
 
 #include <cstdint>

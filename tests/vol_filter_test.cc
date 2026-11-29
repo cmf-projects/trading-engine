@@ -1,4 +1,4 @@
-#include "strategy/filter.hpp"
+#include "strategy/gamma_scalping/filter.hpp"
 
 #include <cmath>
 #include <iostream>

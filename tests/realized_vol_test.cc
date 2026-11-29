@@ -1,5 +1,5 @@
-#include "strategy/gamma_score.hpp"
-#include "strategy/realized_vol.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
+#include "strategy/gamma_scalping/realized_vol.hpp"
 
 #include <cmath>
 #include <iostream>

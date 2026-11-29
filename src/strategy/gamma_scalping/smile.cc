@@ -1,4 +1,4 @@
-#include "strategy/smile.hpp"
+#include "strategy/gamma_scalping/smile.hpp"
 
 #include <algorithm>
 #include <cmath>

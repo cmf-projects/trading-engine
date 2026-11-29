@@ -94,6 +94,44 @@ Config LoadConfig(const std::string& path) {
     if (cfg.delta_ns < 1) {
         throw std::runtime_error("toml: delta_ns must be >= 1");
     }
+    if (const toml::table* strategy = table["strategy"].as_table()) {
+        cfg.has_strategy = true;
+        if (const auto* mode = (*strategy)["mode"].as_string()) {
+            cfg.strategy_mode = mode->get();
+        }
+        auto number = [&](const char* key, double& slot) {
+            if (!strategy->contains(key)) {
+                return;
+            }
+            if (const auto value = (*strategy)[key].value<double>()) {
+                slot = *value;
+                return;
+            }
+            if (const auto value = (*strategy)[key].value<std::int64_t>()) {
+                slot = static_cast<double>(*value);
+            }
+        };
+        auto integer = [&](const char* key, int& slot) {
+            if (const auto value = (*strategy)[key].value<std::int64_t>()) {
+                slot = static_cast<int>(*value);
+            }
+        };
+        number("edge_in", cfg.edge_in);
+        number("edge_out", cfg.edge_out);
+        number("hedge_band", cfg.hedge_band);
+        number("q", cfg.strategy_q);
+        integer("qty", cfg.qty);
+        integer("position_limit", cfg.position_limit);
+        integer("rv_bars", cfg.rv_bars);
+        if (const toml::table* dump = (*strategy)["dump"].as_table()) {
+            if (const auto* dir = (*dump)["dir"].as_string()) {
+                cfg.dump_dir = dir->get();
+            }
+            if (const auto batch = (*dump)["batch_trades"].value<std::int64_t>()) {
+                cfg.dump_batch_trades = static_cast<int>(*batch);
+            }
+        }
+    }
     return cfg;
 }
 

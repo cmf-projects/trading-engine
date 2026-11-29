@@ -26,7 +26,7 @@
 // is not part of the per-quote path. Nothing here sends an order, changes a
 // position, or closes a position because the leading strike changed.
 
-#include "strategy/expected_pnl.hpp"
+#include "strategy/gamma_scalping/expected_pnl.hpp"
 
 #include <cstdint>
 #include <optional>

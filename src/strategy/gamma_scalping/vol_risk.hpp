@@ -13,7 +13,7 @@
 // Kalman P is uncertainty of the current IV estimate, not a VaR of the
 // holding period. Nothing here sends an order or rewrites a fill.
 
-#include "strategy/black76.hpp"
+#include "strategy/gamma_scalping/black76.hpp"
 
 #include <cstdint>
 #include <optional>

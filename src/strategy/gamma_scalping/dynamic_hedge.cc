@@ -1,4 +1,4 @@
-#include "strategy/dynamic_hedge.hpp"
+#include "strategy/gamma_scalping/dynamic_hedge.hpp"
 
 #include <algorithm>
 #include <cmath>

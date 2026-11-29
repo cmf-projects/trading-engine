@@ -1,5 +1,5 @@
-#include "strategy/break_even.hpp"
-#include "strategy/hedge_cost.hpp"
+#include "strategy/gamma_scalping/break_even.hpp"
+#include "strategy/gamma_scalping/hedge_cost.hpp"
 
 #include <chrono>
 #include <cmath>

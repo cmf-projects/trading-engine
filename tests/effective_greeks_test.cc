@@ -1,5 +1,5 @@
-#include "strategy/black76.hpp"
-#include "strategy/smile.hpp"
+#include "strategy/gamma_scalping/black76.hpp"
+#include "strategy/gamma_scalping/smile.hpp"
 
 #include <cmath>
 #include <iostream>

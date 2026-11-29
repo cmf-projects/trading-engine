@@ -1,0 +1,57 @@
+#pragma once
+
+// One population, many strategies. Files land in
+// <dump_dir>/<population_id>/<slot_id>/.
+
+#include "book/book.hpp"
+#include "config/config.hpp"
+#include "strategy/gamma_scalping/vol_misprice.hpp"
+#include "transport/bus_messages.hpp"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace te {
+
+class SessionDump {
+public:
+    SessionDump(const Config& cfg, double tick_size);
+
+    void NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::uint64_t order_id, std::string instrument,
+                  int sign, std::uint64_t qty, transport::BusPrice price);
+    // Last two-sided mid of an instrument that already has a fill. Empty sides keep the previous mid.
+    void NoteBooks(std::uint32_t slot_id, const std::vector<Book>& books);
+    void Finish(const VolMisprice& strategy);
+
+private:
+    struct Fill {
+        std::uint64_t time_ns = 0;
+        std::uint64_t order_id = 0;
+        std::string instrument;
+        int sign = 0;
+        std::uint64_t qty = 0;
+        double price = 0;
+    };
+    struct Slot {
+        std::vector<Fill> fills;
+        std::unordered_set<std::string> traded;
+        std::unordered_map<std::string, double> marks;
+        std::size_t flushed = 0;
+        bool wrote = false;
+    };
+
+    void WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass);
+    void WriteSummary(std::uint32_t slot_id, const Slot& slot, const VolMisprice& strategy) const;
+    void WriteConfig(std::uint32_t slot_id) const;
+    void WriteModel(std::uint32_t slot_id, const VolMisprice& strategy) const;
+    [[nodiscard]] std::string Dir(std::uint32_t slot_id) const;
+
+    Config cfg_;
+    double tick_size_ = 0.01;
+    std::unordered_map<std::uint32_t, Slot> slots_;
+};
+
+}  // namespace te

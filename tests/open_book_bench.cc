@@ -1,4 +1,4 @@
-#include "strategy/open_book.hpp"
+#include "strategy/gamma_scalping/open_book.hpp"
 
 #include <chrono>
 #include <cstdint>

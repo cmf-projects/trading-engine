@@ -19,7 +19,7 @@
 // The residual-delta limit is not widened to restore the gamma income. Stale
 // quotes suppress the signal.
 
-#include "strategy/gamma_score.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include <optional>
 #include <span>

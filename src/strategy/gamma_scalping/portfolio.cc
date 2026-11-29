@@ -1,5 +1,5 @@
-#include "strategy/portfolio.hpp"
-#include "strategy/vol_risk.hpp"
+#include "strategy/gamma_scalping/portfolio.hpp"
+#include "strategy/gamma_scalping/vol_risk.hpp"
 
 #include <algorithm>
 #include <chrono>

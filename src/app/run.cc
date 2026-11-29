@@ -1,10 +1,11 @@
 #include "app/run.hpp"
 
 #include "app/open.hpp"
+#include "app/session_dump.hpp"
 #include "consumer/orders.hpp"
 #include "log/hot_log.hpp"
 #include "log/log.hpp"
-#include "strategy/vol_misprice.hpp"
+#include "strategy/gamma_scalping/vol_misprice.hpp"
 #include "transport/bus_framing.hpp"
 #include "transport/shm_queue.hpp"
 #include "transport/spsc_bus.hpp"
@@ -173,7 +174,7 @@ struct FeedLink {
 }
 
 void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint64_t, LiveOrder>& live,
-                   Position& filled) {
+                   Position& filled, SessionDump& dump) {
     for (const transport::BusSlotTick& slot : tick.slots) {
         for (const transport::BusTrade& trade : slot.trades) {
             const auto it = live.find(trade.client_order_id);
@@ -185,6 +186,8 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
                          trade.client_order_id, trade.component_id,
                          it->second.sign > 0 ? "buy" : "sell", trade.qty, trade.leaves, trade.price.whole,
                          trade.price.frac);
+                dump.NoteFill(slot.slot_id, tick.pop_ts_ns, trade.client_order_id, trade.component_id, it->second.sign,
+                              trade.qty, trade.price);
             }
             ApplyOwnTrade(trade, it->second, filled);
             if (it->second.leaves == 0) {
@@ -351,13 +354,14 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
                                 VolMisprice& strategy, Position& filled,
                                 std::unordered_map<std::uint64_t, LiveOrder>& live, std::uint64_t& next_id,
                                 std::vector<TouchOrder>& intentions, std::vector<LegDesc>& legs,
-                                std::unordered_set<std::string>& seen, int& last_day, double tick_size) {
+                                std::unordered_set<std::string>& seen, int& last_day, double tick_size,
+                                SessionDump& dump) {
 #if CMF_HOT_LOG
     const auto t0 = std::chrono::steady_clock::now();
 #endif
     const int trades = CountTrades(tick);
     result.books.Apply(tick);
-    ApplyOwnFills(tick, live, filled);
+    ApplyOwnFills(tick, live, filled, dump);
     if (result.books.slots().empty()) {
         return Err("tick has no slots");
     }
@@ -377,6 +381,9 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
     ++result.ticks;
     if (result.ticks <= 1 || result.ticks % 5000 == 0) {
         LogBooks(tick.pop_ts_ns, result.books, trades);
+        for (const SlotBooks& slot : result.books.slots()) {
+            dump.NoteBooks(slot.slot_id, slot.books);
+        }
     }
 #if CMF_HOT_LOG
     const auto t2 = std::chrono::steady_clock::now();
@@ -422,7 +429,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
 }
 
 [[nodiscard]] Status DriveTicks(FeedLink& link, FeedResult& result, VolMisprice& strategy,
-                                  double tick_size) {
+                                  double tick_size, SessionDump& dump) {
     Position filled;
     std::unordered_map<std::uint64_t, LiveOrder> live;
     std::uint64_t next_id = 1;
@@ -440,6 +447,9 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
             if (!transport::DecodeBusEnd(link.payload.data(), link.payload.size())) {
                 return Err("bad End");
             }
+            for (const SlotBooks& slot : result.books.slots()) {
+                dump.NoteBooks(slot.slot_id, slot.books);
+            }
             return {};
         }
         if (type == transport::BusMsgType::Error) {
@@ -456,8 +466,11 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
             return Err("bad Tick");
         }
         if (Status status = HandleTick(link, tick, result, strategy, filled, live, next_id, intentions, legs,
-                                       seen, last_day, tick_size);
+                                       seen, last_day, tick_size, dump);
             !status) {
+            for (const SlotBooks& slot : result.books.slots()) {
+                dump.NoteBooks(slot.slot_id, slot.books);
+            }
             return status;
         }
     }
@@ -509,10 +522,23 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
 
     VolMisprice strategy;
     strategy.Reset();
+    strategy.edge_in = cfg.edge_in;
+    strategy.edge_out = cfg.edge_out;
+    strategy.qty = cfg.qty;
+    strategy.position_limit = cfg.position_limit;
+    strategy.hedge_band = cfg.hedge_band;
+    strategy.rv_bars = cfg.rv_bars;
+    strategy.q = cfg.strategy_q;
+    LOG_INFO("strategy mode={} edge_in={} edge_out={} qty={} hedge_band={} q={}", cfg.strategy_mode, strategy.edge_in,
+             strategy.edge_out, strategy.qty, strategy.hedge_band, strategy.q);
 
-    if (Status status = DriveTicks(*link, result, strategy, std::stod(cfg.tick_size)); !status) {
+    const double tick_size = std::stod(cfg.tick_size);
+    SessionDump dump(cfg, tick_size);
+    if (Status status = DriveTicks(*link, result, strategy, tick_size, dump); !status) {
+        dump.Finish(strategy);
         return fail(std::move(status.error()));
     }
+    dump.Finish(strategy);
     if (Status status = FinishSession(conn, *link, result); !status) {
         return fail(std::move(status.error()));
     }

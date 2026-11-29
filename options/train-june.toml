@@ -1,0 +1,73 @@
+# Обучение на июньском цикле XEUR, 2026-03-09 … 2026-04-08.
+# Фьючерс FCEU 20260615, опционы EUCO 20260612. День 2026-04-06 пустой.
+# Минутная середина фьючерса и ближайший колл. IV — Black-76, дисконт 1.
+# Политика не торгует: в дампе не будет закрытых сделок.
+
+uds_path = "/tmp/cmf-population.sock"
+population_id = "te-june-train"
+fut_dataset = "/home/alexander/Projects/backtest-engine/data-xeur/june/fut"
+opt_dataset = "/home/alexander/Projects/backtest-engine/data-xeur/june/opt"
+class_code = "XEUR"
+sec_code = "FCEU"
+tick_size = "0.0001"
+md_lag_ns = 60000000
+delta_ns = 30000000
+step_ns = 60000000000
+
+[strategy]
+mode = "train"
+version = "research-25"
+sample = "june-20260309-20260408"
+
+# Минутные инновации IV. Сетка от почти нуля до 1e-4.
+process_var = 1e-6
+process_var_min = 1e-12
+process_var_max = 1e-4
+kalman_level = 0.08
+
+# Доходности минутки. Полураспад от 15 минут до 5 суток.
+ewma_half_life_s = 3600
+ewma_half_life_min_s = 900
+ewma_half_life_max_s = 432000
+ewma_interval_s = 60
+
+# Учить раз в сутки рыночных часов, не на каждой минуте.
+train_interval_s = 86400
+# Цель RV известна через час.
+forecast_horizon_s = 3600
+
+# Политика. Множитель хеджа 1 — нижняя граница формулы порога.
+# Горизонт 4 часа: короче сессии (~16 ч), длиннее часового прогноза RV.
+# Стрижка 10% от прогноза. Края входа и выхода — 0.001 и 0.0005 по премии.
+threshold_multiplier = 1
+holding_horizon_s = 14400
+forecast_haircut = 0.1
+entry_edge = 0.001
+exit_edge = 0.0005
+
+[strategy.checkpoint]
+load = ""
+save = false
+
+[strategy.runtime]
+restore = false
+warmup = true
+
+[strategy.training]
+kalman_hyperparameters = true
+rv_model = true
+smile_model = false
+strategy_parameters = false
+
+[strategy.adaptation]
+learning_rate = 1
+max_relative_parameter_change = 1
+
+[strategy.dump]
+dir = "/home/alexander/Projects/trading-engine/dump"
+batch_trades = 20
+
+[strategy.diagnostics]
+dump_trades = true
+dump_parameters = true
+dump_trade_analytics = true

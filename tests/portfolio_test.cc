@@ -1,4 +1,4 @@
-#include "strategy/portfolio.hpp"
+#include "strategy/gamma_scalping/portfolio.hpp"
 
 #include <cmath>
 #include <iostream>

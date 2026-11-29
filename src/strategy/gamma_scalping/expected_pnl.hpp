@@ -10,8 +10,8 @@
 // A missing break-even does not hide a finite PnL. Nothing here sends an
 // order or changes a position.
 
-#include "strategy/discrete_hedge.hpp"
-#include "strategy/realized_vol.hpp"
+#include "strategy/gamma_scalping/discrete_hedge.hpp"
+#include "strategy/gamma_scalping/realized_vol.hpp"
 
 #include <optional>
 #include <span>

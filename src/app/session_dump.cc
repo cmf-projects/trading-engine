@@ -1,0 +1,282 @@
+#include "app/session_dump.hpp"
+
+#include "book/book.hpp"
+#include "log/log.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+
+namespace te {
+namespace {
+
+[[nodiscard]] const char* Mode(const Config& cfg) {
+    return cfg.strategy_mode.empty() ? "train" : cfg.strategy_mode.c_str();
+}
+
+}  // namespace
+
+SessionDump::SessionDump(const Config& cfg, double tick_size) : cfg_(cfg), tick_size_(tick_size) {}
+
+std::string SessionDump::Dir(std::uint32_t slot_id) const {
+    const std::string root = cfg_.dump_dir.empty() ? "dump" : cfg_.dump_dir;
+    return root + "/" + cfg_.population_id + "/" + std::to_string(slot_id);
+}
+
+void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::uint64_t order_id, std::string instrument,
+                           int sign, std::uint64_t qty, transport::BusPrice price) {
+    const std::optional<double> px = PriceToDouble(price, tick_size_);
+    Fill fill;
+    fill.time_ns = time_ns;
+    fill.order_id = order_id;
+    fill.instrument = std::move(instrument);
+    fill.sign = sign;
+    fill.qty = qty;
+    fill.price = px.value_or(0.0);
+    Slot& slot = slots_[slot_id];
+    slot.traded.insert(fill.instrument);
+    slot.fills.push_back(std::move(fill));
+    const int batch = cfg_.dump_batch_trades > 0 ? cfg_.dump_batch_trades : 20;
+    if (static_cast<int>(slot.fills.size() - slot.flushed) >= batch) {
+        WriteTrades(slot_id, slot, false);
+    }
+}
+
+void SessionDump::NoteBooks(std::uint32_t slot_id, const std::vector<Book>& books) {
+    const auto it = slots_.find(slot_id);
+    if (it == slots_.end() || it->second.traded.empty()) {
+        return;
+    }
+    Slot& slot = it->second;
+    for (const Book& book : books) {
+        if (book.bids.empty() || book.asks.empty() || !slot.traded.contains(book.component_id)) {
+            continue;
+        }
+        const std::optional<double> bid = PriceToDouble(book.bids.front().price, tick_size_);
+        const std::optional<double> ask = PriceToDouble(book.asks.front().price, tick_size_);
+        if (!bid || !ask || !(*ask >= *bid)) {
+            continue;
+        }
+        slot.marks[book.component_id] = 0.5 * (*bid + *ask);
+    }
+}
+
+void SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass) {
+    const bool pending = slot.flushed < slot.fills.size();
+    const bool empty_final = final_pass && slot.fills.empty() && !slot.wrote;
+    if (!pending && !empty_final) {
+        return;
+    }
+    const std::string dir = Dir(slot_id);
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if (error) {
+        LOG_ERROR("dump mkdir {} {}", dir, error.message());
+        return;
+    }
+    const std::string path = dir + "/trades_" + Mode(cfg_) + ".tsv";
+    std::ofstream out(path, slot.wrote ? std::ios::app : std::ios::trunc);
+    if (!out) {
+        LOG_ERROR("dump trades {}", path);
+        return;
+    }
+    out.precision(17);
+    if (!slot.wrote) {
+        out << "mode\t" << Mode(cfg_) << "\n";
+        out << "population\t" << cfg_.population_id << "\n";
+        out << "slot\t" << slot_id << "\n";
+        out << "kind\ttime_ns\tid\tinstrument\tsign\tqty\tprice\n";
+        slot.wrote = true;
+    }
+    for (std::size_t i = slot.flushed; i < slot.fills.size(); ++i) {
+        const Fill& fill = slot.fills[i];
+        out << "fill\t" << fill.time_ns << "\t" << fill.order_id << "\t" << fill.instrument << "\t" << fill.sign
+            << "\t" << fill.qty << "\t" << fill.price << "\n";
+    }
+    slot.flushed = slot.fills.size();
+}
+
+void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const VolMisprice& strategy) const {
+    const std::string dir = Dir(slot_id);
+    std::ofstream out(dir + "/summary.txt", std::ios::trunc);
+    if (!out) {
+        return;
+    }
+    struct Lot {
+        double pos = 0;
+        double avg = 0;
+        double realized = 0;
+        double cash = 0;
+    };
+    std::vector<std::pair<std::string, Lot>> lots;
+    double first = 0;
+    double last = 0;
+    for (std::size_t i = 0; i < slot.fills.size(); ++i) {
+        const Fill& fill = slot.fills[i];
+        if (i == 0) {
+            first = static_cast<double>(fill.time_ns);
+        }
+        last = static_cast<double>(fill.time_ns);
+        Lot* lot = nullptr;
+        for (auto& item : lots) {
+            if (item.first == fill.instrument) {
+                lot = &item.second;
+                break;
+            }
+        }
+        if (lot == nullptr) {
+            lots.emplace_back(fill.instrument, Lot{});
+            lot = &lots.back().second;
+        }
+        const double qty = static_cast<double>(fill.sign) * static_cast<double>(fill.qty);
+        lot->cash -= qty * fill.price;
+        const double pos = lot->pos;
+        if (pos == 0.0 || (pos > 0.0) == (qty > 0.0)) {
+            const double next = pos + qty;
+            lot->avg = next == 0.0 ? 0.0 : (lot->avg * pos + fill.price * qty) / next;
+            lot->pos = next;
+            continue;
+        }
+        const double close = std::min(std::abs(pos), std::abs(qty));
+        const double direction = pos > 0.0 ? 1.0 : -1.0;
+        lot->realized += direction * (fill.price - lot->avg) * close;
+        const double left = std::abs(pos) - close;
+        const double opened = std::abs(qty) - close;
+        if (left > 0.0) {
+            lot->pos = direction * left;
+        } else if (opened > 0.0) {
+            lot->pos = -direction * opened;
+            lot->avg = fill.price;
+        } else {
+            lot->pos = 0.0;
+            lot->avg = 0.0;
+        }
+    }
+    double cash = 0;
+    double realized = 0;
+    double pnl = 0;
+    bool marked = true;
+    for (const auto& item : lots) {
+        cash += item.second.cash;
+        realized += item.second.realized;
+        if (item.second.pos == 0.0) {
+            continue;
+        }
+        const auto mark = slot.marks.find(item.first);
+        if (mark == slot.marks.end()) {
+            marked = false;
+            continue;
+        }
+        pnl += item.second.pos * mark->second;
+    }
+    pnl += cash;
+    const double span_s = (last - first) / 1e9;
+    out << "mode " << Mode(cfg_) << "\n";
+    out << "population " << cfg_.population_id << "\n";
+    out << "slot " << slot_id << "\n";
+    out << "fills " << slot.fills.size() << "\n";
+    out << "cash " << cash << "\n";
+    out << "realized_pnl " << realized << "\n";
+    if (marked) {
+        out << "pnl " << pnl << "\n";
+    } else {
+        out << "pnl -\n";
+        out << "note open_unmarked\n";
+    }
+    int open_positions = 0;
+    for (const auto& item : lots) {
+        if (item.second.pos != 0.0) {
+            ++open_positions;
+        }
+    }
+    out << "open_positions " << open_positions << "\n";
+    if (open_positions > 0) {
+        out << "note negative_pnl_only_after_sale\n";
+    }
+    for (const auto& item : lots) {
+        if (item.second.pos == 0.0) {
+            continue;
+        }
+        out << "open " << item.first << " " << item.second.pos << " " << item.second.avg << " ";
+        const auto mark = slot.marks.find(item.first);
+        if (mark == slot.marks.end()) {
+            out << "-\n";
+        } else {
+            out << mark->second << "\n";
+        }
+    }
+    out << "fair_vol " << strategy.fair_vol << "\n";
+    out << "kalman_level " << strategy.filter.level << "\n";
+    if (slot.fills.size() >= 2 && span_s > 0.0) {
+        out << "mean_gap_s " << span_s / static_cast<double>(slot.fills.size() - 1) << "\n";
+        out << "fills_per_s " << static_cast<double>(slot.fills.size()) / span_s << "\n";
+    } else {
+        out << "mean_gap_s -\nfills_per_s -\n";
+    }
+    if (slot.fills.empty()) {
+        out << "note no_fills\n";
+    }
+}
+
+void SessionDump::WriteConfig(std::uint32_t slot_id) const {
+    std::ofstream out(Dir(slot_id) + "/config.toml", std::ios::trunc);
+    if (!out) {
+        return;
+    }
+    out << "population_id = \"" << cfg_.population_id << "\"\n";
+    out << "fut_dataset = \"" << cfg_.fut_dataset << "\"\n";
+    out << "opt_dataset = \"" << cfg_.opt_dataset << "\"\n";
+    out << "tick_size = \"" << cfg_.tick_size << "\"\n";
+    out << "\n[strategy]\n";
+    out << "mode = \"" << Mode(cfg_) << "\"\n";
+    out << "edge_in = " << cfg_.edge_in << "\n";
+    out << "edge_out = " << cfg_.edge_out << "\n";
+    out << "qty = " << cfg_.qty << "\n";
+    out << "position_limit = " << cfg_.position_limit << "\n";
+    out << "hedge_band = " << cfg_.hedge_band << "\n";
+    out << "rv_bars = " << cfg_.rv_bars << "\n";
+    out << "q = " << cfg_.strategy_q << "\n";
+    out << "\n[strategy.dump]\n";
+    out << "dir = \"" << (cfg_.dump_dir.empty() ? "dump" : cfg_.dump_dir) << "\"\n";
+    out << "batch_trades = " << cfg_.dump_batch_trades << "\n";
+}
+
+void SessionDump::WriteModel(std::uint32_t slot_id, const VolMisprice& strategy) const {
+    std::ofstream out(Dir(slot_id) + "/model.toml", std::ios::trunc);
+    if (!out) {
+        return;
+    }
+    out << "mode = \"" << Mode(cfg_) << "\"\n";
+    out << "fair_vol = " << strategy.fair_vol << "\n";
+    out << "kalman_level = " << strategy.filter.level << "\n";
+    out << "kalman_variance = " << strategy.filter.variance << "\n";
+    out << "q = " << strategy.q << "\n";
+    out << "strike = " << strategy.strike << "\n";
+    out << "expiry_date = " << strategy.expiry_date << "\n";
+    out << "edge_in = " << strategy.edge_in << "\n";
+    out << "edge_out = " << strategy.edge_out << "\n";
+    out << "hedge_band = " << strategy.hedge_band << "\n";
+}
+
+void SessionDump::Finish(const VolMisprice& strategy) {
+    if (slots_.empty()) {
+        slots_.emplace(1, Slot{});
+    }
+    for (auto& [slot_id, slot] : slots_) {
+        const std::string dir = Dir(slot_id);
+        std::error_code error;
+        std::filesystem::create_directories(dir, error);
+        if (error) {
+            LOG_ERROR("dump mkdir {} {}", dir, error.message());
+            continue;
+        }
+        WriteTrades(slot_id, slot, true);
+        WriteSummary(slot_id, slot, strategy);
+        WriteConfig(slot_id);
+        WriteModel(slot_id, strategy);
+        LOG_INFO("dump population={} slot={} fills={} dir={}", cfg_.population_id, slot_id, slot.fills.size(), dir);
+    }
+}
+
+}  // namespace te

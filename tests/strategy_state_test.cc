@@ -1,4 +1,4 @@
-#include "strategy/strategy_state.hpp"
+#include "strategy/gamma_scalping/strategy_state.hpp"
 
 #include <cmath>
 #include <cstdint>
