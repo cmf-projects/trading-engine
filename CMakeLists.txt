@@ -88,7 +88,8 @@ add_library(te_strategy
   src/strategy/strike_rank.cc
   src/strategy/portfolio.cc
   src/strategy/vol_risk.cc
-  src/strategy/open_book.cc)
+  src/strategy/open_book.cc
+  src/strategy/strategy_state.cc)
 target_include_directories(te_strategy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_strategy PRIVATE -Wall -Wextra -Wpedantic)
 if(NOT Eigen3_FOUND)
@@ -101,7 +102,7 @@ if(NOT Eigen3_FOUND)
   set(EIGEN_BUILD_PKGCONFIG OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(eigen)
 endif()
-target_link_libraries(te_strategy PUBLIC te_book Eigen3::Eigen)
+target_link_libraries(te_strategy PUBLIC te_book Eigen3::Eigen tomlplusplus::tomlplusplus)
 
 # IOC sizing from strategy targets and fill/cancel accounting.
 add_library(te_consumer
@@ -218,6 +219,10 @@ add_executable(vol_risk_test tests/vol_risk_test.cc)
 target_link_libraries(vol_risk_test PRIVATE te_strategy)
 target_compile_options(vol_risk_test PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(strategy_state_test tests/strategy_state_test.cc)
+target_link_libraries(strategy_state_test PRIVATE te_strategy)
+target_compile_options(strategy_state_test PRIVATE -Wall -Wextra -Wpedantic)
+
 add_executable(open_book_test tests/open_book_test.cc)
 target_link_libraries(open_book_test PRIVATE te_strategy)
 target_compile_options(open_book_test PRIVATE -Wall -Wextra -Wpedantic)
@@ -287,5 +292,6 @@ add_test(NAME strike_rank COMMAND strike_rank_test)
 add_test(NAME portfolio COMMAND portfolio_test)
 add_test(NAME vol_risk COMMAND vol_risk_test)
 add_test(NAME open_book COMMAND open_book_test)
+add_test(NAME strategy_state COMMAND strategy_state_test)
 add_test(NAME book COMMAND book_test)
 add_test(NAME bus COMMAND bus_test)

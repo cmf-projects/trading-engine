@@ -155,6 +155,16 @@ public:
                    GapPolicy gaps = GapPolicy::Reinitialize);
     void Update(double log_return);
     void OnGap();
+    // New half-life. The variance already accumulated stays.
+    void Retune(double half_life_seconds, double interval_seconds);
+    struct State {
+        double variance = 0;
+        double warmup_sum = 0;
+        int count = 0;
+        bool ready = false;
+    };
+    void Restore(const State& state);
+    [[nodiscard]] State Snapshot() const;
     [[nodiscard]] bool ready() const noexcept { return ready_; }
     [[nodiscard]] int count() const noexcept { return count_; }
     [[nodiscard]] double lambda() const noexcept { return lambda_; }

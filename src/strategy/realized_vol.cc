@@ -312,6 +312,23 @@ void EwmaVolatility::Update(double log_return) {
     ++count_;
 }
 
+void EwmaVolatility::Retune(double half_life_seconds, double interval_seconds) {
+    half_life_ = half_life_seconds;
+    interval_ = interval_seconds;
+    lambda_ = EwmaLambda(interval_seconds, half_life_seconds);
+}
+
+void EwmaVolatility::Restore(const State& state) {
+    variance_ = state.variance;
+    warmup_sum_ = state.warmup_sum;
+    count_ = state.count;
+    ready_ = state.ready;
+}
+
+EwmaVolatility::State EwmaVolatility::Snapshot() const {
+    return State{variance_, warmup_sum_, count_, ready_};
+}
+
 void EwmaVolatility::OnGap() {
     if (gaps_ == GapPolicy::Hold) {
         return;
