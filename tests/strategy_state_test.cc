@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -111,6 +112,8 @@ void TestYamlAndRoundTrip() {
     CHECK(Near(loaded.adaptation.learning_rate, 0.001));
     CHECK(Near(loaded.adaptation.max_relative_parameter_change, 0.05));
     CHECK(loaded.dump_trades && loaded.dump_parameters && loaded.dump_trade_analytics);
+    CHECK(loaded.dump_dir == "dump");
+    CHECK(loaded.dump_batch_trades == 20);
 
     loaded.sample_id = "sample-a";
     loaded.threshold_multiplier = 2;
@@ -212,7 +215,7 @@ void TestTrainAndAdaptive() {
     CHECK(trained.RefitHar(Line(1, 3), 10) == te::LearnStatus::Updated);
     CHECK(Near(trained.checkpoint().har_beta[0], 1));
     CHECK(Near(trained.checkpoint().har_beta[1], 2));
-    CHECK(trained.TrainKalmanHyperparameters() == te::LearnStatus::Unsupported);
+    CHECK(trained.TrainKalmanHyperparameters() == te::LearnStatus::Insufficient);
     CHECK(trained.TrainSmile() == te::LearnStatus::Unsupported);
     CHECK(trained.TrainStrategyParameters() == te::LearnStatus::Unsupported);
     CHECK(Near(trained.config().process_var, te::kVolProcessVar));
@@ -286,6 +289,197 @@ void TestDeterministicAndNewSample() {
     CHECK(fresh.runtime().observation_count == 1);
 }
 
+te::StrategyConfig LearnConfig(te::StrategyMode mode) {
+    te::StrategyConfig config = TrainConfig();
+    config.mode = mode;
+    config.train_interval_s = 1;
+    config.process_var = 1e-3;
+    config.process_var_min = 1e-6;
+    config.process_var_max = 1e-3;
+    config.kalman_level = 0.20;
+    config.adaptation.learning_rate = 1;
+    config.adaptation.max_relative_parameter_change = 0.1;
+    config.ewma_half_life_min_s = config.ewma_half_life_s;
+    config.ewma_half_life_max_s = config.ewma_half_life_s;
+    return config;
+}
+
+void FeedFlatIv(te::StrategyMemory& memory) {
+    for (int i = 0; i < 6; ++i) {
+        te::MarketTick tick;
+        tick.time = i;
+        tick.has_iv = true;
+        tick.iv_mid = 0.20;
+        tick.iv_width = 0.01;
+        tick.has_return = true;
+        tick.log_return = 0.01;
+        CHECK(memory.OnMarket(tick));
+    }
+}
+
+void TestKalmanAndFrozen() {
+    te::StrategyMemory trained(LearnConfig(te::StrategyMode::Train));
+    const double threshold = trained.config().threshold_multiplier;
+    FeedFlatIv(trained);
+    CHECK(Near(trained.config().process_var, 1e-6));
+    CHECK(Near(trained.config().threshold_multiplier, threshold));
+    trained.SetBookOpen(true);
+    CHECK(trained.TrainStrategyParameters() == te::LearnStatus::Unchanged);
+    CHECK(Near(trained.config().threshold_multiplier, threshold));
+    CHECK(trained.TrainSmile() == te::LearnStatus::Unsupported);
+
+    te::StrategyMemory frozen(LearnConfig(te::StrategyMode::Frozen));
+    FeedFlatIv(frozen);
+    CHECK(Near(frozen.config().process_var, 1e-3));
+    CHECK(frozen.runtime().ewma_ready);
+    CHECK(frozen.runtime().observation_count == 6);
+
+    te::StrategyConfig adaptive = LearnConfig(te::StrategyMode::Adaptive);
+    adaptive.train_interval_s = 10;
+    te::StrategyMemory clipped(adaptive);
+    te::MarketTick first;
+    first.time = 0;
+    first.has_iv = true;
+    first.iv_mid = 0.20;
+    first.iv_width = 0.01;
+    te::MarketTick second = first;
+    second.time = 10;
+    CHECK(clipped.OnMarket(first));
+    CHECK(clipped.OnMarket(second));
+    CHECK(Near(clipped.config().process_var, 9e-4, 1e-12));
+    CHECK(std::abs(clipped.config().process_var - 1e-3) / 1e-3 <= 0.1 + 1e-9);
+}
+
+void TestRvAfterHorizon() {
+    te::StrategyConfig config = LearnConfig(te::StrategyMode::Train);
+    config.training.kalman_hyperparameters = false;
+    config.forecast_horizon_s = 1;
+    config.dump_dir = "/tmp/te25-dump";
+    config.sample_id = "sample-a";
+    te::StrategyMemory memory(config);
+    const double squares[] = {0.0, 0.01, 0.03};
+    for (int i = 1; i <= 3; ++i) {
+        te::MarketTick tick;
+        tick.time = i;
+        tick.has_return = true;
+        tick.log_return = std::sqrt(squares[i - 1]);
+        CHECK(memory.OnMarket(tick));
+    }
+    CHECK(memory.completed_forecasts() == 2);
+    CHECK(memory.checkpoint().har_ready);
+    CHECK(Near(memory.checkpoint().har_beta[0], 0.01));
+    CHECK(Near(memory.checkpoint().har_beta[1], 2));
+
+    te::StrategyMemory early(config);
+    for (int i = 1; i <= 2; ++i) {
+        te::MarketTick tick;
+        tick.time = i;
+        tick.has_return = true;
+        tick.log_return = std::sqrt(squares[i - 1]);
+        CHECK(early.OnMarket(tick));
+    }
+    CHECK(early.completed_forecasts() == 1);
+    CHECK(!early.checkpoint().har_ready);
+
+    te::StrategyMemory again(config);
+    for (int i = 1; i <= 3; ++i) {
+        te::MarketTick tick;
+        tick.time = i;
+        tick.has_return = true;
+        tick.log_return = std::sqrt(squares[i - 1]);
+        CHECK(again.OnMarket(tick));
+    }
+    CHECK(Near(again.checkpoint().har_beta[0], memory.checkpoint().har_beta[0]));
+    CHECK(Near(again.checkpoint().har_beta[1], memory.checkpoint().har_beta[1]));
+
+    te::TapeFill buy;
+    buy.time = 4;
+    buy.instrument = 3;
+    buy.qty = 1;
+    buy.price = 10;
+    buy.fee = 0;
+    const double q = memory.config().process_var;
+    memory.NoteFill(buy);
+    CHECK(Near(memory.config().process_var, q));
+    CHECK(memory.runtime().positions.size() == 1);
+    te::ClosedTradeNote trade;
+    trade.open_time = 1;
+    trade.close_time = 3;
+    trade.net_pnl = 1.5;
+    trade.expected_pnl = 2;
+    trade.forecast_rv = 0.4;
+    trade.realized_rv = 0.33;
+    trade.actual_cost = 0.2;
+    trade.close_reason = 1;
+    memory.NoteTrade(trade);
+
+    CHECK(memory.FinishTrain() == te::StoreStatus::Ok);
+    const std::string summary = ReadAll("/tmp/te25-dump/summary.txt");
+    CHECK(summary.find("mode train") != std::string::npos);
+    CHECK(summary.find("fills 1") != std::string::npos);
+    CHECK(summary.find("closed_trades 1") != std::string::npos);
+    CHECK(summary.find("closed_net ") != std::string::npos);
+    CHECK(summary.find("no_closed_trades_cannot_judge_a_test") == std::string::npos);
+    const std::string trades = ReadAll("/tmp/te25-dump/trades_train_0001.tsv");
+    CHECK(trades.find("mode\ttrain") != std::string::npos);
+    CHECK(trades.find("fill\t") != std::string::npos);
+    CHECK(trades.find("trade\t") != std::string::npos);
+    CHECK(std::filesystem::exists("/tmp/te25-dump/config.toml"));
+    te::ModelCheckpoint saved;
+    CHECK(te::LoadModelCheckpoint("/tmp/te25-dump/model.bin", saved) == te::StoreStatus::Ok);
+    CHECK(saved.calibrated);
+    CHECK(Near(saved.train_end_time, 3));
+    CHECK(saved.har_ready);
+    te::StrategyConfig frozen = config;
+    frozen.mode = te::StrategyMode::Frozen;
+    frozen.sample_id = "sample-b";
+    te::StrategyMemory loaded(frozen);
+    loaded.InstallCheckpoint(saved);
+    CHECK(loaded.runtime().positions.empty());
+    CHECK(loaded.runtime().orders.empty());
+    CHECK(Near(loaded.checkpoint().har_beta[0], 0.01));
+    CHECK(Near(loaded.config().threshold_multiplier, config.threshold_multiplier));
+    te::MarketTick later;
+    later.time = 1;
+    later.has_iv = true;
+    later.iv_mid = 0.25;
+    later.iv_width = 0.01;
+    CHECK(loaded.OnMarket(later));
+    CHECK(loaded.runtime().kalman_level != frozen.kalman_level);
+    CHECK(Near(loaded.checkpoint().har_beta[1], 2));
+}
+
+void TestDumpBatches() {
+    te::StrategyConfig config = TrainConfig();
+    config.dump_dir = "/tmp/te25-batch";
+    config.dump_batch_trades = 2;
+    config.sample_id = "batch";
+    std::filesystem::remove_all(config.dump_dir);
+    te::StrategyMemory memory(config);
+    auto note = [&](double open, double net) {
+        te::ClosedTradeNote trade;
+        trade.open_time = open;
+        trade.close_time = open + 1;
+        trade.net_pnl = net;
+        memory.NoteTrade(trade);
+    };
+    note(1, 1);
+    CHECK(!std::filesystem::exists(config.dump_dir + "/trades_train_0001.tsv"));
+    note(3, -0.5);
+    CHECK(std::filesystem::exists(config.dump_dir + "/trades_train_0001.tsv"));
+    const std::string first = ReadAll(config.dump_dir + "/trades_train_0001.tsv");
+    CHECK(first.find("mode\ttrain") != std::string::npos);
+    note(5, 0.25);
+    CHECK(!std::filesystem::exists(config.dump_dir + "/trades_train_0002.tsv"));
+    CHECK(memory.FinishTrain() == te::StoreStatus::Ok);
+    CHECK(std::filesystem::exists(config.dump_dir + "/trades_train_0002.tsv"));
+    const std::string summary = ReadAll(config.dump_dir + "/summary.txt");
+    CHECK(summary.find("closed_trades 3") != std::string::npos);
+    CHECK(summary.find("mode train") != std::string::npos);
+    CHECK(std::filesystem::exists(config.dump_dir + "/model.bin"));
+    CHECK(ReadAll(config.dump_dir + "/config.toml").find("mode = \"train\"") != std::string::npos);
+}
+
 void TestFillPnl() {
     te::StrategyMemory memory(TrainConfig());
     te::TapeFill buy;
@@ -339,6 +533,9 @@ int main() {
     TestTrainAndAdaptive();
     TestDeterministicAndNewSample();
     TestFillPnl();
+    TestKalmanAndFrozen();
+    TestRvAfterHorizon();
+    TestDumpBatches();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

@@ -1,5 +1,7 @@
 #include "strategy/strategy_state.hpp"
 
+#include "log/log.hpp"
+
 #include <toml++/toml.hpp>
 
 #include <algorithm>
@@ -265,13 +267,25 @@ StoreStatus SaveStrategyConfig(const std::string& path, const StrategyConfig& co
     WriteBool(payload, config.dump_parameters);
     WriteBool(payload, config.dump_trade_analytics);
     WriteF64(payload, config.process_var);
+    WriteF64(payload, config.process_var_min);
+    WriteF64(payload, config.process_var_max);
     WriteF64(payload, config.kalman_level);
     WriteF64(payload, config.ewma_half_life_s);
+    WriteF64(payload, config.ewma_half_life_min_s);
+    WriteF64(payload, config.ewma_half_life_max_s);
     WriteF64(payload, config.ewma_interval_s);
+    WriteF64(payload, config.train_interval_s);
+    WriteF64(payload, config.forecast_horizon_s);
     WriteF64(payload, config.threshold_multiplier);
+    WriteF64(payload, config.holding_horizon_s);
+    WriteF64(payload, config.forecast_haircut);
+    WriteF64(payload, config.entry_edge);
+    WriteF64(payload, config.exit_edge);
     WriteString(payload, config.strategy_version);
     WriteString(payload, config.sample_id);
     WriteString(payload, config.checkpoint_path);
+    WriteString(payload, config.dump_dir);
+    WriteI32(payload, config.dump_batch_trades);
     return WriteFile(path, StoreKind::Config, payload.str());
 }
 
@@ -294,10 +308,16 @@ StoreStatus LoadStrategyConfig(const std::string& path, StrategyConfig& config) 
         !ReadBool(in, loaded.load_checkpoint) || !ReadBool(in, loaded.save_checkpoint) ||
         !ReadBool(in, loaded.restore_runtime) || !ReadBool(in, loaded.warmup) || !ReadBool(in, loaded.dump_trades) ||
         !ReadBool(in, loaded.dump_parameters) || !ReadBool(in, loaded.dump_trade_analytics) ||
-        !ReadF64(in, loaded.process_var) || !ReadF64(in, loaded.kalman_level) || !ReadF64(in, loaded.ewma_half_life_s) ||
-        !ReadF64(in, loaded.ewma_interval_s) || !ReadF64(in, loaded.threshold_multiplier) ||
+        !ReadF64(in, loaded.process_var) || !ReadF64(in, loaded.process_var_min) || !ReadF64(in, loaded.process_var_max) ||
+        !ReadF64(in, loaded.kalman_level) || !ReadF64(in, loaded.ewma_half_life_s) ||
+        !ReadF64(in, loaded.ewma_half_life_min_s) || !ReadF64(in, loaded.ewma_half_life_max_s) ||
+        !ReadF64(in, loaded.ewma_interval_s) || !ReadF64(in, loaded.train_interval_s) ||
+        !ReadF64(in, loaded.forecast_horizon_s) || !ReadF64(in, loaded.threshold_multiplier) ||
+        !ReadF64(in, loaded.holding_horizon_s) || !ReadF64(in, loaded.forecast_haircut) ||
+        !ReadF64(in, loaded.entry_edge) || !ReadF64(in, loaded.exit_edge) ||
         !ReadString(in, loaded.strategy_version) || !ReadString(in, loaded.sample_id) ||
-        !ReadString(in, loaded.checkpoint_path)) {
+        !ReadString(in, loaded.checkpoint_path) || !ReadString(in, loaded.dump_dir) ||
+        !ReadI32(in, loaded.dump_batch_trades)) {
         return StoreStatus::BadPayload;
     }
     char extra = 0;
@@ -316,6 +336,18 @@ StoreStatus SaveModelCheckpoint(const std::string& path, const ModelCheckpoint& 
     for (const double beta : model.har_beta) {
         WriteF64(payload, beta);
     }
+    WriteBool(payload, model.calibrated);
+    WriteF64(payload, model.process_var);
+    WriteF64(payload, model.ewma_half_life_s);
+    WriteF64(payload, model.threshold_multiplier);
+    WriteF64(payload, model.holding_horizon_s);
+    WriteF64(payload, model.forecast_haircut);
+    WriteF64(payload, model.entry_edge);
+    WriteF64(payload, model.exit_edge);
+    WriteF64(payload, model.train_end_time);
+    WriteF64(payload, model.kalman_nll);
+    WriteF64(payload, model.rv_mse);
+    WriteI32(payload, model.train_updates);
     return WriteFile(path, StoreKind::Checkpoint, payload.str());
 }
 
@@ -338,6 +370,15 @@ StoreStatus LoadModelCheckpoint(const std::string& path, ModelCheckpoint& model)
     loaded.har_beta.resize(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         if (!ReadF64(in, loaded.har_beta[i])) {
+            return StoreStatus::BadPayload;
+        }
+    }
+    if (in.peek() != std::char_traits<char>::eof()) {
+        if (!ReadBool(in, loaded.calibrated) || !ReadF64(in, loaded.process_var) ||
+            !ReadF64(in, loaded.ewma_half_life_s) || !ReadF64(in, loaded.threshold_multiplier) ||
+            !ReadF64(in, loaded.holding_horizon_s) || !ReadF64(in, loaded.forecast_haircut) ||
+            !ReadF64(in, loaded.entry_edge) || !ReadF64(in, loaded.exit_edge) || !ReadF64(in, loaded.train_end_time) ||
+            !ReadF64(in, loaded.kalman_nll) || !ReadF64(in, loaded.rv_mse) || !ReadI32(in, loaded.train_updates)) {
             return StoreStatus::BadPayload;
         }
     }
@@ -481,9 +522,11 @@ StoreStatus LoadStrategyToml(const std::string& path, StrategyConfig& config) {
     }
     const auto* strategy = root["strategy"].as_table();
     if (strategy == nullptr ||
-        !KnownKeys(*strategy, {"mode", "version", "sample", "process_var", "kalman_level", "ewma_half_life_s",
-                               "ewma_interval_s", "threshold_multiplier", "checkpoint", "runtime", "training",
-                               "adaptation", "diagnostics"})) {
+        !KnownKeys(*strategy, {"mode", "version", "sample", "process_var", "process_var_min", "process_var_max",
+                               "kalman_level", "ewma_half_life_s", "ewma_half_life_min_s", "ewma_half_life_max_s",
+                               "ewma_interval_s", "train_interval_s", "forecast_horizon_s", "threshold_multiplier",
+                               "holding_horizon_s", "forecast_haircut", "entry_edge", "exit_edge", "checkpoint",
+                               "runtime", "training", "adaptation", "diagnostics", "dump"})) {
         return StoreStatus::BadPayload;
     }
     StrategyConfig loaded;
@@ -498,10 +541,20 @@ StoreStatus LoadStrategyToml(const std::string& path, StrategyConfig& config) {
         loaded.sample_id = *sample;
     }
     if (!ReadDouble(*strategy, "process_var", loaded.process_var) ||
+        !ReadDouble(*strategy, "process_var_min", loaded.process_var_min) ||
+        !ReadDouble(*strategy, "process_var_max", loaded.process_var_max) ||
         !ReadDouble(*strategy, "kalman_level", loaded.kalman_level) ||
         !ReadDouble(*strategy, "ewma_half_life_s", loaded.ewma_half_life_s) ||
+        !ReadDouble(*strategy, "ewma_half_life_min_s", loaded.ewma_half_life_min_s) ||
+        !ReadDouble(*strategy, "ewma_half_life_max_s", loaded.ewma_half_life_max_s) ||
         !ReadDouble(*strategy, "ewma_interval_s", loaded.ewma_interval_s) ||
-        !ReadDouble(*strategy, "threshold_multiplier", loaded.threshold_multiplier)) {
+        !ReadDouble(*strategy, "train_interval_s", loaded.train_interval_s) ||
+        !ReadDouble(*strategy, "forecast_horizon_s", loaded.forecast_horizon_s) ||
+        !ReadDouble(*strategy, "threshold_multiplier", loaded.threshold_multiplier) ||
+        !ReadDouble(*strategy, "holding_horizon_s", loaded.holding_horizon_s) ||
+        !ReadDouble(*strategy, "forecast_haircut", loaded.forecast_haircut) ||
+        !ReadDouble(*strategy, "entry_edge", loaded.entry_edge) ||
+        !ReadDouble(*strategy, "exit_edge", loaded.exit_edge)) {
         return StoreStatus::BadPayload;
     }
     if (const auto* checkpoint = Child(*strategy, "checkpoint")) {
@@ -543,6 +596,25 @@ StoreStatus LoadStrategyToml(const std::string& path, StrategyConfig& config) {
             return StoreStatus::BadPayload;
         }
     }
+    if (const auto* dump = Child(*strategy, "dump")) {
+        if (!KnownKeys(*dump, {"dir", "batch_trades"})) {
+            return StoreStatus::BadPayload;
+        }
+        if (dump->contains("dir")) {
+            const auto dir = (*dump)["dir"].value<std::string>();
+            if (!dir || dir->empty()) {
+                return StoreStatus::BadPayload;
+            }
+            loaded.dump_dir = *dir;
+        }
+        if (dump->contains("batch_trades")) {
+            const auto batch = (*dump)["batch_trades"].value<std::int64_t>();
+            if (!batch || *batch < 1) {
+                return StoreStatus::BadPayload;
+            }
+            loaded.dump_batch_trades = static_cast<int>(*batch);
+        }
+    }
     if (const auto* diagnostics = Child(*strategy, "diagnostics")) {
         if (!KnownKeys(*diagnostics, {"dump_trades", "dump_parameters", "dump_trade_analytics"}) ||
             !ReadBool(*diagnostics, "dump_trades", loaded.dump_trades) ||
@@ -563,7 +635,21 @@ StrategyMemory::StrategyMemory(StrategyConfig config) : config_(std::move(config
     PublishFilter();
 }
 
-void StrategyMemory::InstallCheckpoint(ModelCheckpoint model) { model_ = std::move(model); }
+void StrategyMemory::InstallCheckpoint(ModelCheckpoint model) {
+    model_ = std::move(model);
+    if (!model_.calibrated) {
+        return;
+    }
+    config_.process_var = model_.process_var;
+    config_.ewma_half_life_s = model_.ewma_half_life_s;
+    config_.threshold_multiplier = model_.threshold_multiplier;
+    config_.holding_horizon_s = model_.holding_horizon_s;
+    config_.forecast_haircut = model_.forecast_haircut;
+    config_.entry_edge = model_.entry_edge;
+    config_.exit_edge = model_.exit_edge;
+    filter_.process_var = model_.process_var;
+    ewma_.Retune(config_.ewma_half_life_s, config_.ewma_interval_s);
+}
 
 void StrategyMemory::InstallRuntime(RuntimeState state) {
     runtime_ = std::move(state);
@@ -610,14 +696,76 @@ bool StrategyMemory::OnMarket(const MarketTick& tick) {
     clock_ = true;
     runtime_.last_time = tick.time;
     ++runtime_.observation_count;
-    if (tick.has_iv) {
+    if (tick.has_iv && Finite(tick.iv_mid) && Finite(tick.iv_width) && tick.iv_width >= 0.0) {
+        ivs_.push_back(IvPoint{tick.time, tick.iv_mid, tick.iv_width});
         (void)UpdateVol(filter_, tick.iv_mid, tick.iv_width);
     }
-    if (tick.has_return) {
+    if (tick.has_return && Finite(tick.log_return)) {
+        returns_.push_back(ReturnPoint{tick.time, tick.log_return});
         ewma_.Update(tick.log_return);
     }
     PublishFilter();
+    TrackForecasts(tick.time);
+    MaybeTrain(tick.time);
     return true;
+}
+
+double StrategyMemory::MeanSquare(double from_exclusive, double to_inclusive) const {
+    double sum = 0;
+    int count = 0;
+    for (const ReturnPoint& point : returns_) {
+        if (point.time > from_exclusive && point.time <= to_inclusive) {
+            sum += point.value * point.value;
+            ++count;
+        }
+    }
+    if (count == 0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return sum / static_cast<double>(count);
+}
+
+void StrategyMemory::TrackForecasts(double now) {
+    const double horizon = config_.forecast_horizon_s;
+    if (!(horizon > 0.0)) {
+        return;
+    }
+    for (RvWindow& window : windows_) {
+        if (window.closed || window.end > now) {
+            continue;
+        }
+        window.closed = true;
+        window.target = MeanSquare(window.start, window.end);
+        window.feature = MeanSquare(window.start - horizon, window.start);
+        window.usable = Finite(window.target) && Finite(window.feature);
+        if (window.usable) {
+            ++completed_forecasts_;
+        }
+    }
+    if (returns_.empty()) {
+        return;
+    }
+    if (windows_.empty() || now >= windows_.back().start + horizon) {
+        windows_.push_back(RvWindow{now, now + horizon, false, false, 0, 0});
+    }
+}
+
+void StrategyMemory::Remember(const char* name, int index, double before, double next, double now) {
+    history_.push_back(ParameterChange{now, index, before, next, name});
+    LOG_INFO("strategy learn {}[{}] {} -> {} t={}", name, index, before, next, now);
+}
+
+void StrategyMemory::MaybeTrain(double now) {
+    if (!(config_.train_interval_s > 0.0)) {
+        return;
+    }
+    if (trained_ && now < last_train_time_ + config_.train_interval_s) {
+        return;
+    }
+    trained_ = true;
+    last_train_time_ = now;
+    (void)TrainKalmanHyperparameters();
+    (void)FitCompletedForecasts(now);
 }
 
 LearnStatus StrategyMemory::RefitHar(const std::vector<HarRow>& rows, double now) {
@@ -669,7 +817,7 @@ LearnStatus StrategyMemory::RefitHar(const std::vector<HarRow>& rows, double now
         const double before = i < previous.size() ? previous[i] : 0.0;
         if (before != model_.har_beta[i]) {
             changed = true;
-            history_.push_back(ParameterChange{cutoff, static_cast<int>(i), before, model_.har_beta[i]});
+            Remember("har_beta", static_cast<int>(i), before, model_.har_beta[i], cutoff);
         }
     }
     return changed ? LearnStatus::Updated : LearnStatus::Unchanged;
@@ -680,7 +828,192 @@ LearnStatus StrategyMemory::TrainKalmanHyperparameters() {
     if (config_.mode == StrategyMode::Frozen || !config_.training.kalman_hyperparameters) {
         return LearnStatus::Unchanged;
     }
-    return LearnStatus::Unsupported;
+    if (ivs_.size() < 2 || !(config_.process_var_min > 0.0) || !(config_.process_var_max >= config_.process_var_min)) {
+        return LearnStatus::Insufficient;
+    }
+    const double lo = config_.process_var_min;
+    const double hi = config_.process_var_max;
+    std::vector<double> grid;
+    if (hi == lo) {
+        grid.push_back(lo);
+    } else {
+        constexpr int kGrid = 11;
+        for (int i = 0; i < kGrid; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(kGrid - 1);
+            grid.push_back(std::exp(std::log(lo) * (1.0 - t) + std::log(hi) * t));
+        }
+    }
+    const double current = std::min(hi, std::max(lo, config_.process_var));
+    grid.push_back(current);
+    double best_q = current;
+    double best_nll = std::numeric_limits<double>::infinity();
+    for (const double q : grid) {
+        VolFilter replay;
+        replay.level = config_.kalman_level;
+        replay.variance = 0;
+        replay.process_var = q;
+        double nll = 0;
+        int used = 0;
+        for (const IvPoint& point : ivs_) {
+            if (point.time > runtime_.last_time) {
+                break;
+            }
+            const double predicted = replay.variance + q;
+            const double half = point.width * 0.5;
+            const double innovation_var = predicted + half * half;
+            if (!(innovation_var > 0.0)) {
+                continue;
+            }
+            const double innovation = point.mid - replay.level;
+            nll += 0.5 * (std::log(innovation_var) + innovation * innovation / innovation_var);
+            (void)UpdateVol(replay, point.mid, point.width);
+            ++used;
+        }
+        if (used >= 2 && nll < best_nll) {
+            best_nll = nll;
+            best_q = q;
+        }
+    }
+    if (!Finite(best_nll)) {
+        return LearnStatus::Insufficient;
+    }
+    kalman_nll_ = best_nll;
+    const double proposed = config_.mode == StrategyMode::Train
+                                ? best_q
+                                : AdaptCoefficient(config_.process_var, best_q, config_.adaptation);
+    double next = proposed;
+    if (next < lo) {
+        next = lo;
+    }
+    if (next > hi) {
+        next = hi;
+    }
+    if (next == config_.process_var) {
+        return LearnStatus::Unchanged;
+    }
+    Remember("process_var", 0, config_.process_var, next, runtime_.last_time);
+    config_.process_var = next;
+    filter_.process_var = next;
+    model_.process_var = next;
+    model_.calibrated = true;
+    ++train_updates_;
+    return LearnStatus::Updated;
+}
+
+LearnStatus StrategyMemory::FitCompletedForecasts(double now) {
+    if (config_.mode == StrategyMode::Frozen || !config_.training.rv_model) {
+        return LearnStatus::Unchanged;
+    }
+    std::vector<double> target;
+    std::vector<double> design;
+    for (const RvWindow& window : windows_) {
+        if (!window.usable || window.end > now) {
+            continue;
+        }
+        target.push_back(window.target);
+        design.push_back(window.feature);
+    }
+    LearnStatus status = LearnStatus::Unchanged;
+    if (target.size() >= 2) {
+        const std::optional<HarModel> fit = FitHar(target, design, static_cast<int>(target.size()), 1);
+        if (fit) {
+            double sse = 0;
+            for (std::size_t i = 0; i < target.size(); ++i) {
+                const double pred = fit->beta[0] + fit->beta[1] * design[i];
+                const double error = pred - target[i];
+                sse += error * error;
+            }
+            rv_mse_ = sse / static_cast<double>(target.size());
+            const std::vector<double> previous = model_.har_beta;
+            if (config_.mode == StrategyMode::Train) {
+                model_.har_beta = fit->beta;
+            } else if (model_.har_beta.size() != fit->beta.size()) {
+                model_.har_beta.assign(fit->beta.size(), 0.0);
+                for (std::size_t i = 0; i < fit->beta.size(); ++i) {
+                    model_.har_beta[i] = AdaptCoefficient(0.0, fit->beta[i], config_.adaptation);
+                }
+            } else {
+                for (std::size_t i = 0; i < fit->beta.size(); ++i) {
+                    model_.har_beta[i] = AdaptCoefficient(model_.har_beta[i], fit->beta[i], config_.adaptation);
+                }
+            }
+            model_.har_ready = true;
+            model_.calibrated = true;
+            for (std::size_t i = 0; i < model_.har_beta.size(); ++i) {
+                const double before = i < previous.size() ? previous[i] : 0.0;
+                if (before != model_.har_beta[i]) {
+                    Remember("har_beta", static_cast<int>(i), before, model_.har_beta[i], now);
+                    status = LearnStatus::Updated;
+                }
+            }
+        }
+    }
+    const double lo = config_.ewma_half_life_min_s;
+    const double hi = config_.ewma_half_life_max_s;
+    if (completed_forecasts_ >= 2 && lo > 0.0 && hi > lo) {
+        std::vector<double> grid;
+        constexpr int kGrid = 9;
+        for (int i = 0; i < kGrid; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(kGrid - 1);
+            grid.push_back(std::exp(std::log(lo) * (1.0 - t) + std::log(hi) * t));
+        }
+        grid.push_back(std::min(hi, std::max(lo, config_.ewma_half_life_s)));
+        double best_h = config_.ewma_half_life_s;
+        double best_mse = std::numeric_limits<double>::infinity();
+        for (const double half_life : grid) {
+            EwmaVolatility replay;
+            replay.Configure(half_life, config_.ewma_interval_s, 1);
+            std::size_t cursor = 0;
+            double sse = 0;
+            int scored = 0;
+            for (const RvWindow& window : windows_) {
+                if (!window.usable || window.end > now) {
+                    continue;
+                }
+                while (cursor < returns_.size() && returns_[cursor].time <= window.start) {
+                    replay.Update(returns_[cursor].value);
+                    ++cursor;
+                }
+                const std::optional<double> predicted = replay.annualized_variance(kSecondsPerYear);
+                if (!predicted) {
+                    continue;
+                }
+                const double scale = config_.ewma_interval_s > 0.0 ? kSecondsPerYear / config_.ewma_interval_s : 1.0;
+                const double realized = window.target * scale;
+                const double error = *predicted - realized;
+                sse += error * error;
+                ++scored;
+            }
+            if (scored >= 2 && sse < best_mse) {
+                best_mse = sse;
+                best_h = half_life;
+            }
+        }
+        if (Finite(best_mse)) {
+            const double proposed = config_.mode == StrategyMode::Train
+                                        ? best_h
+                                        : AdaptCoefficient(config_.ewma_half_life_s, best_h, config_.adaptation);
+            double next = proposed;
+            if (next < lo) {
+                next = lo;
+            }
+            if (next > hi) {
+                next = hi;
+            }
+            if (next != config_.ewma_half_life_s) {
+                Remember("ewma_half_life", 0, config_.ewma_half_life_s, next, now);
+                config_.ewma_half_life_s = next;
+                model_.ewma_half_life_s = next;
+                model_.calibrated = true;
+                ewma_.Retune(next, config_.ewma_interval_s);
+                status = LearnStatus::Updated;
+            }
+        }
+    }
+    if (status == LearnStatus::Updated) {
+        ++train_updates_;
+    }
+    return status == LearnStatus::Updated ? status : (target.size() >= 2 ? status : LearnStatus::Insufficient);
 }
 
 LearnStatus StrategyMemory::TrainSmile() {
@@ -693,11 +1026,160 @@ LearnStatus StrategyMemory::TrainSmile() {
 
 LearnStatus StrategyMemory::TrainStrategyParameters() {
     CaptureStart();
-    if (config_.mode == StrategyMode::Frozen || !config_.training.strategy_parameters) {
+    if (book_open_ || config_.mode == StrategyMode::Frozen || !config_.training.strategy_parameters) {
         return LearnStatus::Unchanged;
     }
+    // A fill is the execution of the orders that were sent. It is not the result
+    // of a hedge multiplier, horizon or threshold that was never sent.
     return LearnStatus::Unsupported;
 }
+
+StoreStatus StrategyMemory::FlushDump(bool final_pass) {
+    const std::string dir = config_.dump_dir.empty() ? "dump" : config_.dump_dir;
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if (error) {
+        return StoreStatus::Io;
+    }
+    model_.process_var = config_.process_var;
+    model_.ewma_half_life_s = config_.ewma_half_life_s;
+    model_.threshold_multiplier = config_.threshold_multiplier;
+    model_.holding_horizon_s = config_.holding_horizon_s;
+    model_.forecast_haircut = config_.forecast_haircut;
+    model_.entry_edge = config_.entry_edge;
+    model_.exit_edge = config_.exit_edge;
+    model_.train_end_time = runtime_.last_time;
+    model_.kalman_nll = kalman_nll_;
+    model_.rv_mse = rv_mse_;
+    model_.train_updates = train_updates_;
+    model_.calibrated = true;
+    model_.model_version = kVolModelVersion;
+    if (SaveModelCheckpoint(dir + "/model.bin", model_) != StoreStatus::Ok) {
+        return StoreStatus::Io;
+    }
+    {
+        std::ofstream config_out(dir + "/config.toml", std::ios::trunc);
+        if (!config_out) {
+            return StoreStatus::Io;
+        }
+        config_out << "mode = \"" << ModeName(config_.mode) << "\"\n";
+        config_out << "version = \"" << config_.strategy_version << "\"\n";
+        config_out << "sample = \"" << config_.sample_id << "\"\n";
+        config_out << "process_var = ";
+        WriteDouble(config_out, config_.process_var);
+        config_out << "\newma_half_life_s = ";
+        WriteDouble(config_out, config_.ewma_half_life_s);
+        config_out << "\nthreshold_multiplier = ";
+        WriteDouble(config_out, config_.threshold_multiplier);
+        config_out << "\nholding_horizon_s = ";
+        WriteDouble(config_out, config_.holding_horizon_s);
+        config_out << "\nforecast_haircut = ";
+        WriteDouble(config_out, config_.forecast_haircut);
+        config_out << "\nentry_edge = ";
+        WriteDouble(config_out, config_.entry_edge);
+        config_out << "\nexit_edge = ";
+        WriteDouble(config_out, config_.exit_edge);
+        config_out << "\ntrain_interval_s = ";
+        WriteDouble(config_out, config_.train_interval_s);
+        config_out << "\nforecast_horizon_s = ";
+        WriteDouble(config_out, config_.forecast_horizon_s);
+        config_out << "\n[dump]\ndir = \"" << dir << "\"\nbatch_trades = " << config_.dump_batch_trades << "\n";
+        if (!config_out) {
+            return StoreStatus::Io;
+        }
+    }
+    const bool leftover = flushed_trades_ < trades_.size() || flushed_fills_ < fills_.size();
+    if (leftover || (final_pass && batch_index_ == 0)) {
+        ++batch_index_;
+        std::ostringstream name;
+        name << dir << "/trades_" << ModeName(config_.mode) << "_" << std::setw(4) << std::setfill('0') << batch_index_
+             << ".tsv";
+        std::ofstream trades_out(name.str(), std::ios::trunc);
+        if (!trades_out) {
+            return StoreStatus::Io;
+        }
+        trades_out.precision(std::numeric_limits<double>::max_digits10);
+        trades_out << "mode\t" << ModeName(config_.mode) << "\n";
+        trades_out << "kind\ttime\tinstrument\tsign\tqty\tprice\tfee\trealized\tnet\topen\tclose\treason\n";
+        for (std::size_t i = flushed_fills_; i < fills_.size(); ++i) {
+            const TapeFill& fill = fills_[i];
+            const int sign = fill.qty < 0.0 ? -1 : 1;
+            trades_out << "fill\t" << fill.time << "\t" << fill.instrument << "\t" << sign << "\t" << std::abs(fill.qty)
+                       << "\t" << fill.price << "\t" << fill.fee << "\t" << fill_realized_[i] << "\t\t\t\t\n";
+        }
+        for (std::size_t i = flushed_trades_; i < trades_.size(); ++i) {
+            const ClosedTradeNote& trade = trades_[i];
+            trades_out << "trade\t" << trade.close_time << "\t0\t0\t0\t0\t" << trade.actual_cost << "\t" << trade.net_pnl
+                       << "\t" << trade.net_pnl << "\t" << trade.open_time << "\t" << trade.close_time << "\t"
+                       << trade.close_reason << "\n";
+        }
+        if (!trades_out) {
+            return StoreStatus::Io;
+        }
+        flushed_fills_ = fills_.size();
+        flushed_trades_ = trades_.size();
+    }
+    double closed_net = 0;
+    double first_time = 0;
+    double last_time = 0;
+    for (const ClosedTradeNote& trade : trades_) {
+        closed_net += trade.net_pnl;
+    }
+    if (!fills_.empty()) {
+        first_time = fills_.front().time;
+        last_time = fills_.back().time;
+    } else if (!trades_.empty()) {
+        first_time = trades_.front().open_time;
+        last_time = trades_.back().close_time;
+    }
+    const double span = last_time - first_time;
+    int open_positions = 0;
+    for (const RuntimePosition& position : runtime_.positions) {
+        if (std::abs(position.qty) > 1e-9) {
+            ++open_positions;
+        }
+    }
+    std::ofstream summary(dir + "/summary.txt", std::ios::trunc);
+    if (!summary) {
+        return StoreStatus::Io;
+    }
+    summary << "mode " << ModeName(config_.mode) << "\n";
+    summary << "sample " << config_.sample_id << "\n";
+    summary << "fills " << fills_.size() << "\n";
+    summary << "closed_trades " << trades_.size() << "\n";
+    summary << "first ";
+    WriteDouble(summary, first_time);
+    summary << "\nlast ";
+    WriteDouble(summary, last_time);
+    summary << "\nspan ";
+    WriteDouble(summary, span);
+    summary << "\n";
+    if (fills_.size() >= 2 && span > 0.0) {
+        summary << "mean_gap ";
+        WriteDouble(summary, span / static_cast<double>(fills_.size() - 1));
+        summary << "\nfills_per_unit ";
+        WriteDouble(summary, static_cast<double>(fills_.size()) / span);
+        summary << "\n";
+    } else {
+        summary << "mean_gap -\nfills_per_unit -\n";
+    }
+    summary << "realized_pnl ";
+    WriteDouble(summary, runtime_.realized_pnl);
+    summary << "\nfees ";
+    WriteDouble(summary, runtime_.fees);
+    summary << "\nclosed_net ";
+    WriteDouble(summary, closed_net);
+    summary << "\nopen_positions " << open_positions << "\n";
+    summary << "note in_sample_pnl_of_orders_sent\n";
+    summary << "note not_a_test_set\n";
+    summary << "note not_a_search_over_policy\n";
+    if (trades_.empty()) {
+        summary << "note no_closed_trades_cannot_judge_a_test\n";
+    }
+    return summary ? StoreStatus::Ok : StoreStatus::Io;
+}
+
+StoreStatus StrategyMemory::FinishTrain() { return FlushDump(true); }
 
 void StrategyMemory::NoteOrder(const RuntimeOrder& order) {
     journal_orders_.push_back(order);
@@ -735,9 +1217,16 @@ void StrategyMemory::NoteFill(const TapeFill& fill) {
         }
     }
     std::erase_if(runtime_.orders, [](const RuntimeOrder& order) { return order.leaves == 0; });
+    fill_realized_.push_back(runtime_.realized_pnl);
 }
 
-void StrategyMemory::NoteTrade(const ClosedTradeNote& trade) { trades_.push_back(trade); }
+void StrategyMemory::NoteTrade(const ClosedTradeNote& trade) {
+    trades_.push_back(trade);
+    if (config_.dump_batch_trades > 0 &&
+        static_cast<int>(trades_.size() - flushed_trades_) >= config_.dump_batch_trades) {
+        (void)FlushDump(false);
+    }
+}
 
 StoreStatus StrategyMemory::FlushDiagnostics(const std::string& path) const {
     std::ofstream out(path, std::ios::trunc);
@@ -774,7 +1263,7 @@ StoreStatus StrategyMemory::FlushDiagnostics(const std::string& path) const {
         for (const ParameterChange& change : history_) {
             out << "change ";
             WriteDouble(out, change.time);
-            out << " " << change.index << " ";
+            out << " " << change.index << " " << change.name << " ";
             WriteDouble(out, change.previous);
             out << " ";
             WriteDouble(out, change.next);

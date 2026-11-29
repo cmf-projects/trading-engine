@@ -98,6 +98,12 @@ struct OpenConfig {
     double max_stale_s = 0;
     // Economic signals must persist this long. Critical risk does not wait.
     double confirm_s = 0;
+    // Folder or a .tsv file. Default is the project-root dump folder.
+    // A folder receives trades_<mode>.tsv and summary_<mode>.txt when the trade closes.
+    // Empty string turns the dump off.
+    std::string fill_dump = "dump";
+    // Written into the trades file so a chart can tell this run from train, frozen or adaptive.
+    std::string run_mode = "book";
 };
 
 struct OpenLeg {
@@ -200,6 +206,8 @@ struct OpenFill {
     double price = 0;
     double fee = 0;
     std::uint64_t time_ns = 0;
+    int sign = 0;
+    bool option = true;
 };
 
 struct PnlParts {
@@ -277,6 +285,8 @@ public:
     [[nodiscard]] const PnlParts& parts() const noexcept { return parts_; }
     [[nodiscard]] const ClosedTrade& closed() const noexcept { return closed_; }
     [[nodiscard]] double delta_threshold() const noexcept { return last_threshold_; }
+    // Fills and the PnL marks collected while fill_dump is set. Safe to call before the book is flat.
+    void WriteFillDump() const;
 
     [[nodiscard]] OpenStep TryEnter(const OpenIntent& intent, std::uint64_t time_ns);
     [[nodiscard]] OpenStep OnMarket(const OpenMarket& market);
@@ -326,6 +336,7 @@ private:
     void NoteSignal(CloseReason reason, bool critical, std::uint64_t time_ns, OpenStep& step);
     void BeginClose(CloseReason reason, std::uint64_t time_ns, OpenStep& step);
     void FinishTrade(std::uint64_t time_ns);
+    void NoteMark(std::uint64_t time_ns);
     [[nodiscard]] double Threshold() const;
     void SetState(OpenState next);
     [[nodiscard]] OpenCommand MakeOrder(int instrument_id, bool option, int sign, std::uint64_t qty, double price,
@@ -354,6 +365,12 @@ private:
     std::vector<Leg> legs_;
     std::vector<Live> live_;
     std::vector<OpenFill> fills_;
+    struct PnlMark {
+        std::uint64_t time_ns = 0;
+        double realized = 0;
+        double net = 0;
+    };
+    std::vector<PnlMark> marks_;
     double future_avg_ = 0;
     double future_realized_ = 0;
     double total_fees_ = 0;

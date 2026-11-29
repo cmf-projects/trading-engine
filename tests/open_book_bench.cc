@@ -33,6 +33,7 @@ __attribute__((noinline)) void operator delete[](void* ptr, std::size_t) noexcep
 
 int main() {
     te::OpenConfig config;
+    config.fill_dump.clear();
     config.lot = *te::MakeLotRules(1, 1);
     config.opening_delta_limit = 1e9;
     config.active_delta_limit = 1e9;

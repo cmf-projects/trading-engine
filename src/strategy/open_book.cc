@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 
 namespace te {
 namespace {
@@ -501,6 +504,7 @@ OpenStep OpenBook::TryEnter(const OpenIntent& intent, std::uint64_t time_ns) {
 OpenStep OpenBook::OnMarket(const OpenMarket& market) {
     OpenStep step;
     Refresh(market, step);
+    NoteMark(market.time_ns);
     step.state = state_;
     step.abort = abort_;
     step.close = close_reason_;
@@ -570,8 +574,17 @@ OpenStep OpenBook::OnReport(const OpenReport& report) {
         if (have_mark_) {
             last_mark_ns_ = report.time_ns == 0 ? last_mark_ns_ : report.time_ns;
         }
-        fills_.push_back(OpenFill{report.order_id, order->instrument_id, static_cast<double>(report.qty), report.price,
-                                   report.fee, report.time_ns});
+        OpenFill done;
+        done.order_id = report.order_id;
+        done.instrument_id = order->instrument_id;
+        done.qty = static_cast<double>(report.qty);
+        done.price = report.price;
+        done.fee = report.fee;
+        done.time_ns = report.time_ns;
+        done.sign = order->sign;
+        done.option = order->option;
+        fills_.push_back(done);
+        NoteMark(report.time_ns == 0 ? started_ns_ : report.time_ns);
         LOG_INFO("open fill id={} qty={} leaves={} px={} fee={}", report.order_id, report.qty, order->leaves,
                  report.price, report.fee);
         if (order->leaves == 0) {
@@ -823,6 +836,87 @@ void OpenBook::FinishTrade(std::uint64_t time_ns) {
     for (const Leg& leg : legs_) {
         closed_.instruments.push_back(leg.spec.instrument_id);
         closed_.quantities.push_back(leg.spec.target_qty);
+    }
+    WriteFillDump();
+}
+
+void OpenBook::NoteMark(std::uint64_t time_ns) {
+    if (config_.fill_dump.empty()) {
+        return;
+    }
+    const BookPnl now = pnl();
+    marks_.push_back(PnlMark{time_ns, now.realized_option + now.realized_futures - now.fees, now.net});
+}
+
+void OpenBook::WriteFillDump() const {
+    if (config_.fill_dump.empty()) {
+        return;
+    }
+    const bool as_file = config_.fill_dump.ends_with(".tsv") || config_.fill_dump.ends_with(".txt") ||
+                         config_.fill_dump.ends_with(".csv");
+    std::string trades_path = config_.fill_dump;
+    std::string summary_path;
+    if (!as_file) {
+        std::error_code error;
+        std::filesystem::create_directories(config_.fill_dump, error);
+        if (error) {
+            return;
+        }
+        const std::string mode = config_.run_mode.empty() ? "book" : config_.run_mode;
+        trades_path = config_.fill_dump + "/trades_" + mode + ".tsv";
+        summary_path = config_.fill_dump + "/summary_" + mode + ".txt";
+    }
+    std::ofstream out(trades_path, std::ios::trunc);
+    if (!out) {
+        return;
+    }
+    out.precision(std::numeric_limits<double>::max_digits10);
+    out << "mode\t" << (config_.run_mode.empty() ? "book" : config_.run_mode) << "\n";
+    out << "kind\ttime_ns\tinstrument\tsign\tqty\tprice\tfee\trealized\tnet\n";
+    for (const PnlMark& mark : marks_) {
+        out << "mark\t" << mark.time_ns << "\t0\t0\t0\t0\t0\t" << mark.realized << "\t" << mark.net << "\n";
+    }
+    for (const OpenFill& fill : fills_) {
+        double realized = 0;
+        double net = 0;
+        bool marked = false;
+        for (const PnlMark& mark : marks_) {
+            if (mark.time_ns == fill.time_ns) {
+                realized = mark.realized;
+                net = mark.net;
+                marked = true;
+            }
+        }
+        out << "fill\t" << fill.time_ns << "\t" << fill.instrument_id << "\t" << fill.sign << "\t" << fill.qty << "\t"
+            << fill.price << "\t" << fill.fee << "\t";
+        if (marked) {
+            out << realized << "\t" << net;
+        }
+        out << "\n";
+    }
+    if (summary_path.empty() || !out) {
+        return;
+    }
+    const BookPnl now = pnl();
+    double first = 0;
+    double last = 0;
+    if (!fills_.empty()) {
+        first = static_cast<double>(fills_.front().time_ns);
+        last = static_cast<double>(fills_.back().time_ns);
+    }
+    const double span_s = (last - first) / 1e9;
+    std::ofstream summary(summary_path, std::ios::trunc);
+    if (!summary) {
+        return;
+    }
+    summary << "mode " << (config_.run_mode.empty() ? "book" : config_.run_mode) << "\n";
+    summary << "fills " << fills_.size() << "\n";
+    summary << "realized_pnl " << (now.realized_option + now.realized_futures - now.fees) << "\n";
+    summary << "net " << now.net << "\n";
+    if (fills_.size() >= 2 && span_s > 0.0) {
+        summary << "mean_gap_s " << span_s / static_cast<double>(fills_.size() - 1) << "\n";
+    } else {
+        summary << "mean_gap_s -\n";
     }
 }
 

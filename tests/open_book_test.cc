@@ -2,7 +2,10 @@
 #include "strategy/open_book.hpp"
 
 #include <cmath>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <string>
 
 namespace {
 
@@ -25,6 +28,7 @@ te::OpenConfig Config() {
     config.open_timeout_s = 10;
     config.min_rv_margin = 0.01;
     config.cancel_supported = true;
+    config.fill_dump.clear();
     return config;
 }
 
@@ -902,6 +906,41 @@ void TestVenueTrade() {
 
 }  // namespace
 
+void TestFillDump() {
+    te::OpenConfig config = Config();
+    config.exit_horizon = true;
+    config.horizon_s = 10;
+    config.fill_dump = "/tmp/te-open-fills.tsv";
+    te::OpenBook book(config);
+    const te::OpenStep entered = book.TryEnter(Book(1, 0), 1'000);
+    te::OpenReport buy = Fill(entered.orders[0].client_order_id, 1, 0, 81);
+    buy.price = 3;
+    buy.time_ns = 2'000;
+    CHECK(book.OnReport(buy).state == te::OpenState::Active);
+    te::OpenMarket due;
+    due.time_ns = 2'000 + 10'000'000'000ULL;
+    const te::OpenStep closing = book.OnMarket(due);
+    CHECK(closing.state == te::OpenState::Closing);
+    const te::OpenCommand* sell = nullptr;
+    for (const te::OpenCommand& order : closing.orders) {
+        if (order.option && order.sign < 0 && !order.cancel) {
+            sell = &order;
+        }
+    }
+    CHECK(sell != nullptr);
+    te::OpenReport sold = Fill(sell->client_order_id, sell->qty, 0, 82);
+    sold.price = 2.8;
+    sold.time_ns = due.time_ns + 1;
+    sold.fee = 0.1;
+    CHECK(book.OnReport(sold).state == te::OpenState::Idle);
+    std::ifstream in(config.fill_dump);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(text.find("kind\ttime_ns\tinstrument\tsign\tqty\tprice\tfee\trealized\tnet\n") != std::string::npos);
+    CHECK(text.find("fill\t2000\t1\t1\t1\t3\t") != std::string::npos);
+    CHECK(text.find("fill\t" + std::to_string(due.time_ns + 1) + "\t1\t-1\t1\t") != std::string::npos);
+    CHECK(text.find("mark\t") != std::string::npos);
+}
+
 int main() {
     TestFullOpen();
     TestPartialDelayAndOrder();
@@ -922,6 +961,7 @@ int main() {
     TestHedgeWhileClosing();
     TestCancelWrongWayHedge();
     TestEmergencyClose();
+    TestFillDump();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;
