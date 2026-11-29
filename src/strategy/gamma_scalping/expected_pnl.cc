@@ -1,5 +1,7 @@
 #include "strategy/gamma_scalping/expected_pnl.hpp"
 
+#include "strategy/gamma_scalping/numeric.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -8,45 +10,9 @@ namespace {
 
 constexpr double kScenarios[] = {0.50, 0.75, 0.90, 1.00, 1.10, 1.25, 1.50};
 
-[[nodiscard]] bool Finite(double value) noexcept { return std::isfinite(value); }
-
 [[nodiscard]] bool SameHorizon(double left, double right) noexcept {
     const double scale = std::max(1.0, std::max(std::abs(left), std::abs(right)));
-    return Finite(left) && Finite(right) && std::abs(left - right) <= 1e-9 * scale;
-}
-
-void ClearMoney(ExpectedPnLResult& out) noexcept {
-    out.expected_gamma_pnl = 0;
-    out.expected_theta_pnl = 0;
-    out.expected_gross_pnl = 0;
-    out.option_round_trip_cost = 0;
-    out.expected_dynamic_hedge_cost = 0;
-    out.initial_hedge_cost = 0;
-    out.estimated_final_hedge_cost = 0;
-    out.expected_total_trading_cost = 0;
-    out.expected_net_pnl = 0;
-    out.expected_net_pnl_without_costs = 0;
-    out.expected_net_pnl_with_option_costs = 0;
-    out.expected_net_pnl_with_dynamic_hedge_costs = 0;
-    out.expected_hedge_count = 0;
-    out.expected_hedge_turnover = 0;
-    out.break_even_rv.reset();
-    out.variance_edge.reset();
-    out.volatility_edge.reset();
-    out.gamma_retention_factor.reset();
-    out.expected_pnl_per_option.reset();
-    out.expected_pnl_per_hour.reset();
-    out.expected_pnl_per_day.reset();
-    out.expected_return_on_premium.reset();
-    out.trading_cost_ratio.reset();
-    out.theta_cost_ratio.reset();
-    out.net_gamma_income_ratio.reset();
-    out.pnl_variance_sensitivity.reset();
-    out.pnl_rv_sensitivity.reset();
-    out.pnl_impact_of_one_vol_point.reset();
-    out.is_valid = false;
-    out.has_positive_expected_pnl = false;
-    out.has_finite_break_even_rv = false;
+    return Finite(left, right) && std::abs(left - right) <= 1e-9 * scale;
 }
 
 void CopyIdentity(const ExpectedPnLInput& in, ExpectedPnLResult& out) noexcept {
@@ -71,30 +37,16 @@ void CopyIdentity(const ExpectedPnLInput& in, ExpectedPnLResult& out) noexcept {
     if (!in.quotes_fresh) {
         return PnLStatus::StaleMarketData;
     }
-    if (!Finite(in.forward) || !(in.forward > 0.0) || !Finite(in.option_quantity) || !(in.option_quantity > 0.0) ||
-        !Finite(in.holding_seconds) || !(in.holding_seconds > 0.0) || !Finite(in.position_gamma) ||
-        !Finite(in.position_theta) || !Finite(in.gamma_in_futures) || !Finite(in.option_round_trip) ||
-        in.option_round_trip < 0.0 || !Finite(in.hedge_cost_per_contract) || in.hedge_cost_per_contract < 0.0 ||
-        !Finite(in.hedge_unit_cost) || in.hedge_unit_cost < 0.0 || !Finite(in.initial_hedge_cost) ||
-        in.initial_hedge_cost < 0.0 || !Finite(in.estimated_final_hedge_cost) || in.estimated_final_hedge_cost < 0.0 ||
-        !Finite(in.option_premium) || in.option_premium < 0.0 || !Finite(in.delta_threshold) ||
-        !(in.delta_threshold > 0.0) || !Finite(in.threshold_multiplier) || !(in.threshold_multiplier > 0.0) ||
-        !Finite(in.forecast_horizon_seconds)) {
-        return PnLStatus::InvalidInput;
-    }
     const double years = in.holding_seconds / kSecondsPerYear;
-    if (!(years > 0.0) || !Finite(years)) {
+    if (!Pos(in.forward, in.option_quantity, in.holding_seconds, in.delta_threshold, in.threshold_multiplier, years) ||
+        !Finite(in.position_gamma, in.position_theta, in.gamma_in_futures, in.forecast_horizon_seconds) ||
+        !NonNeg(in.option_round_trip, in.hedge_cost_per_contract, in.hedge_unit_cost, in.initial_hedge_cost,
+                in.estimated_final_hedge_cost, in.option_premium) ||
+        (in.expiry_years > 0.0 && years > in.expiry_years)) {
         return PnLStatus::InvalidInput;
     }
-    if (in.expiry_years > 0.0 && years > in.expiry_years) {
-        return PnLStatus::InvalidInput;
-    }
-    if (!in.forecast_valid || !SameHorizon(in.holding_seconds, in.forecast_horizon_seconds) || !Finite(in.forecast_rv) ||
-        in.forecast_rv < 0.0) {
-        return PnLStatus::InvalidForecast;
-    }
-    if (in.forecast_has_integrated &&
-        (!Finite(in.forecast_integrated_variance) || in.forecast_integrated_variance < 0.0)) {
+    if (!in.forecast_valid || !SameHorizon(in.holding_seconds, in.forecast_horizon_seconds) ||
+        !NonNeg(in.forecast_rv) || (in.forecast_has_integrated && !NonNeg(in.forecast_integrated_variance))) {
         return PnLStatus::InvalidForecast;
     }
     return PnLStatus::Valid;
@@ -115,7 +67,7 @@ void WriteRatios(const PnLFactors& factors, double forecast_rv, ExpectedPnLResul
     const double net_of_hedge = factors.gamma_net;
     if (Finite(net_of_hedge)) {
         out.pnl_variance_sensitivity = 0.5 * net_of_hedge * factors.forward_sq * factors.holding_years;
-        if (Finite(forecast_rv) && forecast_rv >= 0.0) {
+        if (NonNeg(forecast_rv)) {
             out.pnl_rv_sensitivity = net_of_hedge * factors.forward_sq * factors.holding_years * forecast_rv;
             const double bumped = forecast_rv + 0.01;
             const double base_iv = forecast_rv * forecast_rv * factors.holding_years;
@@ -136,8 +88,7 @@ void WriteRatios(const PnLFactors& factors, double forecast_rv, ExpectedPnLResul
 
 std::optional<OptionRoundTrip> MakeOptionRoundTrip(double quantity, double multiplier, double bid, double ask,
                                                    double fees) {
-    if (!Finite(quantity) || !(quantity > 0.0) || !Finite(multiplier) || !(multiplier > 0.0) || !Finite(bid) ||
-        !(bid > 0.0) || !Finite(ask) || !(ask >= bid) || !Finite(fees) || fees < 0.0) {
+    if (!Pos(quantity, multiplier, bid) || !Finite(ask) || !(ask >= bid) || !NonNeg(fees)) {
         return std::nullopt;
     }
     const double mid = 0.5 * (bid + ask);
@@ -147,7 +98,7 @@ std::optional<OptionRoundTrip> MakeOptionRoundTrip(double quantity, double multi
     cost.exit_estimate = scale * (mid - bid);
     cost.fees = fees;
     cost.round_trip = cost.entry + cost.exit_estimate + fees;
-    if (!Finite(cost.round_trip) || cost.round_trip < 0.0) {
+    if (!NonNeg(cost.round_trip)) {
         return std::nullopt;
     }
     return cost;
@@ -184,8 +135,7 @@ PnLFactors PrepareExpectedPnL(const ExpectedPnLInput& in, PnLStatus& status) {
     factors.variance_coefficient = factors.gamma_coefficient - factors.hedge_coefficient;
     factors.gamma_retention = 1.0 - 2.0 * in.hedge_unit_cost * in.gamma_in_futures / in.delta_threshold;
     factors.gamma_net = in.position_gamma * factors.gamma_retention;
-    if (!Finite(factors.variance_coefficient) || !Finite(factors.fixed) || !Finite(factors.gamma_retention) ||
-        !Finite(factors.hedge_coefficient)) {
+    if (!Finite(factors.variance_coefficient, factors.fixed, factors.gamma_retention, factors.hedge_coefficient)) {
         status = PnLStatus::NumericalError;
         return factors;
     }
@@ -195,8 +145,7 @@ PnLFactors PrepareExpectedPnL(const ExpectedPnLInput& in, PnLStatus& status) {
 
 void EvaluateExpectedPnL(const PnLFactors& factors, double integrated_variance, double forecast_rv,
                          ExpectedPnLResult& out) {
-    if (!factors.ready || !Finite(integrated_variance) || integrated_variance < 0.0 || !Finite(forecast_rv) ||
-        forecast_rv < 0.0) {
+    if (!factors.ready || !NonNeg(integrated_variance, forecast_rv)) {
         out.status = !factors.ready ? out.status : PnLStatus::NumericalError;
         out.is_valid = false;
         return;
@@ -207,7 +156,7 @@ void EvaluateExpectedPnL(const PnLFactors& factors, double integrated_variance, 
         factors.threshold > 0.0 ? factors.gamma_futures_sq_forward_sq * integrated_variance /
                                       (factors.threshold * factors.threshold)
                                 : 0.0;
-    if (!Finite(gamma) || !Finite(hedge) || !Finite(count)) {
+    if (!Finite(gamma, hedge, count)) {
         out.status = PnLStatus::NumericalError;
         out.is_valid = false;
         return;
@@ -240,22 +189,17 @@ void EvaluateExpectedPnL(const PnLFactors& factors, double integrated_variance, 
 
 void FillExpectedPnL(const ExpectedPnLInput& in, ExpectedPnLResult& out) {
     out = {};
-    out.is_final_hedge_cost_estimated = true;
     CopyIdentity(in, out);
     PnLStatus status = PnLStatus::InvalidInput;
     const PnLFactors factors = PrepareExpectedPnL(in, status);
     if (!factors.ready) {
-        ClearMoney(out);
         out.status = status;
-        out.is_forecast_valid = in.forecast_valid;
         return;
     }
     const double integrated = in.forecast_has_integrated
                                   ? in.forecast_integrated_variance
                                   : in.forecast_rv * in.forecast_rv * factors.holding_years;
-    const double rv = in.forecast_rv >= 0.0 && Finite(in.forecast_rv)
-                          ? in.forecast_rv
-                          : std::sqrt(integrated / factors.holding_years);
+    const double rv = NonNeg(in.forecast_rv) ? in.forecast_rv : std::sqrt(integrated / factors.holding_years);
     EvaluateExpectedPnL(factors, integrated, rv, out);
     if (!out.is_valid) {
         return;
@@ -287,13 +231,18 @@ bool FillPnLScenarios(const ExpectedPnLInput& in, std::span<const double> multip
     ExpectedPnLResult identity;
     FillExpectedPnL(in, identity);
     for (std::size_t i = 0; i < multipliers.size(); ++i) {
-        out[i] = identity;
-        if (!factors.ready || !Finite(multipliers[i]) || multipliers[i] < 0.0) {
-            ClearMoney(out[i]);
+        if (!factors.ready || !NonNeg(multipliers[i])) {
+            // The identity and the base forecast, without the money terms.
+            out[i] = {};
+            CopyIdentity(in, out[i]);
+            out[i].forecast_rv = identity.forecast_rv;
+            out[i].forecast_annualized_variance = identity.forecast_annualized_variance;
+            out[i].forecast_integrated_variance = identity.forecast_integrated_variance;
+            out[i].residual_delta_rms = identity.residual_delta_rms;
             out[i].status = PnLStatus::InvalidInput;
-            out[i].is_valid = false;
             continue;
         }
+        out[i] = identity;
         const double rv = in.forecast_rv * multipliers[i];
         const double integrated = in.forecast_has_integrated
                                       ? in.forecast_integrated_variance * multipliers[i] * multipliers[i]
@@ -307,11 +256,12 @@ bool FillPnLScenarios(const ExpectedPnLInput& in, std::span<const double> multip
 
 void FillStressedPnL(const ExpectedPnLInput& in, const PnLStress& stress, ExpectedPnLResult& out) {
     ExpectedPnLInput stressed = in;
-    if (!Finite(stress.hedge_cost_scale) || stress.hedge_cost_scale < 0.0 || !Finite(stress.option_cost_scale) ||
-        stress.option_cost_scale < 0.0) {
+    const auto reject = [&out] {
         out = {};
         out.status = PnLStatus::InvalidInput;
-        return;
+    };
+    if (!NonNeg(stress.hedge_cost_scale, stress.option_cost_scale)) {
+        return reject();
     }
     stressed.hedge_cost_per_contract *= stress.hedge_cost_scale;
     stressed.hedge_unit_cost *= stress.hedge_cost_scale;
@@ -328,16 +278,12 @@ void FillStressedPnL(const ExpectedPnLInput& in, const PnLStress& stress, Expect
             MakeDeltaThresholdBand(stress.min_delta_threshold, stress.max_delta_threshold);
         const std::optional<HedgeMultiplier> multiplier = MakeHedgeMultiplier(in.threshold_multiplier);
         if (!band || !multiplier) {
-            out = {};
-            out.status = PnLStatus::InvalidInput;
-            return;
+            return reject();
         }
         DynamicHedge hedge;
         FillDynamicHedge(view, *band, *multiplier, hedge);
         if (hedge.status != DynamicHedgeStatus::Valid || !(hedge.dynamic_delta_threshold > 0.0)) {
-            out = {};
-            out.status = PnLStatus::InvalidInput;
-            return;
+            return reject();
         }
         stressed.delta_threshold = hedge.dynamic_delta_threshold;
         stressed.threshold_kind = ThresholdKind::Dynamic;

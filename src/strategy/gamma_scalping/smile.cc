@@ -1,5 +1,7 @@
 #include "strategy/gamma_scalping/smile.hpp"
 
+#include "strategy/gamma_scalping/numeric.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -12,8 +14,9 @@ struct Knot {
     double w = 0;
 };
 
-[[nodiscard]] bool FinitePositive(double value) noexcept {
-    return std::isfinite(value) && value > 0.0;
+// One member of an evaluation, empty when the evaluation is.
+[[nodiscard]] std::optional<double> Field(const auto& at, auto member) {
+    return at ? std::optional<double>((*at).*member) : std::nullopt;
 }
 
 }  // namespace
@@ -29,20 +32,18 @@ void CubicSplineSmile::Clear() noexcept {
 bool CubicSplineSmile::fit(const SmileFit& in) {
     Clear();
     const std::size_t n = in.strikes.size();
-    if (n < 2 || in.iv.size() != n || !FinitePositive(in.forward) || !FinitePositive(in.expiry)) {
-        return false;
-    }
-    if (!in.covariance.empty() && in.covariance.size() != n * n) {
+    if (n < 2 || in.iv.size() != n || !Pos(in.forward, in.expiry) ||
+        (!in.covariance.empty() && in.covariance.size() != n * n)) {
         return false;
     }
     std::vector<Knot> knots(n);
     for (std::size_t i = 0; i < n; ++i) {
-        if (!FinitePositive(in.strikes[i]) || !FinitePositive(in.iv[i]) || !std::isfinite(in.iv[i])) {
+        if (!Pos(in.strikes[i], in.iv[i])) {
             return false;
         }
         knots[i].k = std::log(in.strikes[i] / in.forward);
         knots[i].w = in.iv[i] * in.iv[i] * in.expiry;
-        if (!std::isfinite(knots[i].k) || !(knots[i].w > 0.0)) {
+        if (!Finite(knots[i].k) || !(knots[i].w > 0.0)) {
             return false;
         }
     }
@@ -63,31 +64,25 @@ bool CubicSplineSmile::fit(const SmileFit& in) {
 
     // Natural cubic: second derivative is zero at the outer knots.
     // h_{i-1} M_{i-1} + 2(h_{i-1}+h_i) M_i + h_i M_{i+1} = 6 (slope_i - slope_{i-1}).
+    // Thomas algorithm. second_ holds the right-hand side until the back substitution.
     if (n > 2) {
-        std::vector<double> lower(n, 0.0);
         std::vector<double> diag(n, 0.0);
-        std::vector<double> upper(n, 0.0);
-        std::vector<double> rhs(n, 0.0);
         for (std::size_t i = 1; i + 1 < n; ++i) {
             const double h_prev = k_[i] - k_[i - 1];
             const double h_next = k_[i + 1] - k_[i];
             const double slope_prev = (w_[i] - w_[i - 1]) / h_prev;
             const double slope_next = (w_[i + 1] - w_[i]) / h_next;
-            lower[i] = h_prev;
             diag[i] = 2.0 * (h_prev + h_next);
-            upper[i] = h_next;
-            rhs[i] = 6.0 * (slope_next - slope_prev);
+            second_[i] = 6.0 * (slope_next - slope_prev);
         }
         for (std::size_t i = 2; i + 1 < n; ++i) {
-            const double scale = lower[i] / diag[i - 1];
-            diag[i] -= scale * upper[i - 1];
-            rhs[i] -= scale * rhs[i - 1];
+            const double h_prev = k_[i] - k_[i - 1];
+            const double scale = h_prev / diag[i - 1];
+            diag[i] -= scale * h_prev;
+            second_[i] -= scale * second_[i - 1];
         }
         for (std::size_t i = n - 2; i > 0; --i) {
-            second_[i] = (rhs[i] - upper[i] * second_[i + 1]) / diag[i];
-            if (i == 1) {
-                break;
-            }
+            second_[i] = (second_[i] - (k_[i + 1] - k_[i]) * second_[i + 1]) / diag[i];
         }
     }
     expiry_ = in.expiry;
@@ -100,15 +95,8 @@ std::optional<CubicSplineSmile::Eval> CubicSplineSmile::At(double k) const {
         return std::nullopt;
     }
     const auto upper = std::lower_bound(k_.begin(), k_.end(), k);
-    std::size_t seg = 0;
-    if (upper == k_.begin()) {
-        seg = 0;
-    } else {
-        seg = static_cast<std::size_t>(upper - k_.begin() - 1);
-    }
-    if (seg + 1 >= k_.size()) {
-        seg = k_.size() - 2;
-    }
+    const std::size_t seg =
+        upper == k_.begin() ? 0 : std::min(static_cast<std::size_t>(upper - k_.begin() - 1), k_.size() - 2);
     const double left = k_[seg];
     const double right = k_[seg + 1];
     const double h = right - left;
@@ -124,29 +112,11 @@ std::optional<CubicSplineSmile::Eval> CubicSplineSmile::At(double k) const {
     return out;
 }
 
-std::optional<double> CubicSplineSmile::variance(double k) const {
-    const std::optional<Eval> at = At(k);
-    if (!at) {
-        return std::nullopt;
-    }
-    return at->value;
-}
+std::optional<double> CubicSplineSmile::variance(double k) const { return Field(At(k), &Eval::value); }
 
-std::optional<double> CubicSplineSmile::varianceDerivative(double k) const {
-    const std::optional<Eval> at = At(k);
-    if (!at) {
-        return std::nullopt;
-    }
-    return at->first;
-}
+std::optional<double> CubicSplineSmile::varianceDerivative(double k) const { return Field(At(k), &Eval::first); }
 
-std::optional<double> CubicSplineSmile::varianceSecondDerivative(double k) const {
-    const std::optional<Eval> at = At(k);
-    if (!at) {
-        return std::nullopt;
-    }
-    return at->second;
-}
+std::optional<double> CubicSplineSmile::varianceSecondDerivative(double k) const { return Field(At(k), &Eval::second); }
 
 std::optional<double> CubicSplineSmile::iv(double k) const {
     const std::optional<Eval> at = At(k);
@@ -167,24 +137,18 @@ std::optional<double> CubicSplineSmile::ivDerivative(double k) const {
 
 std::optional<Black76Greeks> GreeksOnSmile(OptionRight right, double forward, double strike,
                                                double expiry, double discount, const VolSmile& smile) {
-    if (!FinitePositive(forward) || !FinitePositive(strike) || !FinitePositive(expiry) ||
-        !(discount > 0.0) || !std::isfinite(discount)) {
+    if (!Pos(forward, strike, expiry, discount)) {
         return std::nullopt;
     }
     const double k = std::log(strike / forward);
     const std::optional<double> iv = smile.iv(k);
     const std::optional<double> iv_dk = smile.ivDerivative(k);
     const std::optional<double> iv_d2k = smile.ivSecondDerivative(k);
-    if (!iv || !iv_dk || !iv_d2k || !FinitePositive(*iv)) {
+    if (!iv || !iv_dk || !iv_d2k || !Pos(*iv)) {
         return std::nullopt;
     }
-    Black76 spec;
-    spec.forward = forward;
-    spec.strike = strike;
-    spec.vol = *iv;
-    spec.expiry = expiry;
-    spec.discount = discount;
-    Black76Greeks greeks = PriceGreeks(right, spec);
+    Black76Greeks greeks = PriceGreeks(
+        right, {.forward = forward, .strike = strike, .vol = *iv, .expiry = expiry, .discount = discount});
     if (!ApplyStickyMoneyness(greeks, forward, *iv_dk, *iv_d2k)) {
         return std::nullopt;
     }

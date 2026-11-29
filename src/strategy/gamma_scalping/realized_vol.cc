@@ -2,6 +2,8 @@
 
 #include <Eigen/Dense>
 
+#include "strategy/gamma_scalping/numeric.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -10,11 +12,8 @@ namespace {
 
 constexpr double kDefaultSamples[] = {1.0, 5.0, 10.0, 30.0, 60.0, 300.0};
 
-[[nodiscard]] bool Finite(double value) noexcept { return std::isfinite(value); }
-
 [[nodiscard]] bool UsableBook(const FuturesQuote& quote) noexcept {
-    return Finite(quote.timestamp) && Finite(quote.bid) && Finite(quote.ask) && quote.bid > 0.0 &&
-           quote.ask >= quote.bid;
+    return Finite(quote.timestamp, quote.ask) && Pos(quote.bid) && quote.ask >= quote.bid;
 }
 
 [[nodiscard]] double Mid(const FuturesQuote& quote) noexcept { return 0.5 * (quote.bid + quote.ask); }
@@ -22,7 +21,7 @@ constexpr double kDefaultSamples[] = {1.0, 5.0, 10.0, 30.0, 60.0, 300.0};
 }  // namespace
 
 bool TradingCalendar::Add(double open, double close) {
-    if (!Finite(open) || !Finite(close) || !(close > open)) {
+    if (!Finite(open, close) || !(close > open)) {
         return false;
     }
     if (!sessions_.empty() && !(open >= sessions_.back().close)) {
@@ -86,7 +85,7 @@ bool PriceSampler::Push(const FuturesQuote& quote) {
 PriceSample PriceSampler::At(double time, double max_age, const TradingCalendar* calendar) const {
     PriceSample sample;
     sample.timestamp = time;
-    if (!Finite(time) || !Finite(max_age) || !(max_age >= 0.0)) {
+    if (!Finite(time) || !NonNeg(max_age)) {
         sample.kind = SampleKind::Missing;
         return sample;
     }
@@ -115,14 +114,10 @@ PriceSample PriceSampler::At(double time, double max_age, const TradingCalendar*
 }
 
 std::optional<double> LogReturn(double earlier_mid, double later_mid) {
-    if (!Finite(earlier_mid) || !Finite(later_mid) || !(earlier_mid > 0.0) || !(later_mid > 0.0)) {
+    if (!Pos(earlier_mid, later_mid)) {
         return std::nullopt;
     }
-    const double value = std::log1p((later_mid - earlier_mid) / earlier_mid);
-    if (!Finite(value)) {
-        return std::nullopt;
-    }
-    return value;
+    return IfFinite(std::log1p((later_mid - earlier_mid) / earlier_mid));
 }
 
 void CollectReturns(std::span<const PriceSample> samples, std::vector<LogReturnPoint>& out) {
@@ -130,7 +125,7 @@ void CollectReturns(std::span<const PriceSample> samples, std::vector<LogReturnP
     bool have_previous = false;
     double previous = 0;
     for (const PriceSample& sample : samples) {
-        if (!sample.mid || !Finite(*sample.mid) || !(*sample.mid > 0.0)) {
+        if (!sample.mid || !Pos(*sample.mid)) {
             have_previous = false;
             continue;
         }
@@ -154,12 +149,11 @@ double SumSquares(std::span<const double> values) {
 
 std::optional<ScaledVariance> AnnualizeUniform(double sum_of_squares, int count, double interval_seconds,
                                                double seconds_per_year) {
-    if (!Finite(sum_of_squares) || sum_of_squares < 0.0 || count < 1 || !Finite(interval_seconds) ||
-        !(interval_seconds > 0.0) || !Finite(seconds_per_year) || !(seconds_per_year > 0.0)) {
+    if (!NonNeg(sum_of_squares) || count < 1 || !Pos(interval_seconds, seconds_per_year)) {
         return std::nullopt;
     }
     const double annualized = sum_of_squares * seconds_per_year / (static_cast<double>(count) * interval_seconds);
-    if (!Finite(annualized) || annualized < 0.0) {
+    if (!NonNeg(annualized)) {
         return std::nullopt;
     }
     return ScaledVariance{sum_of_squares, annualized, std::sqrt(annualized)};
@@ -169,17 +163,7 @@ std::size_t RollingVariance::Oldest() const noexcept {
     return (next_ + squares_.size() - size_) % squares_.size();
 }
 
-void RollingVariance::Recompute() const {
-    sum_ = 0;
-    if (squares_.empty() || size_ == 0) {
-        return;
-    }
-    std::size_t index = Oldest();
-    for (std::size_t i = 0; i < size_; ++i) {
-        sum_ += squares_[index];
-        index = (index + 1) % squares_.size();
-    }
-}
+void RollingVariance::Recompute() const { sum_ = DirectSum(); }
 
 void RollingVariance::ConfigureCount(int count) {
     squares_.assign(count > 0 ? static_cast<std::size_t>(count) : 0, 0.0);
@@ -203,7 +187,7 @@ void RollingVariance::ConfigureTime(double window_seconds, double interval_secon
 }
 
 void RollingVariance::Push(double timestamp, double log_return) {
-    if (squares_.empty() || !Finite(timestamp) || !Finite(log_return)) {
+    if (squares_.empty() || !Finite(timestamp, log_return)) {
         return;
     }
     const double square = log_return * log_return;
@@ -267,15 +251,11 @@ bool RollingVariance::is_valid(double min_coverage) const {
 }
 
 double EwmaLambda(double interval_seconds, double half_life_seconds) {
-    if (!Finite(interval_seconds) || !(interval_seconds > 0.0) || !Finite(half_life_seconds) ||
-        !(half_life_seconds > 0.0)) {
+    if (!Pos(interval_seconds, half_life_seconds)) {
         return 0;
     }
     const double lambda = std::exp(-std::log(2.0) * interval_seconds / half_life_seconds);
-    if (!Finite(lambda) || !(lambda > 0.0) || !(lambda < 1.0)) {
-        return 0;
-    }
-    return lambda;
+    return Pos(lambda) && lambda < 1.0 ? lambda : 0;
 }
 
 double EwmaStep(double previous_variance, double log_return, double lambda) {
@@ -340,10 +320,7 @@ void EwmaVolatility::OnGap() {
 }
 
 std::optional<double> EwmaVolatility::sample_variance() const {
-    if (!ready_ || !Finite(variance_) || variance_ < 0.0) {
-        return std::nullopt;
-    }
-    return variance_;
+    return ready_ ? IfNonNeg(variance_) : std::nullopt;
 }
 
 std::optional<double> EwmaVolatility::annualized_variance(double seconds_per_year) const {
@@ -351,11 +328,7 @@ std::optional<double> EwmaVolatility::annualized_variance(double seconds_per_yea
     if (!sample || !(interval_ > 0.0) || !(seconds_per_year > 0.0)) {
         return std::nullopt;
     }
-    const double annualized = *sample * seconds_per_year / interval_;
-    if (!Finite(annualized) || annualized < 0.0) {
-        return std::nullopt;
-    }
-    return annualized;
+    return IfNonNeg(*sample * seconds_per_year / interval_);
 }
 
 std::optional<HarModel> FitHar(std::span<const double> target, std::span<const double> features, int rows,
@@ -413,10 +386,7 @@ std::optional<double> PredictHar(const HarModel& model, std::span<const double> 
         }
         forecast += model.beta[i + 1] * features[i];
     }
-    if (!Finite(forecast) || forecast < 0.0) {
-        return std::nullopt;
-    }
-    return forecast;
+    return IfNonNeg(forecast);
 }
 
 std::optional<HarSessionFeatures> HarFeaturesFromSessions(std::span<const double> completed_session_variance) {
@@ -424,7 +394,7 @@ std::optional<HarSessionFeatures> HarFeaturesFromSessions(std::span<const double
         return std::nullopt;
     }
     for (const double value : completed_session_variance) {
-        if (!Finite(value) || value < 0.0) {
+        if (!NonNeg(value)) {
             return std::nullopt;
         }
     }
@@ -447,10 +417,7 @@ std::optional<HarSessionFeatures> HarFeaturesFromSessions(std::span<const double
 
 double OvernightVariance(double previous_close_mid, double next_open_mid) {
     const std::optional<double> value = LogReturn(previous_close_mid, next_open_mid);
-    if (!value) {
-        return 0;
-    }
-    return *value * *value;
+    return value ? *value * *value : 0;
 }
 
 VolForecast MakeVolatilityForecast(VolModel model, double timestamp, double horizon_seconds, double sampling_interval,
@@ -464,12 +431,8 @@ VolForecast MakeVolatilityForecast(VolModel model, double timestamp, double hori
     forecast.observation_count = observations;
     forecast.data_coverage = coverage;
     forecast.is_warmup_complete = warmup_complete;
-    if (!Finite(timestamp) || !Finite(horizon_seconds) || !(horizon_seconds > 0.0) || !Finite(sampling_interval) ||
-        !(sampling_interval > 0.0) || !Finite(seconds_per_year) || !(seconds_per_year > 0.0) || !Finite(coverage)) {
-        forecast.status = VolStatus::InvalidInput;
-        return forecast;
-    }
-    if (expiry > 0.0 && timestamp + horizon_seconds > expiry) {
+    if (!Finite(timestamp, coverage) || !Pos(horizon_seconds, sampling_interval, seconds_per_year) ||
+        (expiry > 0.0 && timestamp + horizon_seconds > expiry)) {
         forecast.status = VolStatus::InvalidInput;
         return forecast;
     }
@@ -482,13 +445,13 @@ VolForecast MakeVolatilityForecast(VolModel model, double timestamp, double hori
         forecast.status = VolStatus::InsufficientData;
         return forecast;
     }
-    if (!Finite(annualized_variance) || annualized_variance < 0.0) {
+    if (!NonNeg(annualized_variance)) {
         forecast.status = annualized_variance < 0.0 ? VolStatus::NegativeForecast : VolStatus::NumericalError;
         return forecast;
     }
     const double year_fraction = horizon_seconds / seconds_per_year;
     const double integrated = annualized_variance * year_fraction;
-    if (!Finite(integrated) || integrated < 0.0) {
+    if (!NonNeg(integrated)) {
         forecast.status = VolStatus::NumericalError;
         return forecast;
     }
@@ -502,8 +465,7 @@ VolForecast MakeVolatilityForecast(VolModel model, double timestamp, double hori
 
 std::optional<VolatilityEdge> CompareVolatility(double forecast_rv, double break_even_rv, double forecast_horizon,
                                                 double break_even_horizon) {
-    if (!Finite(forecast_rv) || !Finite(break_even_rv) || !(break_even_rv > 0.0) || forecast_rv < 0.0 ||
-        !Finite(forecast_horizon) || !Finite(break_even_horizon) || !(forecast_horizon > 0.0)) {
+    if (!NonNeg(forecast_rv) || !Pos(break_even_rv, forecast_horizon) || !Finite(break_even_horizon)) {
         return std::nullopt;
     }
     const double scale = std::max(forecast_horizon, break_even_horizon);
@@ -519,7 +481,7 @@ std::optional<VolatilityEdge> CompareVolatility(double forecast_rv, double break
 }
 
 void AddForecastScore(VolScore& score, double forecast_variance, double actual_variance) {
-    if (!Finite(forecast_variance) || !Finite(actual_variance) || forecast_variance < 0.0 || actual_variance < 0.0) {
+    if (!NonNeg(forecast_variance, actual_variance)) {
         ++score.skipped_nonpositive;
         return;
     }
@@ -561,14 +523,14 @@ VolScoreSummary SummarizeForecastScore(const VolScore& score) {
 }
 
 bool TargetOverlapsTest(double origin, double horizon, double test_start) {
-    return Finite(origin) && Finite(horizon) && Finite(test_start) && horizon > 0.0 && origin + horizon > test_start;
+    return Finite(origin, test_start) && Pos(horizon) && origin + horizon > test_start;
 }
 
 std::vector<SignaturePoint> VolatilitySignature(const PriceSampler& sampler, double start, double end,
                                                 std::span<const double> intervals, double max_quote_age,
                                                 double seconds_per_year, const TradingCalendar* calendar) {
     std::vector<SignaturePoint> points;
-    if (!Finite(start) || !Finite(end) || !(end > start) || !(max_quote_age >= 0.0)) {
+    if (!Finite(start, end) || !(end > start) || !(max_quote_age >= 0.0)) {
         return points;
     }
     points.reserve(intervals.size());
@@ -577,7 +539,7 @@ std::vector<SignaturePoint> VolatilitySignature(const PriceSampler& sampler, dou
     for (const double interval : intervals) {
         SignaturePoint point;
         point.sampling_seconds = interval;
-        if (!Finite(interval) || !(interval > 0.0)) {
+        if (!Pos(interval)) {
             points.push_back(point);
             continue;
         }
@@ -595,15 +557,12 @@ std::vector<SignaturePoint> VolatilitySignature(const PriceSampler& sampler, dou
         point.observations = priced;
         point.coverage = samples.empty() ? 0.0 : static_cast<double>(priced) / static_cast<double>(samples.size());
         CollectReturns(samples, returns);
-        std::vector<double> values;
-        values.reserve(returns.size());
         for (const LogReturnPoint& point_return : returns) {
-            values.push_back(point_return.value);
+            point.realized_variance += point_return.value * point_return.value;
         }
-        point.realized_variance = SumSquares(values);
-        if (priced == static_cast<int>(samples.size()) && !values.empty()) {
-            if (const std::optional<ScaledVariance> scaled =
-                    AnnualizeUniform(point.realized_variance, static_cast<int>(values.size()), interval, seconds_per_year)) {
+        if (priced == static_cast<int>(samples.size()) && !returns.empty()) {
+            if (const std::optional<ScaledVariance> scaled = AnnualizeUniform(
+                    point.realized_variance, static_cast<int>(returns.size()), interval, seconds_per_year)) {
                 point.annualized_volatility = scaled->volatility;
             }
         }
@@ -616,7 +575,7 @@ std::span<const double> DefaultSamplingSeconds() { return kDefaultSamples; }
 
 std::vector<double> DefaultRollingWindowSeconds(double session_seconds) {
     std::vector<double> windows = {5.0 * 60.0, 15.0 * 60.0, 30.0 * 60.0, 3600.0, 4.0 * 3600.0};
-    if (Finite(session_seconds) && session_seconds > 0.0) {
+    if (Pos(session_seconds)) {
         windows.push_back(session_seconds);
         windows.push_back(5.0 * session_seconds);
         windows.push_back(22.0 * session_seconds);
@@ -626,7 +585,7 @@ std::vector<double> DefaultRollingWindowSeconds(double session_seconds) {
 
 std::vector<double> DefaultHalfLifeSeconds(double session_seconds) {
     std::vector<double> lives = {5.0 * 60.0, 15.0 * 60.0, 3600.0, 4.0 * 3600.0};
-    if (Finite(session_seconds) && session_seconds > 0.0) {
+    if (Pos(session_seconds)) {
         lives.push_back(session_seconds);
     }
     return lives;

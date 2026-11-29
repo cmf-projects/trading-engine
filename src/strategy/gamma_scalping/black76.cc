@@ -1,5 +1,7 @@
 #include "strategy/gamma_scalping/black76.hpp"
 
+#include "strategy/gamma_scalping/numeric.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -116,9 +118,7 @@ Black76Greeks PriceGreeks(OptionRight right, const Black76& spec) {
 }
 
 bool ApplyStickyMoneyness(Black76Greeks& g, double forward, double iv_dk, double iv_d2k) {
-    if (!(forward > 0.0) || !std::isfinite(forward) || !std::isfinite(iv_dk) || !std::isfinite(iv_d2k) ||
-        !std::isfinite(g.delta) || !std::isfinite(g.gamma) || !std::isfinite(g.vega) ||
-        !std::isfinite(g.vanna) || !std::isfinite(g.volga)) {
+    if (!Pos(forward) || !Finite(iv_dk, iv_d2k, g.delta, g.gamma, g.vega, g.vanna, g.volga)) {
         return false;
     }
     const double div_df = -iv_dk / forward;
@@ -126,8 +126,7 @@ bool ApplyStickyMoneyness(Black76Greeks& g, double forward, double iv_dk, double
     const double delta_effective = g.delta + g.vega * div_df;
     const double gamma_effective =
         g.gamma + 2.0 * g.vanna * div_df + g.volga * div_df * div_df + g.vega * d2iv_df2;
-    if (!std::isfinite(div_df) || !std::isfinite(d2iv_df2) || !std::isfinite(delta_effective) ||
-        !std::isfinite(gamma_effective)) {
+    if (!Finite(div_df, d2iv_df2, delta_effective, gamma_effective)) {
         return false;
     }
     g.div_df = div_df;

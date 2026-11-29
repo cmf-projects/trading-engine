@@ -1,6 +1,7 @@
 #include "strategy/gamma_scalping/strategy_state.hpp"
 
 #include "log/log.hpp"
+#include "strategy/gamma_scalping/numeric.hpp"
 
 #include <toml++/toml.hpp>
 
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <utility>
@@ -17,478 +19,247 @@
 namespace te {
 namespace {
 
-constexpr double kQty = 1e-9;
+constexpr const char* kModeNames[] = {"train", "frozen", "adaptive"};
 
-[[nodiscard]] bool Finite(double value) noexcept { return std::isfinite(value); }
-
-void WriteU32(std::ostream& out, std::uint32_t value) {
-    const unsigned char bytes[4] = {static_cast<unsigned char>(value), static_cast<unsigned char>(value >> 8),
-                                    static_cast<unsigned char>(value >> 16), static_cast<unsigned char>(value >> 24)};
-    out.write(reinterpret_cast<const char*>(bytes), 4);
-}
-
-void WriteU64(std::ostream& out, std::uint64_t value) {
-    WriteU32(out, static_cast<std::uint32_t>(value));
-    WriteU32(out, static_cast<std::uint32_t>(value >> 32));
-}
-
-void WriteI32(std::ostream& out, std::int32_t value) { WriteU32(out, static_cast<std::uint32_t>(value)); }
-
-void WriteF64(std::ostream& out, double value) {
-    unsigned char bytes[8];
-    static_assert(sizeof(double) == 8, "IEEE-754 double");
-    std::memcpy(bytes, &value, 8);
-    out.write(reinterpret_cast<const char*>(bytes), 8);
-}
-
-void WriteBool(std::ostream& out, bool value) {
-    const char byte = value ? 1 : 0;
-    out.write(&byte, 1);
-}
-
-void WriteString(std::ostream& out, const std::string& value) {
-    WriteU32(out, static_cast<std::uint32_t>(value.size()));
-    out.write(value.data(), static_cast<std::streamsize>(value.size()));
-}
-
-[[nodiscard]] bool ReadExact(std::istream& in, char* data, std::size_t size) {
-    in.read(data, static_cast<std::streamsize>(size));
-    return static_cast<std::size_t>(in.gcount()) == size;
-}
-
-[[nodiscard]] bool ReadU32(std::istream& in, std::uint32_t& value) {
-    unsigned char bytes[4];
-    if (!ReadExact(in, reinterpret_cast<char*>(bytes), 4)) {
-        return false;
-    }
-    value = static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8) |
-            (static_cast<std::uint32_t>(bytes[2]) << 16) | (static_cast<std::uint32_t>(bytes[3]) << 24);
-    return true;
-}
-
-[[nodiscard]] bool ReadU64(std::istream& in, std::uint64_t& value) {
-    std::uint32_t low = 0;
-    std::uint32_t high = 0;
-    if (!ReadU32(in, low) || !ReadU32(in, high)) {
-        return false;
-    }
-    value = static_cast<std::uint64_t>(low) | (static_cast<std::uint64_t>(high) << 32);
-    return true;
-}
-
-[[nodiscard]] bool ReadI32(std::istream& in, std::int32_t& value) {
-    std::uint32_t raw = 0;
-    if (!ReadU32(in, raw)) {
-        return false;
-    }
-    value = static_cast<std::int32_t>(raw);
-    return true;
-}
-
-[[nodiscard]] bool ReadF64(std::istream& in, double& value) {
-    unsigned char bytes[8];
-    if (!ReadExact(in, reinterpret_cast<char*>(bytes), 8)) {
-        return false;
-    }
-    std::memcpy(&value, bytes, 8);
-    return Finite(value);
-}
-
-[[nodiscard]] bool ReadBool(std::istream& in, bool& value) {
-    char byte = 0;
-    if (!ReadExact(in, &byte, 1) || (byte != 0 && byte != 1)) {
-        return false;
-    }
-    value = byte == 1;
-    return true;
-}
-
-[[nodiscard]] bool ReadString(std::istream& in, std::string& value) {
-    std::uint32_t size = 0;
-    if (!ReadU32(in, size) || size > 1'000'000) {
-        return false;
-    }
-    value.assign(size, '\0');
-    return size == 0 || ReadExact(in, value.data(), size);
-}
-
-struct Header {
-    std::uint32_t version = 0;
-    std::uint32_t kind = 0;
-    std::uint32_t nbytes = 0;
-};
-
-[[nodiscard]] StoreStatus ReadHeader(std::istream& in, StoreKind expected, std::string& payload) {
-    char magic[4];
-    if (!ReadExact(in, magic, 4)) {
-        return StoreStatus::BadMagic;
-    }
-    if (std::memcmp(magic, kStrategyStoreMagic, 4) != 0) {
-        return StoreStatus::BadMagic;
-    }
-    Header header;
-    if (!ReadU32(in, header.version) || !ReadU32(in, header.kind) || !ReadU32(in, header.nbytes)) {
-        return StoreStatus::BadPayload;
-    }
-    if (header.version != static_cast<std::uint32_t>(kStrategyStoreVersion)) {
-        return StoreStatus::BadVersion;
-    }
-    if (header.kind != static_cast<std::uint32_t>(expected)) {
-        return StoreStatus::BadKind;
-    }
-    if (header.nbytes > 50'000'000) {
-        return StoreStatus::BadPayload;
-    }
-    payload.assign(header.nbytes, '\0');
-    if (header.nbytes > 0 && !ReadExact(in, payload.data(), header.nbytes)) {
-        return StoreStatus::BadPayload;
-    }
-    char extra = 0;
-    if (ReadExact(in, &extra, 1)) {
-        return StoreStatus::BadPayload;
-    }
-    return StoreStatus::Ok;
-}
-
-void WriteHeader(std::ostream& out, StoreKind kind, const std::string& payload) {
-    out.write(kStrategyStoreMagic, 4);
-    WriteU32(out, static_cast<std::uint32_t>(kStrategyStoreVersion));
-    WriteU32(out, static_cast<std::uint32_t>(kind));
-    WriteU32(out, static_cast<std::uint32_t>(payload.size()));
-    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-}
-
-[[nodiscard]] StoreStatus WriteFile(const std::string& path, StoreKind kind, const std::string& payload) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return StoreStatus::Io;
-    }
-    WriteHeader(out, kind, payload);
-    return out ? StoreStatus::Ok : StoreStatus::Io;
-}
-
-[[nodiscard]] StoreStatus ReadFile(const std::string& path, StoreKind kind, std::string& payload) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        return StoreStatus::Io;
-    }
-    return ReadHeader(in, kind, payload);
-}
-
-void ApplyInventory(double& qty, double& avg, double& realized, double signed_qty, double price) {
-    if (!Finite(signed_qty) || std::abs(signed_qty) < kQty || !Finite(price)) {
-        return;
-    }
-    if (std::abs(qty) < kQty || qty * signed_qty > 0.0) {
-        const double next = qty + signed_qty;
-        avg = std::abs(next) < kQty ? 0.0 : (avg * qty + price * signed_qty) / next;
-        qty = next;
-        return;
-    }
-    const double close = std::min(std::abs(qty), std::abs(signed_qty));
-    realized += close * (price - avg) * (qty > 0.0 ? 1.0 : -1.0);
-    const double next = qty + signed_qty;
-    if (std::abs(next) < kQty) {
-        qty = 0;
-        avg = 0;
-        return;
-    }
-    if (qty * next < 0.0) {
-        avg = price;
-    }
-    qty = next;
+[[nodiscard]] const char* ModeName(StrategyMode mode) {
+    const auto index = static_cast<std::size_t>(mode);
+    return index < std::size(kModeNames) ? kModeNames[index] : "frozen";
 }
 
 [[nodiscard]] bool ParseMode(const std::string& value, StrategyMode& mode) {
-    if (value == "train") {
-        mode = StrategyMode::Train;
-        return true;
-    }
-    if (value == "frozen") {
-        mode = StrategyMode::Frozen;
-        return true;
-    }
-    if (value == "adaptive") {
-        mode = StrategyMode::Adaptive;
-        return true;
+    for (std::size_t i = 0; i < std::size(kModeNames); ++i) {
+        if (value == kModeNames[i]) {
+            mode = static_cast<StrategyMode>(i);
+            return true;
+        }
     }
     return false;
 }
 
-void WriteDouble(std::ostream& out, double value) {
-    out << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
-}
-
-[[nodiscard]] const char* ModeName(StrategyMode mode) {
-    switch (mode) {
-        case StrategyMode::Train:
-            return "train";
-        case StrategyMode::Frozen:
-            return "frozen";
-        case StrategyMode::Adaptive:
-            return "adaptive";
-    }
-    return "frozen";
-}
-
-}  // namespace
-
-double AdaptCoefficient(double current, double proposed, const AdaptationLimits& limits) {
-    if (!Finite(current) || !Finite(proposed) || !Finite(limits.learning_rate) || limits.learning_rate < 0.0 ||
-        !Finite(limits.max_relative_parameter_change) || limits.max_relative_parameter_change < 0.0) {
-        return current;
-    }
-    const double raw = limits.learning_rate * (proposed - current);
-    const double base = std::abs(current) > 0.0 ? std::abs(current) : std::abs(proposed);
-    const double cap = limits.max_relative_parameter_change * base;
-    if (raw > cap) {
-        return current + cap;
-    }
-    if (raw < -cap) {
-        return current - cap;
-    }
-    return current + raw;
-}
-
-StoreStatus SaveStrategyConfig(const std::string& path, const StrategyConfig& config) {
-    std::ostringstream payload;
-    WriteU32(payload, static_cast<std::uint32_t>(config.mode));
-    WriteBool(payload, config.training.kalman_hyperparameters);
-    WriteBool(payload, config.training.rv_model);
-    WriteBool(payload, config.training.smile_model);
-    WriteBool(payload, config.training.strategy_parameters);
-    WriteF64(payload, config.adaptation.learning_rate);
-    WriteF64(payload, config.adaptation.max_relative_parameter_change);
-    WriteBool(payload, config.load_checkpoint);
-    WriteBool(payload, config.save_checkpoint);
-    WriteBool(payload, config.restore_runtime);
-    WriteBool(payload, config.warmup);
-    WriteBool(payload, config.dump_trades);
-    WriteBool(payload, config.dump_parameters);
-    WriteBool(payload, config.dump_trade_analytics);
-    WriteF64(payload, config.process_var);
-    WriteF64(payload, config.process_var_min);
-    WriteF64(payload, config.process_var_max);
-    WriteF64(payload, config.kalman_level);
-    WriteF64(payload, config.ewma_half_life_s);
-    WriteF64(payload, config.ewma_half_life_min_s);
-    WriteF64(payload, config.ewma_half_life_max_s);
-    WriteF64(payload, config.ewma_interval_s);
-    WriteF64(payload, config.train_interval_s);
-    WriteF64(payload, config.forecast_horizon_s);
-    WriteF64(payload, config.threshold_multiplier);
-    WriteF64(payload, config.holding_horizon_s);
-    WriteF64(payload, config.forecast_haircut);
-    WriteF64(payload, config.entry_edge);
-    WriteF64(payload, config.exit_edge);
-    WriteString(payload, config.strategy_version);
-    WriteString(payload, config.sample_id);
-    WriteString(payload, config.checkpoint_path);
-    WriteString(payload, config.dump_dir);
-    WriteI32(payload, config.dump_batch_trades);
-    return WriteFile(path, StoreKind::Config, payload.str());
-}
-
-StoreStatus LoadStrategyConfig(const std::string& path, StrategyConfig& config) {
+// Store payload. Integers are little-endian, a double is its IEEE-754 bytes,
+// a bool is one byte, a string is a u32 size and the bytes.
+struct Writer {
     std::string bytes;
-    const StoreStatus status = ReadFile(path, StoreKind::Config, bytes);
-    if (status != StoreStatus::Ok) {
-        return status;
-    }
-    std::istringstream in(bytes);
-    std::uint32_t mode = 0;
-    if (!ReadU32(in, mode) || mode > static_cast<std::uint32_t>(StrategyMode::Adaptive)) {
-        return StoreStatus::BadPayload;
-    }
-    StrategyConfig loaded;
-    loaded.mode = static_cast<StrategyMode>(mode);
-    if (!ReadBool(in, loaded.training.kalman_hyperparameters) || !ReadBool(in, loaded.training.rv_model) ||
-        !ReadBool(in, loaded.training.smile_model) || !ReadBool(in, loaded.training.strategy_parameters) ||
-        !ReadF64(in, loaded.adaptation.learning_rate) || !ReadF64(in, loaded.adaptation.max_relative_parameter_change) ||
-        !ReadBool(in, loaded.load_checkpoint) || !ReadBool(in, loaded.save_checkpoint) ||
-        !ReadBool(in, loaded.restore_runtime) || !ReadBool(in, loaded.warmup) || !ReadBool(in, loaded.dump_trades) ||
-        !ReadBool(in, loaded.dump_parameters) || !ReadBool(in, loaded.dump_trade_analytics) ||
-        !ReadF64(in, loaded.process_var) || !ReadF64(in, loaded.process_var_min) || !ReadF64(in, loaded.process_var_max) ||
-        !ReadF64(in, loaded.kalman_level) || !ReadF64(in, loaded.ewma_half_life_s) ||
-        !ReadF64(in, loaded.ewma_half_life_min_s) || !ReadF64(in, loaded.ewma_half_life_max_s) ||
-        !ReadF64(in, loaded.ewma_interval_s) || !ReadF64(in, loaded.train_interval_s) ||
-        !ReadF64(in, loaded.forecast_horizon_s) || !ReadF64(in, loaded.threshold_multiplier) ||
-        !ReadF64(in, loaded.holding_horizon_s) || !ReadF64(in, loaded.forecast_haircut) ||
-        !ReadF64(in, loaded.entry_edge) || !ReadF64(in, loaded.exit_edge) ||
-        !ReadString(in, loaded.strategy_version) || !ReadString(in, loaded.sample_id) ||
-        !ReadString(in, loaded.checkpoint_path) || !ReadString(in, loaded.dump_dir) ||
-        !ReadI32(in, loaded.dump_batch_trades)) {
-        return StoreStatus::BadPayload;
-    }
-    char extra = 0;
-    if (ReadExact(in, &extra, 1)) {
-        return StoreStatus::BadPayload;
-    }
-    config = std::move(loaded);
-    return StoreStatus::Ok;
-}
 
-StoreStatus SaveModelCheckpoint(const std::string& path, const ModelCheckpoint& model) {
-    std::ostringstream payload;
-    WriteU32(payload, static_cast<std::uint32_t>(model.model_version));
-    WriteBool(payload, model.har_ready);
-    WriteU32(payload, static_cast<std::uint32_t>(model.har_beta.size()));
-    for (const double beta : model.har_beta) {
-        WriteF64(payload, beta);
+    bool operator()(std::uint32_t value) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            bytes.push_back(static_cast<char>(value >> shift));
+        }
+        return true;
     }
-    WriteBool(payload, model.calibrated);
-    WriteF64(payload, model.process_var);
-    WriteF64(payload, model.ewma_half_life_s);
-    WriteF64(payload, model.threshold_multiplier);
-    WriteF64(payload, model.holding_horizon_s);
-    WriteF64(payload, model.forecast_haircut);
-    WriteF64(payload, model.entry_edge);
-    WriteF64(payload, model.exit_edge);
-    WriteF64(payload, model.train_end_time);
-    WriteF64(payload, model.kalman_nll);
-    WriteF64(payload, model.rv_mse);
-    WriteI32(payload, model.train_updates);
-    return WriteFile(path, StoreKind::Checkpoint, payload.str());
-}
+    bool operator()(std::uint64_t value) {
+        return (*this)(static_cast<std::uint32_t>(value)) && (*this)(static_cast<std::uint32_t>(value >> 32));
+    }
+    bool operator()(int value) { return (*this)(static_cast<std::uint32_t>(value)); }
+    bool operator()(double value) {
+        static_assert(sizeof(double) == 8, "IEEE-754 double");
+        bytes.append(reinterpret_cast<const char*>(&value), 8);
+        return true;
+    }
+    bool operator()(bool value) {
+        bytes.push_back(value ? 1 : 0);
+        return true;
+    }
+    bool operator()(const std::string& value) {
+        (*this)(static_cast<std::uint32_t>(value.size()));
+        bytes += value;
+        return true;
+    }
+};
 
-StoreStatus LoadModelCheckpoint(const std::string& path, ModelCheckpoint& model) {
+// The same fields back. False on a short payload, a non-finite double, a bool
+// that is not 0 or 1, or a string above one megabyte.
+struct Reader {
     std::string bytes;
-    const StoreStatus status = ReadFile(path, StoreKind::Checkpoint, bytes);
-    if (status != StoreStatus::Ok) {
-        return status;
-    }
-    std::istringstream in(bytes);
-    std::uint32_t version = 0;
-    std::uint32_t count = 0;
-    ModelCheckpoint loaded;
-    bool ready = false;
-    if (!ReadU32(in, version) || !ReadBool(in, ready) || !ReadU32(in, count) || count > 10'000) {
-        return StoreStatus::BadPayload;
-    }
-    loaded.model_version = static_cast<int>(version);
-    loaded.har_ready = ready;
-    loaded.har_beta.resize(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-        if (!ReadF64(in, loaded.har_beta[i])) {
-            return StoreStatus::BadPayload;
-        }
-    }
-    if (in.peek() != std::char_traits<char>::eof()) {
-        if (!ReadBool(in, loaded.calibrated) || !ReadF64(in, loaded.process_var) ||
-            !ReadF64(in, loaded.ewma_half_life_s) || !ReadF64(in, loaded.threshold_multiplier) ||
-            !ReadF64(in, loaded.holding_horizon_s) || !ReadF64(in, loaded.forecast_haircut) ||
-            !ReadF64(in, loaded.entry_edge) || !ReadF64(in, loaded.exit_edge) || !ReadF64(in, loaded.train_end_time) ||
-            !ReadF64(in, loaded.kalman_nll) || !ReadF64(in, loaded.rv_mse) || !ReadI32(in, loaded.train_updates)) {
-            return StoreStatus::BadPayload;
-        }
-    }
-    char extra = 0;
-    if (ReadExact(in, &extra, 1)) {
-        return StoreStatus::BadPayload;
-    }
-    model = std::move(loaded);
-    return StoreStatus::Ok;
-}
+    std::size_t at = 0;
 
-StoreStatus SaveRuntimeState(const std::string& path, const RuntimeState& state) {
-    std::ostringstream payload;
-    WriteF64(payload, state.kalman_level);
-    WriteF64(payload, state.kalman_variance);
-    WriteF64(payload, state.ewma_variance);
-    WriteF64(payload, state.ewma_warmup_sum);
-    WriteI32(payload, state.ewma_count);
-    WriteBool(payload, state.ewma_ready);
-    WriteF64(payload, state.last_time);
-    WriteI32(payload, state.observation_count);
-    WriteF64(payload, state.realized_pnl);
-    WriteF64(payload, state.fees);
-    WriteU32(payload, static_cast<std::uint32_t>(state.positions.size()));
-    for (const RuntimePosition& position : state.positions) {
-        WriteI32(payload, position.instrument);
-        WriteF64(payload, position.qty);
-        WriteF64(payload, position.avg);
-        WriteF64(payload, position.realized);
-    }
-    WriteU32(payload, static_cast<std::uint32_t>(state.orders.size()));
-    for (const RuntimeOrder& order : state.orders) {
-        WriteU64(payload, order.id);
-        WriteI32(payload, order.instrument);
-        WriteI32(payload, order.sign);
-        WriteU64(payload, order.leaves);
-        WriteF64(payload, order.price);
-        WriteBool(payload, order.option);
-    }
-    return WriteFile(path, StoreKind::Runtime, payload.str());
-}
-
-StoreStatus LoadRuntimeState(const std::string& path, RuntimeState& state) {
-    std::string bytes;
-    const StoreStatus status = ReadFile(path, StoreKind::Runtime, bytes);
-    if (status != StoreStatus::Ok) {
-        return status;
-    }
-    std::istringstream in(bytes);
-    RuntimeState loaded;
-    std::uint32_t positions = 0;
-    std::uint32_t orders = 0;
-    if (!ReadF64(in, loaded.kalman_level) || !ReadF64(in, loaded.kalman_variance) || !ReadF64(in, loaded.ewma_variance) ||
-        !ReadF64(in, loaded.ewma_warmup_sum) || !ReadI32(in, loaded.ewma_count) || !ReadBool(in, loaded.ewma_ready) ||
-        !ReadF64(in, loaded.last_time) || !ReadI32(in, loaded.observation_count) || !ReadF64(in, loaded.realized_pnl) ||
-        !ReadF64(in, loaded.fees) || !ReadU32(in, positions) || positions > 100'000) {
-        return StoreStatus::BadPayload;
-    }
-    loaded.positions.resize(positions);
-    for (RuntimePosition& position : loaded.positions) {
-        if (!ReadI32(in, position.instrument) || !ReadF64(in, position.qty) || !ReadF64(in, position.avg) ||
-            !ReadF64(in, position.realized)) {
-            return StoreStatus::BadPayload;
-        }
-    }
-    if (!ReadU32(in, orders) || orders > 100'000) {
-        return StoreStatus::BadPayload;
-    }
-    loaded.orders.resize(orders);
-    for (RuntimeOrder& order : loaded.orders) {
-        if (!ReadU64(in, order.id) || !ReadI32(in, order.instrument) || !ReadI32(in, order.sign) ||
-            !ReadU64(in, order.leaves) || !ReadF64(in, order.price) || !ReadBool(in, order.option)) {
-            return StoreStatus::BadPayload;
-        }
-    }
-    char extra = 0;
-    if (ReadExact(in, &extra, 1)) {
-        return StoreStatus::BadPayload;
-    }
-    state = std::move(loaded);
-    return StoreStatus::Ok;
-}
-
-[[nodiscard]] bool KnownKeys(const toml::table& table, std::initializer_list<const char*> names) {
-    for (auto&& [key, node] : table) {
-        (void)node;
-        bool known = false;
-        for (const char* name : names) {
-            known = known || key == name;
-        }
-        if (!known) {
+    [[nodiscard]] bool done() const noexcept { return at == bytes.size(); }
+    bool Raw(void* out, std::size_t size) {
+        if (bytes.size() - at < size) {
             return false;
         }
+        std::memcpy(out, bytes.data() + at, size);
+        at += size;
+        return true;
+    }
+    bool operator()(std::uint32_t& value) {
+        unsigned char raw[4];
+        if (!Raw(raw, 4)) {
+            return false;
+        }
+        value = static_cast<std::uint32_t>(raw[0]) | (static_cast<std::uint32_t>(raw[1]) << 8) |
+                (static_cast<std::uint32_t>(raw[2]) << 16) | (static_cast<std::uint32_t>(raw[3]) << 24);
+        return true;
+    }
+    bool operator()(std::uint64_t& value) {
+        std::uint32_t low = 0;
+        std::uint32_t high = 0;
+        if (!(*this)(low) || !(*this)(high)) {
+            return false;
+        }
+        value = static_cast<std::uint64_t>(low) | (static_cast<std::uint64_t>(high) << 32);
+        return true;
+    }
+    bool operator()(int& value) {
+        std::uint32_t raw = 0;
+        if (!(*this)(raw)) {
+            return false;
+        }
+        value = static_cast<int>(raw);
+        return true;
+    }
+    bool operator()(double& value) { return Raw(&value, 8) && Finite(value); }
+    bool operator()(bool& value) {
+        char byte = 0;
+        if (!Raw(&byte, 1) || (byte != 0 && byte != 1)) {
+            return false;
+        }
+        value = byte == 1;
+        return true;
+    }
+    bool operator()(std::string& value) {
+        std::uint32_t size = 0;
+        if (!(*this)(size) || size > 1'000'000) {
+            return false;
+        }
+        value.assign(size, '\0');
+        return Raw(value.data(), size);
+    }
+};
+
+// A counted list: u32 size, then every item. A load rejects a size above cap.
+template <typename T>
+bool List(Writer& io, const std::vector<T>& items, std::uint32_t, auto item) {
+    io(static_cast<std::uint32_t>(items.size()));
+    for (const T& value : items) {
+        item(io, value);
     }
     return true;
 }
 
-[[nodiscard]] bool ReadBool(const toml::table& table, const char* key, bool& value) {
+template <typename T>
+bool List(Reader& io, std::vector<T>& items, std::uint32_t cap, auto item) {
+    std::uint32_t count = 0;
+    if (!io(count) || count > cap) {
+        return false;
+    }
+    items.resize(count);
+    return std::ranges::all_of(items, [&](T& value) { return item(io, value); });
+}
+
+// Field lists. One list drives both the save and the load of a struct, so the
+// two cannot drift apart. The order is the file format.
+bool ConfigFields(auto& io, auto& c) {
+    return io(c.training.kalman_hyperparameters) && io(c.training.rv_model) && io(c.training.smile_model) &&
+           io(c.training.strategy_parameters) && io(c.adaptation.learning_rate) &&
+           io(c.adaptation.max_relative_parameter_change) && io(c.load_checkpoint) && io(c.save_checkpoint) &&
+           io(c.restore_runtime) && io(c.warmup) && io(c.dump_trades) && io(c.dump_parameters) &&
+           io(c.dump_trade_analytics) && io(c.process_var) && io(c.process_var_min) && io(c.process_var_max) &&
+           io(c.kalman_level) && io(c.ewma_half_life_s) && io(c.ewma_half_life_min_s) && io(c.ewma_half_life_max_s) &&
+           io(c.ewma_interval_s) && io(c.train_interval_s) && io(c.forecast_horizon_s) && io(c.threshold_multiplier) &&
+           io(c.holding_horizon_s) && io(c.forecast_haircut) && io(c.entry_edge) && io(c.exit_edge) &&
+           io(c.strategy_version) && io(c.sample_id) && io(c.checkpoint_path) && io(c.dump_dir) &&
+           io(c.dump_batch_trades);
+}
+
+bool ModelHead(auto& io, auto& m) {
+    return io(m.model_version) && io(m.har_ready) &&
+           List(io, m.har_beta, 10'000, [](auto& f, auto& beta) { return f(beta); });
+}
+
+// Written by FinishTrain or a training step. An older checkpoint ends after the betas.
+bool ModelTail(auto& io, auto& m) {
+    return io(m.calibrated) && io(m.process_var) && io(m.ewma_half_life_s) && io(m.threshold_multiplier) &&
+           io(m.holding_horizon_s) && io(m.forecast_haircut) && io(m.entry_edge) && io(m.exit_edge) &&
+           io(m.train_end_time) && io(m.kalman_nll) && io(m.rv_mse) && io(m.train_updates);
+}
+
+bool RuntimeFields(auto& io, auto& s) {
+    return io(s.kalman_level) && io(s.kalman_variance) && io(s.ewma_variance) && io(s.ewma_warmup_sum) &&
+           io(s.ewma_count) && io(s.ewma_ready) && io(s.last_time) && io(s.observation_count) && io(s.realized_pnl) &&
+           io(s.fees) &&
+           List(io, s.positions, 100'000,
+                [](auto& f, auto& p) { return f(p.instrument) && f(p.qty) && f(p.avg) && f(p.realized); }) &&
+           List(io, s.orders, 100'000, [](auto& f, auto& o) {
+               return f(o.id) && f(o.instrument) && f(o.sign) && f(o.leaves) && f(o.price) && f(o.option);
+           });
+}
+
+// File: magic, then version, kind and payload size as u32, then the payload.
+[[nodiscard]] StoreStatus WriteFile(const std::string& path, StoreKind kind, const Writer& payload) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return StoreStatus::Io;
+    }
+    Writer head;
+    head(static_cast<std::uint32_t>(kStrategyStoreVersion));
+    head(static_cast<std::uint32_t>(kind));
+    head(static_cast<std::uint32_t>(payload.bytes.size()));
+    out.write(kStrategyStoreMagic, 4);
+    out.write(head.bytes.data(), static_cast<std::streamsize>(head.bytes.size()));
+    out.write(payload.bytes.data(), static_cast<std::streamsize>(payload.bytes.size()));
+    return out ? StoreStatus::Ok : StoreStatus::Io;
+}
+
+// Reads one stored struct. fields fills a fresh value. The target is replaced
+// only when the whole file is valid and nothing follows the payload.
+template <typename T>
+[[nodiscard]] StoreStatus ReadFile(const std::string& path, StoreKind kind, T& target, auto fields) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return StoreStatus::Io;
+    }
+    const auto read = [&in](char* data, std::size_t size) {
+        in.read(data, static_cast<std::streamsize>(size));
+        return static_cast<std::size_t>(in.gcount());
+    };
+    char magic[4];
+    if (read(magic, 4) != 4 || std::memcmp(magic, kStrategyStoreMagic, 4) != 0) {
+        return StoreStatus::BadMagic;
+    }
+    Reader head{std::string(12, '\0')};
+    std::uint32_t version = 0;
+    std::uint32_t stored_kind = 0;
+    std::uint32_t nbytes = 0;
+    if (read(head.bytes.data(), 12) != 12 || !head(version) || !head(stored_kind) || !head(nbytes)) {
+        return StoreStatus::BadPayload;
+    }
+    if (version != static_cast<std::uint32_t>(kStrategyStoreVersion)) {
+        return StoreStatus::BadVersion;
+    }
+    if (stored_kind != static_cast<std::uint32_t>(kind)) {
+        return StoreStatus::BadKind;
+    }
+    char extra = 0;
+    Reader payload;
+    T loaded;
+    if (nbytes > 50'000'000) {
+        return StoreStatus::BadPayload;
+    }
+    payload.bytes.assign(nbytes, '\0');
+    if ((nbytes > 0 && read(payload.bytes.data(), nbytes) != nbytes) || read(&extra, 1) == 1 ||
+        !fields(payload, loaded) || !payload.done()) {
+        return StoreStatus::BadPayload;
+    }
+    target = std::move(loaded);
+    return StoreStatus::Ok;
+}
+
+// TOML. A missing key keeps the default. A key of another type fails.
+template <typename T>
+[[nodiscard]] bool Get(const toml::table& table, const char* key, T& value) {
     if (!table.contains(key)) {
         return true;
     }
-    const auto parsed = table[key].value<bool>();
-    if (!parsed) {
-        return false;
+    const auto parsed = table[key].template value<T>();
+    if (parsed) {
+        value = *parsed;
     }
-    value = *parsed;
-    return true;
+    return parsed.has_value();
 }
 
-[[nodiscard]] bool ReadDouble(const toml::table& table, const char* key, double& value) {
+// A number may be written as an integer.
+[[nodiscard]] bool Get(const toml::table& table, const char* key, double& value) {
     if (!table.contains(key)) {
         return true;
     }
@@ -503,11 +274,156 @@ StoreStatus LoadRuntimeState(const std::string& path, RuntimeState& state) {
     return false;
 }
 
-[[nodiscard]] const toml::table* Child(const toml::table& table, const char* key) {
-    if (!table.contains(key)) {
-        return nullptr;
+[[nodiscard]] bool KnownKeys(const toml::table& table, std::initializer_list<const char*> names) {
+    return std::ranges::all_of(table, [&](const auto& entry) {
+        return std::ranges::any_of(names, [&](const char* name) { return entry.first == name; });
+    });
+}
+
+template <typename T>
+struct Key {
+    const char* name;
+    T* slot;
+};
+
+// Reads the listed keys of a child table, when the table exists. False on an
+// unknown key or a key of another type.
+template <typename... T>
+[[nodiscard]] bool Section(const toml::table& parent, const char* name, Key<T>... keys) {
+    const toml::table* table = parent.contains(name) ? parent[name].as_table() : nullptr;
+    return table == nullptr || (KnownKeys(*table, {keys.name...}) && (Get(*table, keys.name, *keys.slot) && ...));
+}
+
+constexpr std::pair<const char*, double StrategyConfig::*> kTomlNumbers[] = {
+    {"process_var", &StrategyConfig::process_var},
+    {"process_var_min", &StrategyConfig::process_var_min},
+    {"process_var_max", &StrategyConfig::process_var_max},
+    {"kalman_level", &StrategyConfig::kalman_level},
+    {"ewma_half_life_s", &StrategyConfig::ewma_half_life_s},
+    {"ewma_half_life_min_s", &StrategyConfig::ewma_half_life_min_s},
+    {"ewma_half_life_max_s", &StrategyConfig::ewma_half_life_max_s},
+    {"ewma_interval_s", &StrategyConfig::ewma_interval_s},
+    {"train_interval_s", &StrategyConfig::train_interval_s},
+    {"forecast_horizon_s", &StrategyConfig::forecast_horizon_s},
+    {"threshold_multiplier", &StrategyConfig::threshold_multiplier},
+    {"holding_horizon_s", &StrategyConfig::holding_horizon_s},
+    {"forecast_haircut", &StrategyConfig::forecast_haircut},
+    {"entry_edge", &StrategyConfig::entry_edge},
+    {"exit_edge", &StrategyConfig::exit_edge},
+};
+
+// The hyperparameters and policy numbers a checkpoint carries next to the betas.
+void CopyPolicy(const auto& from, auto& to) {
+    to.process_var = from.process_var;
+    to.ewma_half_life_s = from.ewma_half_life_s;
+    to.threshold_multiplier = from.threshold_multiplier;
+    to.holding_horizon_s = from.holding_horizon_s;
+    to.forecast_haircut = from.forecast_haircut;
+    to.entry_edge = from.entry_edge;
+    to.exit_edge = from.exit_edge;
+}
+
+// Log-spaced points over [lo, hi], then the current value pulled into the range.
+[[nodiscard]] std::vector<double> LogGrid(double lo, double hi, int points, double current) {
+    std::vector<double> grid;
+    if (hi == lo) {
+        grid.push_back(lo);
+    } else {
+        for (int i = 0; i < points; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(points - 1);
+            grid.push_back(std::exp(std::log(lo) * (1.0 - t) + std::log(hi) * t));
+        }
     }
-    return table[key].as_table();
+    grid.push_back(std::min(hi, std::max(lo, current)));
+    return grid;
+}
+
+// Where a fitted hyperparameter moves: to the fit in Train, one clipped step
+// toward it otherwise. Kept inside [lo, hi].
+[[nodiscard]] double NextValue(const StrategyConfig& config, double current, double fit, double lo, double hi) {
+    const double next =
+        config.mode == StrategyMode::Train ? fit : AdaptCoefficient(current, fit, config.adaptation);
+    return next < lo ? lo : next > hi ? hi : next;
+}
+
+// Moves the stored HAR betas toward a fit, the same way. note(index, before,
+// after) is called for every beta that changed. True when any did.
+bool AdoptHar(ModelCheckpoint& model, const std::vector<double>& fit, const StrategyConfig& config, auto note) {
+    const std::vector<double> previous = model.har_beta;
+    if (config.mode == StrategyMode::Train) {
+        model.har_beta = fit;
+    } else {
+        if (model.har_beta.size() != fit.size()) {
+            model.har_beta.assign(fit.size(), 0.0);
+        }
+        for (std::size_t i = 0; i < fit.size(); ++i) {
+            model.har_beta[i] = AdaptCoefficient(model.har_beta[i], fit[i], config.adaptation);
+        }
+    }
+    model.har_ready = true;
+    bool changed = false;
+    for (std::size_t i = 0; i < model.har_beta.size(); ++i) {
+        const double before = i < previous.size() ? previous[i] : 0.0;
+        if (before != model.har_beta[i]) {
+            changed = true;
+            note(static_cast<int>(i), before, model.har_beta[i]);
+        }
+    }
+    return changed;
+}
+
+}  // namespace
+
+double AdaptCoefficient(double current, double proposed, const AdaptationLimits& limits) {
+    if (!Finite(current, proposed) || !NonNeg(limits.learning_rate, limits.max_relative_parameter_change)) {
+        return current;
+    }
+    const double raw = limits.learning_rate * (proposed - current);
+    const double cap =
+        limits.max_relative_parameter_change * (std::abs(current) > 0.0 ? std::abs(current) : std::abs(proposed));
+    return raw > cap ? current + cap : raw < -cap ? current - cap : current + raw;
+}
+
+StoreStatus SaveStrategyConfig(const std::string& path, const StrategyConfig& config) {
+    Writer out;
+    out(static_cast<std::uint32_t>(config.mode));
+    ConfigFields(out, config);
+    return WriteFile(path, StoreKind::Config, out);
+}
+
+StoreStatus LoadStrategyConfig(const std::string& path, StrategyConfig& config) {
+    return ReadFile(path, StoreKind::Config, config, [](Reader& in, StrategyConfig& loaded) {
+        std::uint32_t mode = 0;
+        if (!in(mode) || mode > static_cast<std::uint32_t>(StrategyMode::Adaptive)) {
+            return false;
+        }
+        loaded.mode = static_cast<StrategyMode>(mode);
+        return ConfigFields(in, loaded);
+    });
+}
+
+StoreStatus SaveModelCheckpoint(const std::string& path, const ModelCheckpoint& model) {
+    Writer out;
+    ModelHead(out, model);
+    ModelTail(out, model);
+    return WriteFile(path, StoreKind::Checkpoint, out);
+}
+
+StoreStatus LoadModelCheckpoint(const std::string& path, ModelCheckpoint& model) {
+    return ReadFile(path, StoreKind::Checkpoint, model, [](Reader& in, ModelCheckpoint& loaded) {
+        return ModelHead(in, loaded) && (in.done() || ModelTail(in, loaded));
+    });
+}
+
+StoreStatus SaveRuntimeState(const std::string& path, const RuntimeState& state) {
+    Writer out;
+    RuntimeFields(out, state);
+    return WriteFile(path, StoreKind::Runtime, out);
+}
+
+StoreStatus LoadRuntimeState(const std::string& path, RuntimeState& state) {
+    return ReadFile(path, StoreKind::Runtime, state,
+                    [](Reader& in, RuntimeState& loaded) { return RuntimeFields(in, loaded); });
 }
 
 StoreStatus LoadStrategyToml(const std::string& path, StrategyConfig& config) {
@@ -534,95 +450,31 @@ StoreStatus LoadStrategyToml(const std::string& path, StrategyConfig& config) {
     if (!mode || !ParseMode(*mode, loaded.mode)) {
         return StoreStatus::BadPayload;
     }
-    if (const auto version = (*strategy)["version"].value<std::string>()) {
-        loaded.strategy_version = *version;
+    loaded.strategy_version = (*strategy)["version"].value<std::string>().value_or(loaded.strategy_version);
+    loaded.sample_id = (*strategy)["sample"].value<std::string>().value_or(loaded.sample_id);
+    for (const auto& [key, slot] : kTomlNumbers) {
+        if (!Get(*strategy, key, loaded.*slot)) {
+            return StoreStatus::BadPayload;
+        }
     }
-    if (const auto sample = (*strategy)["sample"].value<std::string>()) {
-        loaded.sample_id = *sample;
-    }
-    if (!ReadDouble(*strategy, "process_var", loaded.process_var) ||
-        !ReadDouble(*strategy, "process_var_min", loaded.process_var_min) ||
-        !ReadDouble(*strategy, "process_var_max", loaded.process_var_max) ||
-        !ReadDouble(*strategy, "kalman_level", loaded.kalman_level) ||
-        !ReadDouble(*strategy, "ewma_half_life_s", loaded.ewma_half_life_s) ||
-        !ReadDouble(*strategy, "ewma_half_life_min_s", loaded.ewma_half_life_min_s) ||
-        !ReadDouble(*strategy, "ewma_half_life_max_s", loaded.ewma_half_life_max_s) ||
-        !ReadDouble(*strategy, "ewma_interval_s", loaded.ewma_interval_s) ||
-        !ReadDouble(*strategy, "train_interval_s", loaded.train_interval_s) ||
-        !ReadDouble(*strategy, "forecast_horizon_s", loaded.forecast_horizon_s) ||
-        !ReadDouble(*strategy, "threshold_multiplier", loaded.threshold_multiplier) ||
-        !ReadDouble(*strategy, "holding_horizon_s", loaded.holding_horizon_s) ||
-        !ReadDouble(*strategy, "forecast_haircut", loaded.forecast_haircut) ||
-        !ReadDouble(*strategy, "entry_edge", loaded.entry_edge) ||
-        !ReadDouble(*strategy, "exit_edge", loaded.exit_edge)) {
+    std::int64_t batch = loaded.dump_batch_trades;
+    TrainingSwitches& training = loaded.training;
+    if (!Section(*strategy, "checkpoint", Key{"load", &loaded.checkpoint_path}, Key{"save", &loaded.save_checkpoint}) ||
+        !Section(*strategy, "runtime", Key{"restore", &loaded.restore_runtime}, Key{"warmup", &loaded.warmup}) ||
+        !Section(*strategy, "training", Key{"kalman_hyperparameters", &training.kalman_hyperparameters},
+                 Key{"rv_model", &training.rv_model}, Key{"smile_model", &training.smile_model},
+                 Key{"strategy_parameters", &training.strategy_parameters}) ||
+        !Section(*strategy, "adaptation", Key{"learning_rate", &loaded.adaptation.learning_rate},
+                 Key{"max_relative_parameter_change", &loaded.adaptation.max_relative_parameter_change}) ||
+        !Section(*strategy, "dump", Key{"dir", &loaded.dump_dir}, Key{"batch_trades", &batch}) ||
+        !Section(*strategy, "diagnostics", Key{"dump_trades", &loaded.dump_trades},
+                 Key{"dump_parameters", &loaded.dump_parameters},
+                 Key{"dump_trade_analytics", &loaded.dump_trade_analytics}) ||
+        loaded.dump_dir.empty() || batch < 1) {
         return StoreStatus::BadPayload;
     }
-    if (const auto* checkpoint = Child(*strategy, "checkpoint")) {
-        if (!KnownKeys(*checkpoint, {"load", "save"})) {
-            return StoreStatus::BadPayload;
-        }
-        if (checkpoint->contains("load")) {
-            const auto path_value = (*checkpoint)["load"].value<std::string>();
-            if (!path_value) {
-                return StoreStatus::BadPayload;
-            }
-            loaded.checkpoint_path = *path_value;
-            loaded.load_checkpoint = !loaded.checkpoint_path.empty();
-        }
-        if (!ReadBool(*checkpoint, "save", loaded.save_checkpoint)) {
-            return StoreStatus::BadPayload;
-        }
-    }
-    if (const auto* runtime = Child(*strategy, "runtime")) {
-        if (!KnownKeys(*runtime, {"restore", "warmup"}) || !ReadBool(*runtime, "restore", loaded.restore_runtime) ||
-            !ReadBool(*runtime, "warmup", loaded.warmup)) {
-            return StoreStatus::BadPayload;
-        }
-    }
-    if (const auto* training = Child(*strategy, "training")) {
-        if (!KnownKeys(*training, {"kalman_hyperparameters", "rv_model", "smile_model", "strategy_parameters"}) ||
-            !ReadBool(*training, "kalman_hyperparameters", loaded.training.kalman_hyperparameters) ||
-            !ReadBool(*training, "rv_model", loaded.training.rv_model) ||
-            !ReadBool(*training, "smile_model", loaded.training.smile_model) ||
-            !ReadBool(*training, "strategy_parameters", loaded.training.strategy_parameters)) {
-            return StoreStatus::BadPayload;
-        }
-    }
-    if (const auto* adaptation = Child(*strategy, "adaptation")) {
-        if (!KnownKeys(*adaptation, {"learning_rate", "max_relative_parameter_change"}) ||
-            !ReadDouble(*adaptation, "learning_rate", loaded.adaptation.learning_rate) ||
-            !ReadDouble(*adaptation, "max_relative_parameter_change",
-                        loaded.adaptation.max_relative_parameter_change)) {
-            return StoreStatus::BadPayload;
-        }
-    }
-    if (const auto* dump = Child(*strategy, "dump")) {
-        if (!KnownKeys(*dump, {"dir", "batch_trades"})) {
-            return StoreStatus::BadPayload;
-        }
-        if (dump->contains("dir")) {
-            const auto dir = (*dump)["dir"].value<std::string>();
-            if (!dir || dir->empty()) {
-                return StoreStatus::BadPayload;
-            }
-            loaded.dump_dir = *dir;
-        }
-        if (dump->contains("batch_trades")) {
-            const auto batch = (*dump)["batch_trades"].value<std::int64_t>();
-            if (!batch || *batch < 1) {
-                return StoreStatus::BadPayload;
-            }
-            loaded.dump_batch_trades = static_cast<int>(*batch);
-        }
-    }
-    if (const auto* diagnostics = Child(*strategy, "diagnostics")) {
-        if (!KnownKeys(*diagnostics, {"dump_trades", "dump_parameters", "dump_trade_analytics"}) ||
-            !ReadBool(*diagnostics, "dump_trades", loaded.dump_trades) ||
-            !ReadBool(*diagnostics, "dump_parameters", loaded.dump_parameters) ||
-            !ReadBool(*diagnostics, "dump_trade_analytics", loaded.dump_trade_analytics)) {
-            return StoreStatus::BadPayload;
-        }
-    }
+    loaded.load_checkpoint = !loaded.checkpoint_path.empty();
+    loaded.dump_batch_trades = static_cast<int>(batch);
     config = std::move(loaded);
     return StoreStatus::Ok;
 }
@@ -640,13 +492,7 @@ void StrategyMemory::InstallCheckpoint(ModelCheckpoint model) {
     if (!model_.calibrated) {
         return;
     }
-    config_.process_var = model_.process_var;
-    config_.ewma_half_life_s = model_.ewma_half_life_s;
-    config_.threshold_multiplier = model_.threshold_multiplier;
-    config_.holding_horizon_s = model_.holding_horizon_s;
-    config_.forecast_haircut = model_.forecast_haircut;
-    config_.entry_edge = model_.entry_edge;
-    config_.exit_edge = model_.exit_edge;
+    CopyPolicy(model_, config_);
     filter_.process_var = model_.process_var;
     ewma_.Retune(config_.ewma_half_life_s, config_.ewma_interval_s);
 }
@@ -656,12 +502,7 @@ void StrategyMemory::InstallRuntime(RuntimeState state) {
     filter_.level = runtime_.kalman_level;
     filter_.variance = runtime_.kalman_variance;
     filter_.process_var = config_.process_var;
-    EwmaVolatility::State ewma;
-    ewma.variance = runtime_.ewma_variance;
-    ewma.warmup_sum = runtime_.ewma_warmup_sum;
-    ewma.count = runtime_.ewma_count;
-    ewma.ready = runtime_.ewma_ready;
-    ewma_.Restore(ewma);
+    ewma_.Restore({runtime_.ewma_variance, runtime_.ewma_warmup_sum, runtime_.ewma_count, runtime_.ewma_ready});
     clock_ = runtime_.observation_count > 0;
 }
 
@@ -719,10 +560,7 @@ double StrategyMemory::MeanSquare(double from_exclusive, double to_inclusive) co
             ++count;
         }
     }
-    if (count == 0) {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-    return sum / static_cast<double>(count);
+    return count == 0 ? std::numeric_limits<double>::quiet_NaN() : sum / static_cast<double>(count);
 }
 
 void StrategyMemory::TrackForecasts(double now) {
@@ -756,10 +594,7 @@ void StrategyMemory::Remember(const char* name, int index, double before, double
 }
 
 void StrategyMemory::MaybeTrain(double now) {
-    if (!(config_.train_interval_s > 0.0)) {
-        return;
-    }
-    if (trained_ && now < last_train_time_ + config_.train_interval_s) {
+    if (!(config_.train_interval_s > 0.0) || (trained_ && now < last_train_time_ + config_.train_interval_s)) {
         return;
     }
     trained_ = true;
@@ -777,10 +612,7 @@ LearnStatus StrategyMemory::RefitHar(const std::vector<HarRow>& rows, double now
         return LearnStatus::Rejected;
     }
     const double cutoff = clock_ ? std::min(now, runtime_.last_time) : now;
-    if (rows.empty()) {
-        return LearnStatus::Insufficient;
-    }
-    const int features = static_cast<int>(rows.front().features.size());
+    const int features = rows.empty() ? 0 : static_cast<int>(rows.front().features.size());
     if (features < 1) {
         return LearnStatus::Insufficient;
     }
@@ -793,34 +625,15 @@ LearnStatus StrategyMemory::RefitHar(const std::vector<HarRow>& rows, double now
         target.push_back(row.target);
         design.insert(design.end(), row.features.begin(), row.features.end());
     }
-    const std::optional<HarModel> fit =
-        FitHar(target, design, static_cast<int>(target.size()), features);
+    const std::optional<HarModel> fit = FitHar(target, design, static_cast<int>(target.size()), features);
     if (!fit) {
         return LearnStatus::Insufficient;
     }
-    const std::vector<double> previous = model_.har_beta;
-    if (config_.mode == StrategyMode::Train) {
-        model_.har_beta = fit->beta;
-    } else if (model_.har_beta.size() != fit->beta.size()) {
-        model_.har_beta.assign(fit->beta.size(), 0.0);
-        for (std::size_t i = 0; i < fit->beta.size(); ++i) {
-            model_.har_beta[i] = AdaptCoefficient(0.0, fit->beta[i], config_.adaptation);
-        }
-    } else {
-        for (std::size_t i = 0; i < fit->beta.size(); ++i) {
-            model_.har_beta[i] = AdaptCoefficient(model_.har_beta[i], fit->beta[i], config_.adaptation);
-        }
-    }
-    model_.har_ready = true;
-    bool changed = previous.size() != model_.har_beta.size();
-    for (std::size_t i = 0; i < model_.har_beta.size(); ++i) {
-        const double before = i < previous.size() ? previous[i] : 0.0;
-        if (before != model_.har_beta[i]) {
-            changed = true;
-            Remember("har_beta", static_cast<int>(i), before, model_.har_beta[i], cutoff);
-        }
-    }
-    return changed ? LearnStatus::Updated : LearnStatus::Unchanged;
+    const std::size_t size_before = model_.har_beta.size();
+    const bool moved = AdoptHar(model_, fit->beta, config_, [&](int index, double before, double after) {
+        Remember("har_beta", index, before, after, cutoff);
+    });
+    return moved || size_before != model_.har_beta.size() ? LearnStatus::Updated : LearnStatus::Unchanged;
 }
 
 LearnStatus StrategyMemory::TrainKalmanHyperparameters() {
@@ -833,19 +646,8 @@ LearnStatus StrategyMemory::TrainKalmanHyperparameters() {
     }
     const double lo = config_.process_var_min;
     const double hi = config_.process_var_max;
-    std::vector<double> grid;
-    if (hi == lo) {
-        grid.push_back(lo);
-    } else {
-        constexpr int kGrid = 11;
-        for (int i = 0; i < kGrid; ++i) {
-            const double t = static_cast<double>(i) / static_cast<double>(kGrid - 1);
-            grid.push_back(std::exp(std::log(lo) * (1.0 - t) + std::log(hi) * t));
-        }
-    }
-    const double current = std::min(hi, std::max(lo, config_.process_var));
-    grid.push_back(current);
-    double best_q = current;
+    const std::vector<double> grid = LogGrid(lo, hi, 11, config_.process_var);
+    double best_q = grid.back();
     double best_nll = std::numeric_limits<double>::infinity();
     for (const double q : grid) {
         VolFilter replay;
@@ -878,16 +680,7 @@ LearnStatus StrategyMemory::TrainKalmanHyperparameters() {
         return LearnStatus::Insufficient;
     }
     kalman_nll_ = best_nll;
-    const double proposed = config_.mode == StrategyMode::Train
-                                ? best_q
-                                : AdaptCoefficient(config_.process_var, best_q, config_.adaptation);
-    double next = proposed;
-    if (next < lo) {
-        next = lo;
-    }
-    if (next > hi) {
-        next = hi;
-    }
+    const double next = NextValue(config_, config_.process_var, best_q, lo, hi);
     if (next == config_.process_var) {
         return LearnStatus::Unchanged;
     }
@@ -924,40 +717,18 @@ LearnStatus StrategyMemory::FitCompletedForecasts(double now) {
                 sse += error * error;
             }
             rv_mse_ = sse / static_cast<double>(target.size());
-            const std::vector<double> previous = model_.har_beta;
-            if (config_.mode == StrategyMode::Train) {
-                model_.har_beta = fit->beta;
-            } else if (model_.har_beta.size() != fit->beta.size()) {
-                model_.har_beta.assign(fit->beta.size(), 0.0);
-                for (std::size_t i = 0; i < fit->beta.size(); ++i) {
-                    model_.har_beta[i] = AdaptCoefficient(0.0, fit->beta[i], config_.adaptation);
-                }
-            } else {
-                for (std::size_t i = 0; i < fit->beta.size(); ++i) {
-                    model_.har_beta[i] = AdaptCoefficient(model_.har_beta[i], fit->beta[i], config_.adaptation);
-                }
-            }
-            model_.har_ready = true;
             model_.calibrated = true;
-            for (std::size_t i = 0; i < model_.har_beta.size(); ++i) {
-                const double before = i < previous.size() ? previous[i] : 0.0;
-                if (before != model_.har_beta[i]) {
-                    Remember("har_beta", static_cast<int>(i), before, model_.har_beta[i], now);
-                    status = LearnStatus::Updated;
-                }
+            if (AdoptHar(model_, fit->beta, config_, [&](int index, double before, double after) {
+                    Remember("har_beta", index, before, after, now);
+                })) {
+                status = LearnStatus::Updated;
             }
         }
     }
     const double lo = config_.ewma_half_life_min_s;
     const double hi = config_.ewma_half_life_max_s;
     if (completed_forecasts_ >= 2 && lo > 0.0 && hi > lo) {
-        std::vector<double> grid;
-        constexpr int kGrid = 9;
-        for (int i = 0; i < kGrid; ++i) {
-            const double t = static_cast<double>(i) / static_cast<double>(kGrid - 1);
-            grid.push_back(std::exp(std::log(lo) * (1.0 - t) + std::log(hi) * t));
-        }
-        grid.push_back(std::min(hi, std::max(lo, config_.ewma_half_life_s)));
+        const std::vector<double> grid = LogGrid(lo, hi, 9, config_.ewma_half_life_s);
         double best_h = config_.ewma_half_life_s;
         double best_mse = std::numeric_limits<double>::infinity();
         for (const double half_life : grid) {
@@ -990,16 +761,7 @@ LearnStatus StrategyMemory::FitCompletedForecasts(double now) {
             }
         }
         if (Finite(best_mse)) {
-            const double proposed = config_.mode == StrategyMode::Train
-                                        ? best_h
-                                        : AdaptCoefficient(config_.ewma_half_life_s, best_h, config_.adaptation);
-            double next = proposed;
-            if (next < lo) {
-                next = lo;
-            }
-            if (next > hi) {
-                next = hi;
-            }
+            const double next = NextValue(config_, config_.ewma_half_life_s, best_h, lo, hi);
             if (next != config_.ewma_half_life_s) {
                 Remember("ewma_half_life", 0, config_.ewma_half_life_s, next, now);
                 config_.ewma_half_life_s = next;
@@ -1041,13 +803,7 @@ StoreStatus StrategyMemory::FlushDump(bool final_pass) {
     if (error) {
         return StoreStatus::Io;
     }
-    model_.process_var = config_.process_var;
-    model_.ewma_half_life_s = config_.ewma_half_life_s;
-    model_.threshold_multiplier = config_.threshold_multiplier;
-    model_.holding_horizon_s = config_.holding_horizon_s;
-    model_.forecast_haircut = config_.forecast_haircut;
-    model_.entry_edge = config_.entry_edge;
-    model_.exit_edge = config_.exit_edge;
+    CopyPolicy(config_, model_);
     model_.train_end_time = runtime_.last_time;
     model_.kalman_nll = kalman_nll_;
     model_.rv_mse = rv_mse_;
@@ -1057,33 +813,27 @@ StoreStatus StrategyMemory::FlushDump(bool final_pass) {
     if (SaveModelCheckpoint(dir + "/model.bin", model_) != StoreStatus::Ok) {
         return StoreStatus::Io;
     }
+    // Text file where a double keeps every digit.
+    const auto open = [](const std::string& path) {
+        std::ofstream out(path, std::ios::trunc);
+        out.precision(std::numeric_limits<double>::max_digits10);
+        return out;
+    };
+    const char* mode = ModeName(config_.mode);
     {
-        std::ofstream config_out(dir + "/config.toml", std::ios::trunc);
+        std::ofstream config_out = open(dir + "/config.toml");
         if (!config_out) {
             return StoreStatus::Io;
         }
-        config_out << "mode = \"" << ModeName(config_.mode) << "\"\n";
-        config_out << "version = \"" << config_.strategy_version << "\"\n";
-        config_out << "sample = \"" << config_.sample_id << "\"\n";
-        config_out << "process_var = ";
-        WriteDouble(config_out, config_.process_var);
-        config_out << "\newma_half_life_s = ";
-        WriteDouble(config_out, config_.ewma_half_life_s);
-        config_out << "\nthreshold_multiplier = ";
-        WriteDouble(config_out, config_.threshold_multiplier);
-        config_out << "\nholding_horizon_s = ";
-        WriteDouble(config_out, config_.holding_horizon_s);
-        config_out << "\nforecast_haircut = ";
-        WriteDouble(config_out, config_.forecast_haircut);
-        config_out << "\nentry_edge = ";
-        WriteDouble(config_out, config_.entry_edge);
-        config_out << "\nexit_edge = ";
-        WriteDouble(config_out, config_.exit_edge);
-        config_out << "\ntrain_interval_s = ";
-        WriteDouble(config_out, config_.train_interval_s);
-        config_out << "\nforecast_horizon_s = ";
-        WriteDouble(config_out, config_.forecast_horizon_s);
-        config_out << "\n[dump]\ndir = \"" << dir << "\"\nbatch_trades = " << config_.dump_batch_trades << "\n";
+        config_out << "mode = \"" << mode << "\"\nversion = \"" << config_.strategy_version << "\"\nsample = \""
+                   << config_.sample_id << "\"\nprocess_var = " << config_.process_var
+                   << "\newma_half_life_s = " << config_.ewma_half_life_s
+                   << "\nthreshold_multiplier = " << config_.threshold_multiplier
+                   << "\nholding_horizon_s = " << config_.holding_horizon_s
+                   << "\nforecast_haircut = " << config_.forecast_haircut << "\nentry_edge = " << config_.entry_edge
+                   << "\nexit_edge = " << config_.exit_edge << "\ntrain_interval_s = " << config_.train_interval_s
+                   << "\nforecast_horizon_s = " << config_.forecast_horizon_s << "\n[dump]\ndir = \"" << dir
+                   << "\"\nbatch_trades = " << config_.dump_batch_trades << "\n";
         if (!config_out) {
             return StoreStatus::Io;
         }
@@ -1092,20 +842,18 @@ StoreStatus StrategyMemory::FlushDump(bool final_pass) {
     if (leftover || (final_pass && batch_index_ == 0)) {
         ++batch_index_;
         std::ostringstream name;
-        name << dir << "/trades_" << ModeName(config_.mode) << "_" << std::setw(4) << std::setfill('0') << batch_index_
-             << ".tsv";
-        std::ofstream trades_out(name.str(), std::ios::trunc);
+        name << dir << "/trades_" << mode << "_" << std::setw(4) << std::setfill('0') << batch_index_ << ".tsv";
+        std::ofstream trades_out = open(name.str());
         if (!trades_out) {
             return StoreStatus::Io;
         }
-        trades_out.precision(std::numeric_limits<double>::max_digits10);
-        trades_out << "mode\t" << ModeName(config_.mode) << "\n";
+        trades_out << "mode\t" << mode << "\n";
         trades_out << "kind\ttime\tinstrument\tsign\tqty\tprice\tfee\trealized\tnet\topen\tclose\treason\n";
         for (std::size_t i = flushed_fills_; i < fills_.size(); ++i) {
             const TapeFill& fill = fills_[i];
-            const int sign = fill.qty < 0.0 ? -1 : 1;
-            trades_out << "fill\t" << fill.time << "\t" << fill.instrument << "\t" << sign << "\t" << std::abs(fill.qty)
-                       << "\t" << fill.price << "\t" << fill.fee << "\t" << fill_realized_[i] << "\t\t\t\t\n";
+            trades_out << "fill\t" << fill.time << "\t" << fill.instrument << "\t" << (fill.qty < 0.0 ? -1 : 1) << "\t"
+                       << std::abs(fill.qty) << "\t" << fill.price << "\t" << fill.fee << "\t" << fill_realized_[i]
+                       << "\t\t\t\t\n";
         }
         for (std::size_t i = flushed_trades_; i < trades_.size(); ++i) {
             const ClosedTradeNote& trade = trades_[i];
@@ -1120,11 +868,11 @@ StoreStatus StrategyMemory::FlushDump(bool final_pass) {
         flushed_trades_ = trades_.size();
     }
     double closed_net = 0;
-    double first_time = 0;
-    double last_time = 0;
     for (const ClosedTradeNote& trade : trades_) {
         closed_net += trade.net_pnl;
     }
+    double first_time = 0;
+    double last_time = 0;
     if (!fills_.empty()) {
         first_time = fills_.front().time;
         last_time = fills_.back().time;
@@ -1133,46 +881,24 @@ StoreStatus StrategyMemory::FlushDump(bool final_pass) {
         last_time = trades_.back().close_time;
     }
     const double span = last_time - first_time;
-    int open_positions = 0;
-    for (const RuntimePosition& position : runtime_.positions) {
-        if (std::abs(position.qty) > 1e-9) {
-            ++open_positions;
-        }
-    }
-    std::ofstream summary(dir + "/summary.txt", std::ios::trunc);
+    const auto fill_count = static_cast<double>(fills_.size());
+    std::ofstream summary = open(dir + "/summary.txt");
     if (!summary) {
         return StoreStatus::Io;
     }
-    summary << "mode " << ModeName(config_.mode) << "\n";
-    summary << "sample " << config_.sample_id << "\n";
-    summary << "fills " << fills_.size() << "\n";
-    summary << "closed_trades " << trades_.size() << "\n";
-    summary << "first ";
-    WriteDouble(summary, first_time);
-    summary << "\nlast ";
-    WriteDouble(summary, last_time);
-    summary << "\nspan ";
-    WriteDouble(summary, span);
-    summary << "\n";
+    summary << "mode " << mode << "\nsample " << config_.sample_id << "\nfills " << fills_.size()
+            << "\nclosed_trades " << trades_.size() << "\nfirst " << first_time << "\nlast " << last_time << "\nspan "
+            << span << "\n";
     if (fills_.size() >= 2 && span > 0.0) {
-        summary << "mean_gap ";
-        WriteDouble(summary, span / static_cast<double>(fills_.size() - 1));
-        summary << "\nfills_per_unit ";
-        WriteDouble(summary, static_cast<double>(fills_.size()) / span);
-        summary << "\n";
+        summary << "mean_gap " << span / (fill_count - 1.0) << "\nfills_per_unit " << fill_count / span << "\n";
     } else {
         summary << "mean_gap -\nfills_per_unit -\n";
     }
-    summary << "realized_pnl ";
-    WriteDouble(summary, runtime_.realized_pnl);
-    summary << "\nfees ";
-    WriteDouble(summary, runtime_.fees);
-    summary << "\nclosed_net ";
-    WriteDouble(summary, closed_net);
-    summary << "\nopen_positions " << open_positions << "\n";
-    summary << "note in_sample_pnl_of_orders_sent\n";
-    summary << "note not_a_test_set\n";
-    summary << "note not_a_search_over_policy\n";
+    summary << "realized_pnl " << runtime_.realized_pnl << "\nfees " << runtime_.fees << "\nclosed_net " << closed_net
+            << "\nopen_positions "
+            << std::ranges::count_if(runtime_.positions,
+                                     [](const RuntimePosition& position) { return std::abs(position.qty) > 1e-9; })
+            << "\nnote in_sample_pnl_of_orders_sent\nnote not_a_test_set\nnote not_a_search_over_policy\n";
     if (trades_.empty()) {
         summary << "note no_closed_trades_cannot_judge_a_test\n";
     }
@@ -1193,7 +919,6 @@ void StrategyMemory::NoteCancel(std::uint64_t id) {
 void StrategyMemory::NoteFill(const TapeFill& fill) {
     fills_.push_back(fill);
     runtime_.fees += fill.fee;
-    const double signed_qty = fill.qty;
     RuntimePosition* position = nullptr;
     for (RuntimePosition& item : runtime_.positions) {
         if (item.instrument == fill.instrument) {
@@ -1204,7 +929,7 @@ void StrategyMemory::NoteFill(const TapeFill& fill) {
         runtime_.positions.push_back(RuntimePosition{fill.instrument, 0, 0, 0});
         position = &runtime_.positions.back();
     }
-    ApplyInventory(position->qty, position->avg, position->realized, signed_qty, fill.price);
+    ApplyInventory(position->qty, position->avg, position->realized, fill.qty, fill.price);
     runtime_.realized_pnl = -runtime_.fees;
     for (const RuntimePosition& item : runtime_.positions) {
         runtime_.realized_pnl += item.realized;
@@ -1233,102 +958,51 @@ StoreStatus StrategyMemory::FlushDiagnostics(const std::string& path) const {
     if (!out) {
         return StoreStatus::Io;
     }
-    out << "format " << kStrategyStoreVersion << "\n";
+    out.precision(std::numeric_limits<double>::max_digits10);
     const StrategyConfig& initial = captured_ ? initial_config_ : config_;
     const std::vector<double>& initial_beta = captured_ ? initial_beta_ : model_.har_beta;
-    out << "strategy_version " << initial.strategy_version << "\n";
-    out << "sample " << initial.sample_id << "\n";
-    out << "mode_initial " << ModeName(initial.mode) << "\n";
-    out << "mode_final " << ModeName(config_.mode) << "\n";
+    out << "format " << kStrategyStoreVersion << "\nstrategy_version " << initial.strategy_version << "\nsample "
+        << initial.sample_id << "\nmode_initial " << ModeName(initial.mode) << "\nmode_final "
+        << ModeName(config_.mode) << "\n";
     if (config_.dump_parameters) {
-        out << "process_var_initial ";
-        WriteDouble(out, initial.process_var);
-        out << "\nprocess_var_final ";
-        WriteDouble(out, config_.process_var);
-        out << "\nthreshold_initial ";
-        WriteDouble(out, initial.threshold_multiplier);
-        out << "\nthreshold_final ";
-        WriteDouble(out, config_.threshold_multiplier);
-        out << "\nbeta_initial " << initial_beta.size();
+        out << "process_var_initial " << initial.process_var << "\nprocess_var_final " << config_.process_var
+            << "\nthreshold_initial " << initial.threshold_multiplier << "\nthreshold_final "
+            << config_.threshold_multiplier << "\nbeta_initial " << initial_beta.size();
         for (const double beta : initial_beta) {
-            out << " ";
-            WriteDouble(out, beta);
+            out << " " << beta;
         }
         out << "\nbeta_final " << model_.har_beta.size();
         for (const double beta : model_.har_beta) {
-            out << " ";
-            WriteDouble(out, beta);
+            out << " " << beta;
         }
         out << "\nhistory " << history_.size() << "\n";
         for (const ParameterChange& change : history_) {
-            out << "change ";
-            WriteDouble(out, change.time);
-            out << " " << change.index << " " << change.name << " ";
-            WriteDouble(out, change.previous);
-            out << " ";
-            WriteDouble(out, change.next);
-            out << "\n";
+            out << "change " << change.time << " " << change.index << " " << change.name << " " << change.previous
+                << " " << change.next << "\n";
         }
     }
     if (config_.dump_trades) {
         out << "orders " << journal_orders_.size() << "\n";
         for (const RuntimeOrder& order : journal_orders_) {
-            out << "order " << order.id << " " << order.instrument << " " << order.sign << " " << order.leaves << " ";
-            WriteDouble(out, order.price);
-            out << " " << (order.option ? 1 : 0) << "\n";
+            out << "order " << order.id << " " << order.instrument << " " << order.sign << " " << order.leaves << " "
+                << order.price << " " << (order.option ? 1 : 0) << "\n";
         }
         out << "fills " << fills_.size() << "\n";
         for (const TapeFill& fill : fills_) {
-            out << "fill ";
-            WriteDouble(out, fill.time);
-            out << " " << fill.instrument << " ";
-            WriteDouble(out, fill.qty);
-            out << " ";
-            WriteDouble(out, fill.price);
-            out << " ";
-            WriteDouble(out, fill.fee);
-            out << "\n";
+            out << "fill " << fill.time << " " << fill.instrument << " " << fill.qty << " " << fill.price << " "
+                << fill.fee << "\n";
         }
-        out << "realized ";
-        WriteDouble(out, runtime_.realized_pnl);
-        out << "\nfees ";
-        WriteDouble(out, runtime_.fees);
-        out << "\n";
+        out << "realized " << runtime_.realized_pnl << "\nfees " << runtime_.fees << "\n";
     }
     if (config_.dump_trade_analytics) {
         out << "trades " << trades_.size() << "\n";
         for (const ClosedTradeNote& trade : trades_) {
-            out << "trade ";
-            WriteDouble(out, trade.open_time);
-            out << " ";
-            WriteDouble(out, trade.close_time);
-            out << " ";
-            WriteDouble(out, trade.expected_pnl);
-            out << " ";
-            WriteDouble(out, trade.conservative_pnl);
-            out << " ";
-            WriteDouble(out, trade.forecast_rv);
-            out << " ";
-            WriteDouble(out, trade.realized_rv);
-            out << " ";
-            WriteDouble(out, trade.break_even_rv);
-            out << " ";
-            WriteDouble(out, trade.entry.iv);
-            out << " ";
-            WriteDouble(out, trade.exit_greeks.iv);
-            out << " ";
-            WriteDouble(out, trade.entry.delta);
-            out << " ";
-            WriteDouble(out, trade.exit_greeks.delta);
-            out << " ";
-            WriteDouble(out, trade.hedge_threshold);
-            out << " " << trade.hedge_count << " ";
-            WriteDouble(out, trade.expected_cost);
-            out << " ";
-            WriteDouble(out, trade.actual_cost);
-            out << " " << trade.open_reason << " " << trade.close_reason << " ";
-            WriteDouble(out, trade.net_pnl);
-            out << "\n";
+            out << "trade " << trade.open_time << " " << trade.close_time << " " << trade.expected_pnl << " "
+                << trade.conservative_pnl << " " << trade.forecast_rv << " " << trade.realized_rv << " "
+                << trade.break_even_rv << " " << trade.entry.iv << " " << trade.exit_greeks.iv << " "
+                << trade.entry.delta << " " << trade.exit_greeks.delta << " " << trade.hedge_threshold << " "
+                << trade.hedge_count << " " << trade.expected_cost << " " << trade.actual_cost << " "
+                << trade.open_reason << " " << trade.close_reason << " " << trade.net_pnl << "\n";
         }
     }
     return out ? StoreStatus::Ok : StoreStatus::Io;

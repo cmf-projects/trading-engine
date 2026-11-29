@@ -1,5 +1,7 @@
 #include "strategy/gamma_scalping/discrete_hedge.hpp"
 
+#include "strategy/gamma_scalping/numeric.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <numbers>
@@ -8,8 +10,6 @@ namespace te {
 namespace {
 
 constexpr double kGridTol = 1e-8;
-
-[[nodiscard]] bool Finite(double value) noexcept { return std::isfinite(value); }
 
 [[nodiscard]] double ScaleTol(double value) noexcept { return kGridTol * std::max(1.0, std::abs(value)); }
 
@@ -23,11 +23,7 @@ void AddScaled(PositionExposure& total, const OptionExposure& leg, double scale)
     total.gamma += scale * leg.gamma;
     total.theta += scale * leg.theta;
     total.vega += scale * leg.vega;
-    if (!leg.effective_ok) {
-        total.effective_ok = false;
-        return;
-    }
-    if (!Finite(leg.delta_effective) || !Finite(leg.gamma_effective)) {
+    if (!leg.effective_ok || !Finite(leg.delta_effective, leg.gamma_effective)) {
         total.effective_ok = false;
         return;
     }
@@ -54,12 +50,8 @@ void AddScaled(PositionExposure& total, const OptionExposure& leg, double scale)
 }  // namespace
 
 bool AddExposure(PositionExposure& total, const OptionExposure& leg) {
-    if (!Finite(leg.quantity) || !Finite(leg.multiplier) || !(leg.multiplier > 0.0) || !Finite(leg.delta) ||
-        !Finite(leg.gamma) || !Finite(leg.theta) || !Finite(leg.vega)) {
-        return false;
-    }
     const double scale = leg.quantity * leg.multiplier;
-    if (!Finite(scale)) {
+    if (!Pos(leg.multiplier) || !Finite(leg.quantity, leg.delta, leg.gamma, leg.theta, leg.vega, scale)) {
         return false;
     }
     AddScaled(total, leg, scale);
@@ -76,8 +68,7 @@ PositionExposure ExposureOf(const OptionExposure& leg) {
 }
 
 std::optional<FuturesExposure> ToFutures(const PositionExposure& position, double futures_multiplier) {
-    if (!Finite(futures_multiplier) || !(futures_multiplier > 0.0) || !Finite(position.delta) ||
-        !Finite(position.gamma)) {
+    if (!Pos(futures_multiplier) || !Finite(position.delta, position.gamma)) {
         return std::nullopt;
     }
     FuturesExposure out;
@@ -85,20 +76,20 @@ std::optional<FuturesExposure> ToFutures(const PositionExposure& position, doubl
     out.gamma = position.gamma / futures_multiplier;
     out.effective_ok = position.effective_ok;
     if (position.effective_ok) {
-        if (!Finite(position.delta_effective) || !Finite(position.gamma_effective)) {
+        if (!Finite(position.delta_effective, position.gamma_effective)) {
             return std::nullopt;
         }
         out.delta_effective = position.delta_effective / futures_multiplier;
         out.gamma_effective = position.gamma_effective / futures_multiplier;
     }
-    if (!Finite(out.delta) || !Finite(out.gamma)) {
+    if (!Finite(out.delta, out.gamma)) {
         return std::nullopt;
     }
     return out;
 }
 
 std::optional<LotRules> MakeLotRules(double step, double min_order) {
-    if (!Finite(step) || !(step > 0.0) || !Finite(min_order) || !(min_order > 0.0)) {
+    if (!Pos(step, min_order)) {
         return std::nullopt;
     }
     const double ticks = min_order / step;
@@ -117,29 +108,24 @@ std::optional<LotRules> MakeLotRules(double step, double min_order) {
 }
 
 std::optional<FuturesTradeCost> MakeFuturesTradeCost(const FuturesBook& book) {
-    if (!Finite(book.bid) || !(book.bid > 0.0) || !Finite(book.ask) || !(book.ask >= book.bid) ||
-        !Finite(book.multiplier) || !(book.multiplier > 0.0) || !Finite(book.fee_per_contract) ||
-        book.fee_per_contract < 0.0 || !Finite(book.slippage) || book.slippage < 0.0) {
+    if (!Pos(book.bid, book.multiplier) || !Finite(book.ask) || !(book.ask >= book.bid) ||
+        !NonNeg(book.fee_per_contract, book.slippage)) {
         return std::nullopt;
     }
     const double spread = book.ask - book.bid;
     const double per_contract = (spread * 0.5 + book.slippage) * book.multiplier + book.fee_per_contract;
     const double unit = per_contract / book.multiplier;
-    if (!Finite(spread) || !Finite(per_contract) || !Finite(unit) || per_contract < 0.0 || unit < 0.0) {
+    if (!Finite(spread) || !NonNeg(per_contract, unit)) {
         return std::nullopt;
     }
     return FuturesTradeCost{spread, per_contract, unit};
 }
 
 std::optional<double> ExecutionPrice(bool buy, double bid, double ask, double slippage) {
-    if (!Finite(bid) || !(bid > 0.0) || !Finite(ask) || !(ask >= bid) || !Finite(slippage) || slippage < 0.0) {
+    if (!Pos(bid) || !Finite(ask) || !(ask >= bid) || !NonNeg(slippage)) {
         return std::nullopt;
     }
-    const double price = buy ? ask + slippage : bid - slippage;
-    if (!Finite(price)) {
-        return std::nullopt;
-    }
-    return price;
+    return IfFinite(buy ? ask + slippage : bid - slippage);
 }
 
 HedgeClip RoundFuturesHedge(double net_delta, const LotRules& rules) {
@@ -215,13 +201,13 @@ void FillDiscreteHedge(DeltaHedgeModel model, const PositionExposure& position, 
         return;
     }
     const std::optional<FuturesExposure> futures = ToFutures(position, book.multiplier);
-    if (!futures || !Finite(futures_position) || !Finite(book.forward) || !(book.forward > 0.0)) {
+    if (!futures || !Finite(futures_position) || !Pos(book.forward)) {
         out.status = DiscreteHedgeStatus::InvalidInput;
         return;
     }
     const double delta = sticky ? futures->delta_effective : futures->delta;
     const double gamma = sticky ? futures->gamma_effective : futures->gamma;
-    if (!Finite(delta) || !Finite(gamma)) {
+    if (!Finite(delta, gamma)) {
         out.status = DiscreteHedgeStatus::InvalidInput;
         return;
     }
@@ -277,8 +263,8 @@ void FillDiscreteHedge(DeltaHedgeModel model, const PositionExposure& position, 
         out.hedge_efficiency = 1.0 - std::abs(out.residual_delta_after_hedge) / std::abs(net);
     }
     out.estimated_executable_hedge_cost = std::abs(out.executable_hedge_trade) * cost.cost_per_contract;
-    if (!Finite(out.residual_delta_monetary) || !Finite(out.estimated_ideal_hedge_cost) ||
-        !Finite(out.estimated_executable_hedge_cost)) {
+    if (!Finite(out.residual_delta_monetary, out.estimated_ideal_hedge_cost,
+                out.estimated_executable_hedge_cost)) {
         out.status = DiscreteHedgeStatus::NumericalError;
         out.should_hedge_executable = false;
         out.executable_hedge_trade = 0.0;
@@ -288,8 +274,7 @@ void FillDiscreteHedge(DeltaHedgeModel model, const PositionExposure& position, 
 InitialHedge PlanInitialHedge(double delta_in_futures, double futures_position, const LotRules& rules,
                               double cost_per_contract) {
     InitialHedge plan;
-    if (!Finite(delta_in_futures) || !Finite(futures_position) || !Finite(cost_per_contract) ||
-        cost_per_contract < 0.0 || !(rules.step > 0.0)) {
+    if (!Finite(delta_in_futures, futures_position) || !NonNeg(cost_per_contract) || !(rules.step > 0.0)) {
         plan.status = DiscreteHedgeStatus::InvalidInput;
         return plan;
     }
@@ -300,7 +285,7 @@ InitialHedge PlanInitialHedge(double delta_in_futures, double futures_position, 
     plan.futures_position = futures_position + clip.trade;
     plan.residual_delta = delta_in_futures + plan.futures_position;
     plan.cost = std::abs(plan.trade) * cost_per_contract;
-    if (!Finite(plan.residual_delta) || !Finite(plan.cost)) {
+    if (!Finite(plan.residual_delta, plan.cost)) {
         plan.status = DiscreteHedgeStatus::NumericalError;
         return plan;
     }
@@ -312,7 +297,7 @@ FinalHedge PlanFinalHedge(double futures_position, const LotRules& rules, double
                           bool allow_close_below_min) {
     FinalHedge plan;
     plan.futures_position_after = futures_position;
-    if (!Finite(futures_position) || !Finite(cost_per_contract) || cost_per_contract < 0.0 || !(rules.step > 0.0)) {
+    if (!Finite(futures_position) || !NonNeg(cost_per_contract) || !(rules.step > 0.0)) {
         plan.status = DiscreteHedgeStatus::InvalidInput;
         return plan;
     }
@@ -349,9 +334,8 @@ FinalHedge PlanFinalHedge(double futures_position, const LotRules& rules, double
 BrownianFinal EstimateBrownianFinal(double delta_in_futures, double gamma_in_futures, double forward,
                                     double integrated_variance, double cost_per_contract) {
     BrownianFinal out;
-    if (!Finite(delta_in_futures) || !Finite(gamma_in_futures) || !Finite(forward) || !(forward > 0.0) ||
-        !Finite(integrated_variance) || integrated_variance < 0.0 || !Finite(cost_per_contract) ||
-        cost_per_contract < 0.0) {
+    if (!Finite(delta_in_futures, gamma_in_futures) || !Pos(forward) ||
+        !NonNeg(integrated_variance, cost_per_contract)) {
         return out;
     }
     out.price_move_std = forward * std::sqrt(integrated_variance);
@@ -367,12 +351,8 @@ BrownianFinal EstimateBrownianFinal(double delta_in_futures, double gamma_in_fut
             width * std::sqrt(2.0 / std::numbers::pi) * gaussian + std::abs(mu) * std::erf(z);
     }
     out.estimated_cost = cost_per_contract * out.expected_absolute_position;
-    out.ok = Finite(out.price_move_std) && Finite(out.delta_move_std) && Finite(out.expected_absolute_position) &&
-             Finite(out.estimated_cost);
-    if (!out.ok) {
-        return {};
-    }
-    return out;
+    out.ok = Finite(out.price_move_std, out.delta_move_std, out.expected_absolute_position, out.estimated_cost);
+    return out.ok ? out : BrownianFinal{};
 }
 
 BoundaryBreakEven BreakEvenWithBoundaryCosts(double forward, double position_gamma, double position_theta,
@@ -382,19 +362,17 @@ BoundaryBreakEven BreakEvenWithBoundaryCosts(double forward, double position_gam
                                              double holding_years) {
     BoundaryBreakEven out;
     out.final_cost_is_estimate = true;
-    if (!Finite(forward) || !(forward > 0.0) || !Finite(position_gamma) || !Finite(position_theta) ||
-        !Finite(gamma_in_futures) || !Finite(hedge_unit_cost) || hedge_unit_cost < 0.0 || !Finite(delta_threshold) ||
-        !(delta_threshold > 0.0) || !Finite(option_round_trip_monetary) || option_round_trip_monetary < 0.0 ||
-        !Finite(initial_hedge_cost) || initial_hedge_cost < 0.0 || !Finite(initial_futures_position) ||
-        !Finite(cost_per_contract) || cost_per_contract < 0.0 || !Finite(holding_years) || !(holding_years > 0.0)) {
+    if (!Pos(forward, delta_threshold, holding_years) ||
+        !Finite(position_gamma, position_theta, gamma_in_futures, initial_futures_position) ||
+        !NonNeg(hedge_unit_cost, option_round_trip_monetary, initial_hedge_cost, cost_per_contract)) {
         out.status = DiscreteHedgeStatus::InvalidInput;
         return out;
     }
     out.estimated_final_hedge_cost = std::abs(initial_futures_position) * cost_per_contract;
     out.estimated_boundary_hedge_cost = initial_hedge_cost + out.estimated_final_hedge_cost;
     out.total_fixed_trading_cost = option_round_trip_monetary + out.estimated_boundary_hedge_cost;
+    out.status = DiscreteHedgeStatus::Valid;
     if (!(position_gamma > 0.0) || !(gamma_in_futures > 0.0)) {
-        out.status = DiscreteHedgeStatus::Valid;
         return out;
     }
     const double retention = 1.0 - 2.0 * hedge_unit_cost * gamma_in_futures / delta_threshold;
@@ -404,22 +382,16 @@ BoundaryBreakEven BreakEvenWithBoundaryCosts(double forward, double position_gam
     }
     out.gamma_retention_factor = retention;
     if (!(retention > 0.0)) {
-        out.status = DiscreteHedgeStatus::Valid;
         return out;
     }
     const double inside = 2.0 * (std::abs(position_theta) + out.total_fixed_trading_cost / holding_years) /
                           (position_gamma * retention * forward * forward);
-    if (!(inside > 0.0) || !Finite(inside)) {
-        out.status = DiscreteHedgeStatus::NumericalError;
-        return out;
-    }
     const double rv = std::sqrt(inside);
-    if (!Finite(rv) || !(rv > 0.0)) {
+    if (!Pos(inside, rv)) {
         out.status = DiscreteHedgeStatus::NumericalError;
         return out;
     }
     out.break_even_rv = rv;
-    out.status = DiscreteHedgeStatus::Valid;
     return out;
 }
 

@@ -3,68 +3,58 @@
 #include "book/book.hpp"
 #include "log/log.hpp"
 #include "strategy/gamma_scalping/gamma_score.hpp"
+#include "strategy/gamma_scalping/numeric.hpp"
 #include "strategy/gamma_scalping/portfolio.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
+#include <utility>
 
 namespace te {
 namespace {
 
-constexpr double kQty = 1e-9;
+constexpr double kQty = kFlatQty;
 constexpr std::uint64_t kNs = 1000000000ULL;
-
-[[nodiscard]] bool Finite(double value) noexcept { return std::isfinite(value); }
+constexpr const char* kStateNames[] = {"IDLE", "OPENING", "HEDGING", "ACTIVE", "CLOSING", "ABORTING", "ERROR"};
 
 [[nodiscard]] const char* StateName(OpenState state) noexcept {
-    switch (state) {
-        case OpenState::Idle:
-            return "IDLE";
-        case OpenState::Opening:
-            return "OPENING";
-        case OpenState::Hedging:
-            return "HEDGING";
-        case OpenState::Active:
-            return "ACTIVE";
-        case OpenState::Closing:
-            return "CLOSING";
-        case OpenState::Aborting:
-            return "ABORTING";
-        case OpenState::Error:
-            return "ERROR";
-    }
-    return "ERROR";
+    const auto index = static_cast<std::size_t>(state);
+    return index < std::size(kStateNames) ? kStateNames[index] : "ERROR";
 }
 
 [[nodiscard]] std::uint64_t Age(std::uint64_t now, std::uint64_t then) noexcept {
     return now >= then ? now - then : 0;
 }
 
-void ApplyInventory(double& qty, double& avg, double& realized, double signed_qty, double price, double multiplier) {
-    if (!Finite(signed_qty) || std::abs(signed_qty) < kQty || !(multiplier > 0.0) || !Finite(price)) {
-        return;
-    }
-    if (std::abs(qty) < kQty || qty * signed_qty > 0.0) {
-        const double next = qty + signed_qty;
-        avg = std::abs(next) < kQty ? 0.0 : (avg * qty + price * signed_qty) / next;
-        qty = next;
-        return;
-    }
-    const double close = std::min(std::abs(qty), std::abs(signed_qty));
-    realized += close * (price - avg) * (qty > 0.0 ? 1.0 : -1.0) * multiplier;
-    const double next = qty + signed_qty;
-    if (std::abs(next) < kQty) {
-        qty = 0;
-        avg = 0;
-        return;
-    }
-    if (qty * next < 0.0) {
-        avg = price;
-    }
-    qty = next;
+// A multiplier that is not positive counts as one.
+[[nodiscard]] double Mult(double multiplier) noexcept { return multiplier > 0.0 ? multiplier : 1.0; }
+
+// Both sides are quoted and the book is not crossed.
+[[nodiscard]] bool TwoSided(double bid, double ask) noexcept { return bid > 0.0 && ask > bid; }
+
+// A futures order is working.
+[[nodiscard]] bool HedgeWorking(const auto& live) {
+    return std::ranges::any_of(live, [](const auto& order) { return !order.option; });
+}
+
+// No futures and no options are held.
+[[nodiscard]] bool Flat(double future, const auto& legs) {
+    return std::abs(future) <= kQty && std::ranges::all_of(legs, [](const auto& leg) { return leg.actual <= kQty; });
+}
+
+[[nodiscard]] OpenCommand CancelOf(const auto& order) {
+    OpenCommand cancel;
+    cancel.cancel = true;
+    cancel.client_order_id = order.id;
+    cancel.instrument_id = order.instrument_id;
+    cancel.option = order.option;
+    cancel.sign = order.sign;
+    cancel.qty = order.leaves;
+    return cancel;
 }
 
 }  // namespace
@@ -107,13 +97,8 @@ EntryBlock OpenBook::Gate(const OpenIntent& intent, std::uint64_t time_ns) const
     if (state_ != OpenState::Idle) {
         return EntryBlock::NotIdle;
     }
-    if (std::abs(actual_future_) > kQty) {
+    if (!Flat(actual_future_, legs_)) {
         return EntryBlock::PositionExists;
-    }
-    for (const Leg& leg : legs_) {
-        if (leg.actual > kQty) {
-            return EntryBlock::PositionExists;
-        }
     }
     if (!live_.empty()) {
         return EntryBlock::PendingExists;
@@ -146,19 +131,12 @@ EntryBlock OpenBook::Gate(const OpenIntent& intent, std::uint64_t time_ns) const
 }
 
 bool OpenBook::TimedOut(std::uint64_t time_ns) const noexcept {
-    if (!started_ || time_ns < started_ns_) {
-        return false;
-    }
-    return time_ns - started_ns_ > static_cast<std::uint64_t>(config_.open_timeout_s * kNs);
+    return started_ && time_ns >= started_ns_ &&
+           time_ns - started_ns_ > static_cast<std::uint64_t>(config_.open_timeout_s * kNs);
 }
 
 OpenBook::Leg* OpenBook::Find(int instrument_id) {
-    for (Leg& leg : legs_) {
-        if (leg.spec.instrument_id == instrument_id) {
-            return &leg;
-        }
-    }
-    return nullptr;
+    return const_cast<Leg*>(std::as_const(*this).Find(instrument_id));
 }
 
 const OpenBook::Leg* OpenBook::Find(int instrument_id) const {
@@ -224,14 +202,7 @@ void OpenBook::BeginAbort(AbortCause cause, std::uint64_t time_ns, OpenStep& ste
         return;
     }
     for (const Live& order : live_) {
-        OpenCommand cancel;
-        cancel.cancel = true;
-        cancel.client_order_id = order.id;
-        cancel.instrument_id = order.instrument_id;
-        cancel.option = order.option;
-        cancel.sign = order.sign;
-        cancel.qty = order.leaves;
-        step.orders.push_back(cancel);
+        step.orders.push_back(CancelOf(order));
         LOG_INFO("open cancel id={}", order.id);
     }
 }
@@ -246,17 +217,12 @@ void OpenBook::EmitOptions(OpenStep& step) {
         if (projected + kQty >= leg.spec.target_qty) {
             continue;
         }
-        bool working = false;
-        for (const Live& order : live_) {
-            if (order.option && order.instrument_id == leg.spec.instrument_id) {
-                working = true;
-            }
-        }
-        if (working) {
+        if (std::ranges::any_of(live_, [&](const Live& order) {
+                return order.option && order.instrument_id == leg.spec.instrument_id;
+            })) {
             continue;
         }
-        const double need = leg.spec.target_qty - projected;
-        const auto qty = static_cast<std::uint64_t>(std::llround(need));
+        const auto qty = static_cast<std::uint64_t>(std::llround(leg.spec.target_qty - projected));
         if (qty == 0 || leg.spec.ask_qty + kQty < static_cast<double>(qty)) {
             continue;
         }
@@ -266,20 +232,12 @@ void OpenBook::EmitOptions(OpenStep& step) {
 }
 
 void OpenBook::EmitHedge(OpenStep& step) {
-    if (state_ != OpenState::Opening && state_ != OpenState::Hedging && state_ != OpenState::Aborting) {
+    if ((state_ != OpenState::Opening && state_ != OpenState::Hedging && state_ != OpenState::Aborting) ||
+        !quotes_ok_ || !TwoSided(future_bid_, future_ask_) || HedgeWorking(live_)) {
         return;
     }
-    if (!quotes_ok_ || !(future_bid_ > 0.0) || !(future_ask_ > future_bid_)) {
-        return;
-    }
-    for (const Live& order : live_) {
-        if (!order.option) {
-            return;
-        }
-    }
-    const double actual = actual_net_delta();
     const double limit = state_ == OpenState::Hedging ? config_.active_delta_limit : config_.opening_delta_limit;
-    if (state_ != OpenState::Aborting && std::abs(actual) <= limit) {
+    if (state_ != OpenState::Aborting && std::abs(actual_net_delta()) <= limit) {
         return;
     }
     const HedgeClip clip = RoundFuturesHedge(projected_net_delta(), config_.lot);
@@ -291,8 +249,7 @@ void OpenBook::EmitHedge(OpenStep& step) {
     if (qty == 0) {
         return;
     }
-    const double price = sign > 0 ? future_ask_ : future_bid_;
-    step.orders.push_back(MakeOrder(-1, false, sign, qty, price, "future"));
+    step.orders.push_back(MakeOrder(-1, false, sign, qty, sign > 0 ? future_ask_ : future_bid_, "future"));
 }
 
 void OpenBook::EmitLiquidation(OpenStep& step) {
@@ -300,8 +257,7 @@ void OpenBook::EmitLiquidation(OpenStep& step) {
         return;
     }
     for (const Leg& leg : legs_) {
-        const double pending_sell = Pending(leg.spec.instrument_id, -1);
-        const double covered = pending_sell;
+        const double covered = Pending(leg.spec.instrument_id, -1);
         if (leg.actual <= covered + kQty) {
             continue;
         }
@@ -342,11 +298,7 @@ void OpenBook::ConsiderState(std::uint64_t time_ns, OpenStep& step) {
     if (state_ == OpenState::Aborting) {
         EmitLiquidation(step);
         EmitHedge(step);
-        bool flat = std::abs(actual_future_) <= kQty;
-        for (const Leg& leg : legs_) {
-            flat = flat && leg.actual <= kQty;
-        }
-        if (flat && live_.empty()) {
+        if (Flat(actual_future_, legs_) && live_.empty()) {
             if (opened_) {
                 FinishTrade(time_ns);
             }
@@ -355,33 +307,28 @@ void OpenBook::ConsiderState(std::uint64_t time_ns, OpenStep& step) {
         }
         return;
     }
-    bool options_done = true;
-    for (const Leg& leg : legs_) {
-        const double projected = leg.actual + Pending(leg.spec.instrument_id, 1);
-        if (leg.actual + kQty < leg.spec.target_qty || projected + kQty < leg.spec.target_qty) {
-            options_done = false;
-        }
-    }
-    bool any_live = !live_.empty();
+    // Opening or Hedging from here on.
+    const bool options_done = std::ranges::none_of(legs_, [&](const Leg& leg) {
+        return leg.actual + kQty < leg.spec.target_qty ||
+               leg.actual + Pending(leg.spec.instrument_id, 1) + kQty < leg.spec.target_qty;
+    });
+    const auto settled = [&] {
+        return live_.empty() && std::abs(actual_net_delta()) <= config_.active_delta_limit;
+    };
+    const auto activate = [&] {
+        opened_at_ns_ = time_ns;
+        opened_ = true;
+        SetState(OpenState::Active);
+    };
     if (state_ == OpenState::Opening && options_done) {
-        if (!any_live && std::abs(actual_net_delta()) <= config_.active_delta_limit) {
-            opened_at_ns_ = time_ns;
-            opened_ = true;
-            SetState(OpenState::Active);
-            return;
+        if (settled()) {
+            return activate();
         }
         SetState(OpenState::Hedging);
     }
-    if (state_ == OpenState::Opening) {
-        EmitHedge(step);
-    }
-    if (state_ == OpenState::Hedging) {
-        EmitHedge(step);
-        if (live_.empty() && std::abs(actual_net_delta()) <= config_.active_delta_limit) {
-            opened_at_ns_ = time_ns;
-            opened_ = true;
-            SetState(OpenState::Active);
-        }
+    EmitHedge(step);
+    if (state_ == OpenState::Hedging && settled()) {
+        activate();
     }
 }
 
@@ -518,42 +465,38 @@ OpenStep OpenBook::OnReport(const OpenReport& report) {
         LOG_INFO("open ignore report id={} while idle", report.order_id);
         return step;
     }
-    Live* order = nullptr;
-    for (Live& live : live_) {
-        if (live.id == report.order_id) {
-            order = &live;
-        }
-    }
-    if (order == nullptr) {
+    const auto found = std::ranges::find(live_, report.order_id, &Live::id);
+    if (found == live_.end()) {
         LOG_INFO("open ignore unknown id={}", report.order_id);
-        step.state = state_;
         return step;
     }
+    Live* order = &*found;
     const std::uint64_t key = report.exec_key != 0
                                   ? report.exec_key
                                   : (static_cast<std::uint64_t>(report.kind) << 56) ^ (report.qty << 24) ^ report.leaves;
     if (std::find(order->seen.begin(), order->seen.end(), key) != order->seen.end()) {
         LOG_INFO("open duplicate id={} key={}", report.order_id, key);
+        return step;
+    }
+    const bool fill = report.kind == OpenReportKind::Fill;
+    if (fill && (report.qty == 0 || report.qty > order->leaves)) {
+        LOG_INFO("open bad fill id={} qty={} leaves={}", report.order_id, report.qty, order->leaves);
+        SetState(OpenState::Error);
         step.state = state_;
         return step;
     }
-    if (report.kind == OpenReportKind::Fill) {
-        if (report.qty == 0 || report.qty > order->leaves) {
-            LOG_INFO("open bad fill id={} qty={} leaves={}", report.order_id, report.qty, order->leaves);
-            SetState(OpenState::Error);
-            step.state = state_;
-            return step;
-        }
-        order->seen.push_back(key);
+    order->seen.push_back(key);
+    const std::uint64_t time_ns = report.time_ns == 0 ? started_ns_ : report.time_ns;
+    if (fill) {
         order->filled += report.qty;
         order->leaves = report.leaves <= order->leaves - report.qty ? report.leaves : order->leaves - report.qty;
-        Accrue(report.time_ns == 0 ? started_ns_ : report.time_ns, NetPnl());
         const double before_net = NetPnl();
+        Accrue(time_ns, before_net);
         const double signed_qty = static_cast<double>(order->sign) * static_cast<double>(report.qty);
         if (order->option) {
             if (Leg* leg = Find(order->instrument_id)) {
-                const double mult = leg->spec.multiplier > 0.0 ? leg->spec.multiplier : 1.0;
-                ApplyInventory(leg->actual, leg->avg, leg->realized, signed_qty, report.price, mult);
+                ApplyInventory(leg->actual, leg->avg, leg->realized, signed_qty, report.price,
+                               Mult(leg->spec.multiplier));
                 if (leg->actual < -kQty) {
                     SetState(OpenState::Error);
                     step.state = state_;
@@ -562,48 +505,34 @@ OpenStep OpenBook::OnReport(const OpenReport& report) {
                 leg->fees += report.fee;
             }
         } else {
-            const double mult = config_.futures_multiplier > 0.0 ? config_.futures_multiplier : 1.0;
-            ApplyInventory(actual_future_, future_avg_, future_realized_, signed_qty, report.price, mult);
+            ApplyInventory(actual_future_, future_avg_, future_realized_, signed_qty, report.price,
+                           Mult(config_.futures_multiplier));
             hedge_count_ += 1;
             hedge_turnover_ += static_cast<double>(report.qty);
         }
         total_fees_ += report.fee;
         parts_.costs += report.fee;
-        parts_.unexplained += (NetPnl() - before_net) + report.fee;
         last_net_ = NetPnl();
-        if (have_mark_) {
-            last_mark_ns_ = report.time_ns == 0 ? last_mark_ns_ : report.time_ns;
+        parts_.unexplained += (last_net_ - before_net) + report.fee;
+        if (have_mark_ && report.time_ns != 0) {
+            last_mark_ns_ = report.time_ns;
         }
-        OpenFill done;
-        done.order_id = report.order_id;
-        done.instrument_id = order->instrument_id;
-        done.qty = static_cast<double>(report.qty);
-        done.price = report.price;
-        done.fee = report.fee;
-        done.time_ns = report.time_ns;
-        done.sign = order->sign;
-        done.option = order->option;
-        fills_.push_back(done);
-        NoteMark(report.time_ns == 0 ? started_ns_ : report.time_ns);
+        fills_.push_back(OpenFill{report.order_id, order->instrument_id, static_cast<double>(report.qty), report.price,
+                                  report.fee, report.time_ns, order->sign, order->option});
+        NoteMark(time_ns);
         LOG_INFO("open fill id={} qty={} leaves={} px={} fee={}", report.order_id, report.qty, order->leaves,
                  report.price, report.fee);
-        if (order->leaves == 0) {
-            live_.erase(std::remove_if(live_.begin(), live_.end(),
-                                       [&](const Live& live) { return live.id == report.order_id; }),
-                        live_.end());
-        }
     } else {
-        order->seen.push_back(key);
         LOG_INFO("open terminal id={} kind={}", report.order_id, static_cast<int>(report.kind));
-        live_.erase(std::remove_if(live_.begin(), live_.end(),
-                                   [&](const Live& live) { return live.id == report.order_id; }),
-                    live_.end());
+    }
+    if (!fill || order->leaves == 0) {
+        std::erase_if(live_, [&](const Live& live) { return live.id == report.order_id; });
     }
     if (state_ == OpenState::Opening) {
         EmitOptions(step);
     }
     UpdatePnl();
-    ConsiderState(report.time_ns == 0 ? started_ns_ : report.time_ns, step);
+    ConsiderState(time_ns, step);
     step.state = state_;
     step.abort = abort_;
     step.close = close_reason_;
@@ -612,21 +541,19 @@ OpenStep OpenBook::OnReport(const OpenReport& report) {
 
 BookPnl OpenBook::pnl() const {
     BookPnl out;
-    const double fut_mult = config_.futures_multiplier > 0.0 ? config_.futures_multiplier : 1.0;
-    const double fut_mid = future_bid_ > 0.0 && future_ask_ > future_bid_ ? 0.5 * (future_bid_ + future_ask_) : 0.0;
     for (const Leg& leg : legs_) {
         out.realized_option += leg.realized;
-        const double mult = leg.spec.multiplier > 0.0 ? leg.spec.multiplier : 1.0;
-        const double mid = leg.spec.bid_price > 0.0 && leg.spec.ask_price > leg.spec.bid_price
+        const double mid = TwoSided(leg.spec.bid_price, leg.spec.ask_price)
                                ? 0.5 * (leg.spec.bid_price + leg.spec.ask_price)
                                : leg.spec.bid_price;
         if (leg.actual > kQty && mid > 0.0) {
-            out.unrealized_option += leg.actual * (mid - leg.avg) * mult;
+            out.unrealized_option += leg.actual * (mid - leg.avg) * Mult(leg.spec.multiplier);
         }
     }
     out.realized_futures = future_realized_;
-    if (std::abs(actual_future_) > kQty && fut_mid > 0.0) {
-        out.unrealized_futures = actual_future_ * (fut_mid - future_avg_) * fut_mult;
+    if (std::abs(actual_future_) > kQty && TwoSided(future_bid_, future_ask_)) {
+        out.unrealized_futures =
+            actual_future_ * (0.5 * (future_bid_ + future_ask_) - future_avg_) * Mult(config_.futures_multiplier);
     }
     out.fees = total_fees_;
     out.net = out.realized_option + out.unrealized_option + out.realized_futures + out.unrealized_futures - out.fees;
@@ -640,25 +567,20 @@ BookPnl OpenBook::pnl() const {
 double OpenBook::NetPnl() const { return pnl().net; }
 
 double OpenBook::LiquidationPnl() const {
-    const double fut_mult = config_.futures_multiplier > 0.0 ? config_.futures_multiplier : 1.0;
     double value = future_realized_;
     double close_qty = std::abs(actual_future_);
-    if (actual_future_ > kQty && future_bid_ > 0.0) {
-        value += actual_future_ * (future_bid_ - future_avg_) * fut_mult;
-    } else if (actual_future_ < -kQty && future_ask_ > 0.0) {
-        value += actual_future_ * (future_ask_ - future_avg_) * fut_mult;
+    const double exit_price = actual_future_ > 0.0 ? future_bid_ : future_ask_;
+    if (std::abs(actual_future_) > kQty && exit_price > 0.0) {
+        value += actual_future_ * (exit_price - future_avg_) * Mult(config_.futures_multiplier);
     }
     for (const Leg& leg : legs_) {
         value += leg.realized;
-        const double mult = leg.spec.multiplier > 0.0 ? leg.spec.multiplier : 1.0;
         if (leg.actual > kQty && leg.spec.bid_price > 0.0) {
-            value += leg.actual * (leg.spec.bid_price - leg.avg) * mult;
+            value += leg.actual * (leg.spec.bid_price - leg.avg) * Mult(leg.spec.multiplier);
             close_qty += leg.actual;
         }
     }
-    value -= total_fees_;
-    value -= close_qty * config_.close_fee_per_contract;
-    return value;
+    return value - total_fees_ - close_qty * config_.close_fee_per_contract;
 }
 
 double OpenBook::Threshold() const {
@@ -668,19 +590,18 @@ double OpenBook::Threshold() const {
     FuturesBook book;
     book.bid = future_bid_;
     book.ask = future_ask_;
-    book.multiplier = config_.futures_multiplier > 0.0 ? config_.futures_multiplier : 1.0;
+    book.multiplier = Mult(config_.futures_multiplier);
     book.fee_per_contract = config_.futures_fee_per_contract;
     book.slippage = config_.futures_slippage;
     const std::optional<FuturesTradeCost> cost = MakeFuturesTradeCost(book);
     if (!cost) {
         return 0;
     }
-    const double unit = cost->unit_cost;
     double gamma = 0;
     for (const Leg& leg : legs_) {
         gamma += leg.actual * leg.spec.gamma_in_futures;
     }
-    double raw = RawPortfolioDeltaThreshold(gamma, unit, config_.threshold_multiplier);
+    double raw = RawPortfolioDeltaThreshold(gamma, cost->unit_cost, config_.threshold_multiplier);
     if (!Finite(raw)) {
         return 0;
     }
@@ -698,12 +619,8 @@ double OpenBook::Threshold() const {
 
 void OpenBook::UpdatePnl() {
     const double net = NetPnl();
-    if (net > peak_pnl_) {
-        peak_pnl_ = net;
-    }
-    if (peak_pnl_ - net > max_drawdown_) {
-        max_drawdown_ = peak_pnl_ - net;
-    }
+    peak_pnl_ = std::max(peak_pnl_, net);
+    max_drawdown_ = std::max(max_drawdown_, peak_pnl_ - net);
 }
 
 void OpenBook::Accrue(std::uint64_t time_ns, double marked_net) {
@@ -721,7 +638,7 @@ void OpenBook::Accrue(std::uint64_t time_ns, double marked_net) {
     if (time_ns < last_mark_ns_) {
         return;
     }
-    const double fut_mult = config_.futures_multiplier > 0.0 ? config_.futures_multiplier : 1.0;
+    const double fut_mult = Mult(config_.futures_multiplier);
     const double d_f = seen_forward_ - last_forward_;
     const double d_iv = seen_iv_ - last_iv_;
     const double dt = static_cast<double>(time_ns - last_mark_ns_) / (kSecondsPerYear * 1e9);
@@ -798,18 +715,10 @@ void OpenBook::BeginClose(CloseReason reason, std::uint64_t time_ns, OpenStep& s
         return;
     }
     for (const Live& order : live_) {
-        if (!order.option || order.sign < 0) {
-            continue;
+        if (order.option && order.sign >= 0) {
+            step.orders.push_back(CancelOf(order));
+            LOG_INFO("open cancel buy id={}", order.id);
         }
-        OpenCommand cancel;
-        cancel.cancel = true;
-        cancel.client_order_id = order.id;
-        cancel.instrument_id = order.instrument_id;
-        cancel.option = true;
-        cancel.sign = order.sign;
-        cancel.qty = order.leaves;
-        step.orders.push_back(cancel);
-        LOG_INFO("open cancel buy id={}", order.id);
     }
 }
 
@@ -854,6 +763,7 @@ void OpenBook::WriteFillDump() const {
     }
     const bool as_file = config_.fill_dump.ends_with(".tsv") || config_.fill_dump.ends_with(".txt") ||
                          config_.fill_dump.ends_with(".csv");
+    const std::string mode = config_.run_mode.empty() ? "book" : config_.run_mode;
     std::string trades_path = config_.fill_dump;
     std::string summary_path;
     if (!as_file) {
@@ -862,7 +772,6 @@ void OpenBook::WriteFillDump() const {
         if (error) {
             return;
         }
-        const std::string mode = config_.run_mode.empty() ? "book" : config_.run_mode;
         trades_path = config_.fill_dump + "/trades_" + mode + ".tsv";
         summary_path = config_.fill_dump + "/summary_" + mode + ".txt";
     }
@@ -871,7 +780,7 @@ void OpenBook::WriteFillDump() const {
         return;
     }
     out.precision(std::numeric_limits<double>::max_digits10);
-    out << "mode\t" << (config_.run_mode.empty() ? "book" : config_.run_mode) << "\n";
+    out << "mode\t" << mode << "\n";
     out << "kind\ttime_ns\tinstrument\tsign\tqty\tprice\tfee\trealized\tnet\n";
     for (const PnlMark& mark : marks_) {
         out << "mark\t" << mark.time_ns << "\t0\t0\t0\t0\t0\t" << mark.realized << "\t" << mark.net << "\n";
@@ -909,7 +818,7 @@ void OpenBook::WriteFillDump() const {
     if (!summary) {
         return;
     }
-    summary << "mode " << (config_.run_mode.empty() ? "book" : config_.run_mode) << "\n";
+    summary << "mode " << mode << "\n";
     summary << "fills " << fills_.size() << "\n";
     summary << "realized_pnl " << (now.realized_option + now.realized_futures - now.fees) << "\n";
     summary << "net " << now.net << "\n";
@@ -921,37 +830,23 @@ void OpenBook::WriteFillDump() const {
 }
 
 void OpenBook::EmitDynamicHedge(OpenStep& step, bool flatten) {
-    if (!flatten && !(config_.threshold_multiplier >= 1.0)) {
-        return;
-    }
-    if (!quotes_ok_ || !(future_bid_ > 0.0) || !(future_ask_ > future_bid_)) {
+    if ((!flatten && !(config_.threshold_multiplier >= 1.0)) || !quotes_ok_ || !TwoSided(future_bid_, future_ask_)) {
         return;
     }
     const double actual = actual_net_delta();
     if (config_.cancel_supported && std::abs(actual) > config_.critical_delta_limit) {
+        // The first futures order that pushes the delta the wrong way.
         for (const Live& order : live_) {
-            if (order.option) {
-                continue;
+            if (!order.option && !((actual > 0.0 && order.sign < 0) || (actual < 0.0 && order.sign > 0))) {
+                step.orders.push_back(CancelOf(order));
+                step.orders.back().sign = 0;
+                LOG_INFO("open rehedge cancel id={} actual={}", order.id, actual);
+                return;
             }
-            const bool helps = (actual > 0.0 && order.sign < 0) || (actual < 0.0 && order.sign > 0);
-            if (helps) {
-                continue;
-            }
-            OpenCommand cancel;
-            cancel.cancel = true;
-            cancel.client_order_id = order.id;
-            cancel.instrument_id = order.instrument_id;
-            cancel.option = false;
-            cancel.qty = order.leaves;
-            step.orders.push_back(cancel);
-            LOG_INFO("open rehedge cancel id={} actual={}", order.id, actual);
-            return;
         }
     }
-    for (const Live& order : live_) {
-        if (!order.option) {
-            return;
-        }
+    if (HedgeWorking(live_)) {
+        return;
     }
     const double projected = projected_net_delta();
     const double threshold = flatten ? 0.0 : Threshold();
@@ -975,13 +870,7 @@ void OpenBook::EmitDynamicHedge(OpenStep& step, bool flatten) {
 void OpenBook::Manage(std::uint64_t time_ns, OpenStep& step) {
     Accrue(time_ns, NetPnl());
     UpdatePnl();
-    if (!quotes_ok_) {
-        if (stale_since_ns_ == 0) {
-            stale_since_ns_ = time_ns;
-        }
-    } else {
-        stale_since_ns_ = 0;
-    }
+    stale_since_ns_ = quotes_ok_ ? 0 : stale_since_ns_ == 0 ? time_ns : stale_since_ns_;
     if (state_ == OpenState::Active) {
         const double stale_s = stale_since_ns_ == 0 || time_ns < stale_since_ns_
                                    ? 0.0
@@ -1019,16 +908,8 @@ void OpenBook::Manage(std::uint64_t time_ns, OpenStep& step) {
     }
     if (state_ == OpenState::Closing) {
         EmitLiquidation(step);
-        bool options_open = false;
-        for (const Leg& leg : legs_) {
-            options_open = options_open || leg.actual > kQty;
-        }
-        EmitDynamicHedge(step, !options_open);
-        bool flat = std::abs(actual_future_) <= kQty;
-        for (const Leg& leg : legs_) {
-            flat = flat && leg.actual <= kQty;
-        }
-        if (flat && live_.empty()) {
+        EmitDynamicHedge(step, std::ranges::none_of(legs_, [](const Leg& leg) { return leg.actual > kQty; }));
+        if (Flat(actual_future_, legs_) && live_.empty()) {
             FinishTrade(time_ns);
             legs_.clear();
             SetState(OpenState::Idle);
@@ -1048,9 +929,7 @@ OpenStep OpenBook::OnVenueTrade(const transport::BusTrade& trade, std::uint64_t 
     report.leaves = trade.leaves;
     report.fee = fee;
     report.time_ns = time_ns;
-    if (const std::optional<double> price = PriceToDouble(trade.price, tick_size)) {
-        report.price = *price;
-    }
+    report.price = PriceToDouble(trade.price, tick_size).value_or(report.price);
     if (trade.exec_type != transport::BusExecType::Fill && trade.exec_type != transport::BusExecType::Cancel) {
         OpenStep step;
         step.state = state_;
