@@ -1,0 +1,26 @@
+# Июньские контракты FCEU/EUCO. Кандидат для исторических прогонов.
+uds_path = "/tmp/cmf-population.sock"
+population_id = "june-n20-band12"
+fut_dataset = "/home/alexander/Projects/backtest-engine/data-xeur/june/fut"
+opt_dataset = "/home/alexander/Projects/backtest-engine/data-xeur/june/opt"
+class_code = "XEUR"
+sec_code = "FCEU"
+tick_size = "0.0001"
+md_lag_ns = 60000000
+delta_ns = 30000000
+step_ns = 100000000
+impact_lambda = "1e-15"
+
+[strategy]
+mode = "train"
+edge_in = 0.01
+edge_out = 0.003
+qty = 20
+position_limit = 20
+hedge_band = 12
+rv_bars = 15
+q = 0.001
+
+[strategy.dump]
+dir = "dump"
+batch_trades = 20
