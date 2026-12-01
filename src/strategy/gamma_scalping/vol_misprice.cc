@@ -404,7 +404,8 @@ void ApplyGap(VolMisprice& strategy, Target& target, double gap) {
 // Fixed hedge_band in fixed spread mode, or a dynamic gamma band.
 // The gamma band is how many futures of error equal hedge_multiple round trips.
 // Rounding to a whole future cannot express less than half a contract.
-double HedgeBand(VolMisprice& strategy, double gamma, Position position, double tick, double cost_ticks) {
+double HedgeBand(VolMisprice& strategy, double gamma, Position position, double tick, double cost_ticks,
+                 double option_delta) {
     if (strategy.UsesFixedHedgeBand()) {
         strategy.live_hedge_band = strategy.hedge_band;
         return strategy.hedge_band;
@@ -414,10 +415,12 @@ double HedgeBand(VolMisprice& strategy, double gamma, Position position, double 
     if (contracts > 0.0 && gamma > 0.0 && tick > 0.0 && cost_ticks > 0.0 &&
         strategy.hedge_multiple > 0.0) {
         band = strategy.hedge_multiple * cost_ticks * contracts * gamma * tick;
-        if (band < 0.5) {
-            band = 0.5;
-        }
     }
+    if (strategy.hedge_max_residual_pct) {
+        const double cap = std::abs(option_delta) * (*strategy.hedge_max_residual_pct / 100.0);
+        band = std::min(band, cap);
+    }
+    band = std::max(0.5, band);
     strategy.live_hedge_band = band;
     return band;
 }
@@ -434,9 +437,10 @@ void Hedge(VolMisprice& strategy, Target& target, Position position, double forw
         .discount = strategy.discount,
     };
     const Black76Greeks greeks = PriceGreeks(strategy.right, spec);
-    const double net = position.option * greeks.delta + position.future;
-    if (std::abs(net) > HedgeBand(strategy, greeks.gamma, position, tick, cost_ticks)) {
-        target.future = -position.option * greeks.delta;
+    const double option_delta = position.option * greeks.delta;
+    const double net = option_delta + position.future;
+    if (std::abs(net) > HedgeBand(strategy, greeks.gamma, position, tick, cost_ticks, option_delta)) {
+        target.future = -option_delta;
     }
 }
 

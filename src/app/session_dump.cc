@@ -141,6 +141,9 @@ void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const Vo
         double cash = 0;
     };
     std::vector<std::pair<std::string, Lot>> lots;
+    double long_premium = 0;
+    double peak_long_premium = 0;
+    bool short_option_opened = false;
     double first = 0;
     double last = 0;
     for (std::size_t i = 0; i < slot.fills.size(); ++i) {
@@ -163,6 +166,13 @@ void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const Vo
         const double qty = static_cast<double>(fill.sign) * static_cast<double>(fill.qty);
         lot->cash -= qty * fill.price;
         const double pos = lot->pos;
+        if (fill.right != 0) {
+            const double closed_long = std::min(std::max(pos, 0.0), std::max(-qty, 0.0));
+            const double opened_long = std::max(qty + std::min(pos, 0.0), 0.0);
+            long_premium += opened_long * fill.price - closed_long * lot->avg;
+            peak_long_premium = std::max(peak_long_premium, long_premium);
+            short_option_opened |= pos + qty < 0.0;
+        }
         if (pos == 0.0 || (pos > 0.0) == (qty > 0.0)) {
             const double next = pos + qty;
             lot->avg = next == 0.0 ? 0.0 : (lot->avg * pos + fill.price * qty) / next;
@@ -214,6 +224,12 @@ void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const Vo
     } else {
         out << "pnl -\n";
         out << "note open_unmarked\n";
+    }
+    out << "peak_long_option_premium_quote " << peak_long_premium << "\n";
+    if (marked && peak_long_premium > 0.0 && !short_option_opened) {
+        out << "pnl_pct_on_peak_long_option_premium_quote " << 100.0 * pnl / peak_long_premium << "\n";
+    } else {
+        out << "pnl_pct_on_peak_long_option_premium_quote -\n";
     }
     int open_positions = 0;
     for (const auto& item : lots) {
@@ -270,11 +286,15 @@ void SessionDump::WriteConfig(std::uint32_t slot_id) const {
     out << "hedge_spread_window_days = " << cfg_.hedge_spread_window_days << "\n";
     out << "hedge_cost_ticks = " << cfg_.hedge_cost_ticks << "\n";
     out << "hedge_multiple = " << cfg_.hedge_multiple << "\n";
+    if (cfg_.hedge_max_residual_pct) {
+        out << "hedge_max_residual_pct = " << *cfg_.hedge_max_residual_pct << "\n";
+    }
     out << "rv_bars = " << cfg_.rv_bars << "\n";
     out << "q = " << cfg_.strategy_q << "\n";
     out << "\n[strategy.dump]\n";
     out << "dir = \"" << (cfg_.dump_dir.empty() ? "dump" : cfg_.dump_dir) << "\"\n";
     out << "batch_trades = " << cfg_.dump_batch_trades << "\n";
+
 }
 
 void SessionDump::WriteModel(std::uint32_t slot_id, const VolMisprice& strategy) const {

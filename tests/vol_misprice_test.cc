@@ -231,6 +231,14 @@ void TestZeroBandFollowsGamma() {
     late.future += strategy.live_hedge_band + 1;
     const te::Target again = strategy.OnTick(market, late);
     CHECK(std::abs(again.future - late.future) > 1);
+
+    strategy.hedge_max_residual_pct = 1.0;
+    (void)strategy.OnTick(market, late);
+    CHECK(Near(strategy.live_hedge_band, std::max(0.5, std::abs(delta)), 1e-6));
+
+    strategy.hedge_max_residual_pct = 0.1;
+    (void)strategy.OnTick(market, late);
+    CHECK(strategy.live_hedge_band == 0.5);
 }
 
 void TestHedgeSpreadModes() {

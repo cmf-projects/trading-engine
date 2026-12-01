@@ -520,6 +520,7 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     strategy.hedge_band = cfg.hedge_band;
     strategy.hedge_cost_ticks = cfg.hedge_cost_ticks;
     strategy.hedge_multiple = cfg.hedge_multiple;
+    strategy.hedge_max_residual_pct = cfg.hedge_max_residual_pct;
     strategy.hedge_spread_window_days = cfg.hedge_spread_window_days;
     if (cfg.hedge_spread_mode == "current") {
         strategy.hedge_spread_mode = HedgeSpreadMode::Current;

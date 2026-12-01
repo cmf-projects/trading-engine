@@ -48,6 +48,7 @@ void TestReadsBothKeys() {
     CHECK(cfg.population_id == "te-1");
     CHECK(cfg.hedge_spread_mode == "fixed");
     CHECK(cfg.hedge_spread_window_days == 7);
+    CHECK(!cfg.hedge_max_residual_pct);
     ::unlink(path.c_str());
 }
 
@@ -55,15 +56,20 @@ void TestHedgeSpreadMode() {
     const std::string base = "uds_path = \"/tmp/x.sock\"\npopulation_id = \"te-1\"\n[strategy]\n";
     for (const char* mode : {"current", "median", "p90"}) {
         const std::string path = WriteTemp(base + "hedge_spread_mode = \"" + mode + "\"\n"
-                                               "hedge_spread_window_days = 3\n");
+                                               "hedge_spread_window_days = 3\n"
+                                               "hedge_max_residual_pct = 1.5\n");
         const te::Config cfg = te::LoadConfig(path);
         CHECK(cfg.hedge_spread_mode == mode);
         CHECK(cfg.hedge_spread_window_days == 3);
+        CHECK(cfg.hedge_max_residual_pct == 1.5);
         ::unlink(path.c_str());
     }
     ExpectThrow(base + "hedge_spread_mode = \"typo\"\n", "hedge_spread_mode");
     ExpectThrow(base + "hedge_spread_window_days = 0\n", "hedge_spread_window_days");
     ExpectThrow(base + "hedge_spread_window_days = 1.5\n", "hedge_spread_window_days");
+    ExpectThrow(base + "hedge_max_residual_pct = -1\n", "hedge_max_residual_pct");
+    ExpectThrow(base + "hedge_max_residual_pct = 101\n", "hedge_max_residual_pct");
+    ExpectThrow(base + "hedge_max_residual_pct = nan\n", "hedge_max_residual_pct");
 }
 
 void TestMissingFile() {

@@ -137,6 +137,14 @@ Config LoadConfig(const std::string& path) {
             cfg.hedge_spread_window_days = static_cast<std::uint32_t>(days->get());
         }
         number("hedge_multiple", cfg.hedge_multiple);
+        if (strategy->contains("hedge_max_residual_pct")) {
+            double pct = -1.0;
+            number("hedge_max_residual_pct", pct);
+            if (!(pct >= 0.0 && pct <= 100.0)) {
+                throw std::runtime_error("toml: hedge_max_residual_pct must be a number in [0, 100]");
+            }
+            cfg.hedge_max_residual_pct = pct;
+        }
         number("q", cfg.strategy_q);
         integer("qty", cfg.qty);
         integer("position_limit", cfg.position_limit);
@@ -148,6 +156,7 @@ Config LoadConfig(const std::string& path) {
             if (const auto batch = (*dump)["batch_trades"].value<std::int64_t>()) {
                 cfg.dump_batch_trades = static_cast<int>(*batch);
             }
+
         }
     }
     return cfg;

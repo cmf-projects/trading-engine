@@ -50,7 +50,7 @@ CONFIG=options/engine-june.toml ./build/listen
 5. Заявки — IOC в касание. Свои филы пишет дамп.
 6. В конце дампа вызывает `SessionDump::Finish`.
 
-Ключи `[strategy]`, которые `listen` читает и ставит на `VolMisprice`: `mode`, `edge_in`, `edge_out`, `qty`, `position_limit`, `hedge_band`, `hedge_cost_ticks`, `hedge_spread_mode`, `hedge_spread_window_days`, `hedge_multiple`, `rv_bars`, `q`, `[strategy.dump] dir` и `batch_trades`. Остальные ключи `[strategy]` в файле на этот прогон не действуют. `mode` попадает в имя файла сделок и в шапку, коэффициенты на тике не подбирает.
+Ключи `[strategy]`, которые `listen` читает и ставит на `VolMisprice`: `mode`, `edge_in`, `edge_out`, `qty`, `position_limit`, `hedge_band`, `hedge_cost_ticks`, `hedge_spread_mode`, `hedge_spread_window_days`, `hedge_multiple`, `hedge_max_residual_pct`, `rv_bars`, `q`, `[strategy.dump] dir` и `batch_trades`. Остальные ключи `[strategy]` в файле на этот прогон не действуют. `mode` попадает в имя файла сделок и в шапку, коэффициенты на тике не подбирает.
 
 Ключ `[strategy].hedge_spread_mode` определяет порог хеджа и источник оценки стоимости круга во фьючерсе:
 
@@ -60,6 +60,8 @@ CONFIG=options/engine-june.toml ./build/listen
 - `"fixed"` — при положительном `hedge_band` порог равен этому значению в контрактах. При нуле порог динамический, стоимость круга берётся из `hedge_cost_ticks`. Это режим по умолчанию.
 
 В режимах `current`, `median` и `p90` порог всегда динамический. Отступы в TOML визуально группируют параметры и оставляют их ключами секции `[strategy]`.
+
+При заданном `hedge_max_residual_pct` динамическую часть порога ограничивает `|позиция в опционах × дельта одного опциона| × hedge_max_residual_pct / 100`. Затем применяется нижняя граница 0.5 фьючерса. Допустимы значения от 0 до 100. Ключ можно опустить, чтобы оставить динамический порог без потолка.
 
 `hedge_spread_window_days` задаёт ширину окна для `median` и `p90` в календарных днях. Задаётся целым положительным числом, по умолчанию 7.
 
@@ -79,6 +81,8 @@ CONFIG=options/engine-june.toml ./build/listen
 | `model.toml` | состояние `VolMisprice` на конец ленты: fair_vol, Калман, q, пороги. Контракт сделки здесь не пишется, он в файле филов |
 
 `cash` — сумма `−sign × price × qty` по филам. `realized_pnl` — закрытые круги по средней цене. `pnl = cash + Σ(позиция × последний двусторонний mid)`. Mid — `(bid+ask)/2`; пустая сторона предыдущий mid не затирает. Нет mid у открытого остатка — строка `pnl -` и `note open_unmarked`.
+
+Сводка показывает пиковую стоимость открытых длинных опционов по премии входа в поле `peak_long_option_premium_quote`. `pnl_pct_on_peak_long_option_premium_quote` делит PnL в единицах котировки на эту премию. Как денежная доходность этот процент применим при общей валюте и одинаковом денежном множителе у обоих инструментов. При короткой опционной позиции, отсутствии положительной базы или неполной оценке портфеля поле содержит `-`. Фьючерсная маржа и комиссии не учитываются.
 
 Пока `open_positions > 0`, в сводке есть `note negative_pnl_only_after_sale`: отрицательное число в `pnl` — оценка остатка. Зафиксированным убыток становится после продажи (колл продан ниже средней, шорт фьючерса выкуплен выше). Строка `open` — инструмент, позиция, средняя, mid.
 

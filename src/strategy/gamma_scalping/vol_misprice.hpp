@@ -120,6 +120,7 @@ public:
     std::uint32_t hedge_spread_window_days = 7;
     // How many round trips the euro move must be worth before a rehedge.
     double hedge_multiple = 12;
+    std::optional<double> hedge_max_residual_pct;
     // Band used on the last hedge decision.
     double live_hedge_band = 0.2;
     OptionRight right = OptionRight::Call;
