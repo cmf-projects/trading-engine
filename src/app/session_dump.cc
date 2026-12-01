@@ -266,6 +266,10 @@ void SessionDump::WriteConfig(std::uint32_t slot_id) const {
     out << "qty = " << cfg_.qty << "\n";
     out << "position_limit = " << cfg_.position_limit << "\n";
     out << "hedge_band = " << cfg_.hedge_band << "\n";
+    out << "hedge_spread_mode = \"" << cfg_.hedge_spread_mode << "\"\n";
+    out << "hedge_spread_window_days = " << cfg_.hedge_spread_window_days << "\n";
+    out << "hedge_cost_ticks = " << cfg_.hedge_cost_ticks << "\n";
+    out << "hedge_multiple = " << cfg_.hedge_multiple << "\n";
     out << "rv_bars = " << cfg_.rv_bars << "\n";
     out << "q = " << cfg_.strategy_q << "\n";
     out << "\n[strategy.dump]\n";

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -120,6 +121,21 @@ Config LoadConfig(const std::string& path) {
         number("edge_out", cfg.edge_out);
         number("hedge_band", cfg.hedge_band);
         number("hedge_cost_ticks", cfg.hedge_cost_ticks);
+        if (strategy->contains("hedge_spread_mode")) {
+            const auto mode = (*strategy)["hedge_spread_mode"].value<std::string>();
+            if (!mode || (*mode != "fixed" && *mode != "current" && *mode != "median" && *mode != "p90")) {
+                throw std::runtime_error("toml: hedge_spread_mode must be fixed, current, median, or p90");
+            }
+            cfg.hedge_spread_mode = *mode;
+        }
+        if (strategy->contains("hedge_spread_window_days")) {
+            const auto* days = (*strategy)["hedge_spread_window_days"].as_integer();
+            if (days == nullptr || days->get() < 1 ||
+                days->get() > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::runtime_error("toml: hedge_spread_window_days must be a positive 32-bit unsigned integer");
+            }
+            cfg.hedge_spread_window_days = static_cast<std::uint32_t>(days->get());
+        }
         number("hedge_multiple", cfg.hedge_multiple);
         number("q", cfg.strategy_q);
         integer("qty", cfg.qty);

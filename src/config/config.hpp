@@ -29,6 +29,8 @@ struct Config {
     int position_limit = 1;
     double hedge_band = 0.2;
     double hedge_cost_ticks = 1;
+    std::string hedge_spread_mode = "fixed";
+    std::uint32_t hedge_spread_window_days = 7;
     double hedge_multiple = 12;
     int rv_bars = 15;
     double strategy_q = 0.001;

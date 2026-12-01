@@ -272,7 +272,56 @@ void VolMisprice::InitFilter() {
     kalman_gain_.assign(n, 0.0);
 }
 
+double VolMisprice::EstimateHedgeCostTicks(double current_ticks, const std::string& component,
+                                          std::uint64_t time_ns) {
+    if (hedge_spread_mode == HedgeSpreadMode::Fixed) {
+        return hedge_cost_ticks;
+    }
+    if (hedge_spread_mode == HedgeSpreadMode::Current) {
+        return current_ticks;
+    }
+
+    constexpr std::uint64_t kMinuteNs = 60'000'000'000ULL;
+    const std::uint64_t minute = time_ns / kMinuteNs;
+    if (spread_component_ != component || (spread_minute_ && minute < *spread_minute_)) {
+        spread_history_ = {};
+        spread_minute_.reset();
+        spread_component_ = component;
+    }
+    if (spread_minute_ != minute) {
+        const std::uint64_t window_minutes = hedge_spread_window_days * (24 * 60ULL);
+        auto& samples = spread_history_[(minute / 60) % 24];
+        while (!samples.empty() && minute - samples.front().minute > window_minutes) {
+            samples.pop_front();
+        }
+        historical_spread_ticks_.reset();
+        if (!samples.empty()) {
+            std::vector<double> sorted;
+            sorted.reserve(samples.size());
+            for (const SpreadSample& sample : samples) {
+                sorted.push_back(sample.ticks);
+            }
+            std::sort(sorted.begin(), sorted.end());
+            const std::size_t n = sorted.size();
+            if (hedge_spread_mode == HedgeSpreadMode::Median) {
+                historical_spread_ticks_ = 0.5 * (sorted[(n - 1) / 2] + sorted[n / 2]);
+            } else {
+                // Nearest rank: ceil(0.9 * n), converted to a zero-based index.
+                historical_spread_ticks_ = sorted[(9 * n - 1) / 10];
+            }
+        }
+        // The current minute becomes eligible only on a later minute.
+        samples.push_back({minute, current_ticks});
+        spread_minute_ = minute;
+    }
+    return historical_spread_ticks_.value_or(current_ticks);
+}
+
 void VolMisprice::Reset() {
+    spread_history_ = {};
+    spread_component_.clear();
+    spread_minute_.reset();
+    historical_spread_ticks_.reset();
     filter.level = 0.0;
     filter.variance = 0.0;
     fair_vol = 0.0;
@@ -352,19 +401,19 @@ void ApplyGap(VolMisprice& strategy, Target& target, double gap) {
     target.option = std::clamp(target.option, -limit, limit);
 }
 
-// Fixed hedge_band, or a gamma band when that config value is zero.
+// Fixed hedge_band in fixed spread mode, or a dynamic gamma band.
 // The gamma band is how many futures of error equal hedge_multiple round trips.
 // Rounding to a whole future cannot express less than half a contract.
-double HedgeBand(VolMisprice& strategy, double gamma, Position position, double tick) {
-    if (strategy.hedge_band > 0.0) {
+double HedgeBand(VolMisprice& strategy, double gamma, Position position, double tick, double cost_ticks) {
+    if (strategy.UsesFixedHedgeBand()) {
         strategy.live_hedge_band = strategy.hedge_band;
         return strategy.hedge_band;
     }
     const double contracts = std::abs(static_cast<double>(position.option));
     double band = 0.5;
-    if (contracts > 0.0 && gamma > 0.0 && tick > 0.0 && strategy.hedge_cost_ticks > 0.0 &&
+    if (contracts > 0.0 && gamma > 0.0 && tick > 0.0 && cost_ticks > 0.0 &&
         strategy.hedge_multiple > 0.0) {
-        band = strategy.hedge_multiple * strategy.hedge_cost_ticks * contracts * gamma * tick;
+        band = strategy.hedge_multiple * cost_ticks * contracts * gamma * tick;
         if (band < 0.5) {
             band = 0.5;
         }
@@ -373,7 +422,7 @@ double HedgeBand(VolMisprice& strategy, double gamma, Position position, double 
     return band;
 }
 
-void Hedge(VolMisprice& strategy, Target& target, Position position, double forward, double tick) {
+void Hedge(VolMisprice& strategy, Target& target, Position position, double forward, double tick, double cost_ticks) {
     if (!(strategy.filter.level > 0.0)) {
         return;
     }
@@ -386,7 +435,7 @@ void Hedge(VolMisprice& strategy, Target& target, Position position, double forw
     };
     const Black76Greeks greeks = PriceGreeks(strategy.right, spec);
     const double net = position.option * greeks.delta + position.future;
-    if (std::abs(net) > HedgeBand(strategy, greeks.gamma, position, tick)) {
+    if (std::abs(net) > HedgeBand(strategy, greeks.gamma, position, tick, cost_ticks)) {
         target.future = -position.option * greeks.delta;
     }
 }
@@ -412,7 +461,12 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     const ExpiryNode* node = ActiveExpiry(market.chain, expiry_date);
     const std::optional<Touch> future = node == nullptr ? std::nullopt : Best(node->future, node->future_tick);
     const double forward = future ? 0.5 * (future->bid + future->ask) : 0.0;
+    double cost_ticks = hedge_cost_ticks;
     if (future) {
+        if (hedge_spread_mode != HedgeSpreadMode::Fixed && node->future_tick > 0.0) {
+            cost_ticks = EstimateHedgeCostTicks((future->ask - future->bid) / node->future_tick,
+                                                node->future->component_id, market.time_ns);
+        }
         NoteFuture(forward, market.time_ns);
         FillStrikeVols(node, forward);
     } else {
@@ -433,7 +487,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
         quoted_ = true;
         ApplyGap(*this, target, filter.level - fair_vol);
-        Hedge(*this, target, position, forward, node->future_tick);
+        Hedge(*this, target, position, forward, node->future_tick, cost_ticks);
         return target;
     }
 
@@ -489,7 +543,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     if (any) {
         ApplyGap(*this, target, filter.level - fair_vol);
     }
-    Hedge(*this, target, position, forward, node->future_tick);
+    Hedge(*this, target, position, forward, node->future_tick, cost_ticks);
     return target;
 }
 

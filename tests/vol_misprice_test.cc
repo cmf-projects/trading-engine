@@ -196,6 +196,7 @@ void TestDeltaHedge() {
     const double delta = te::PriceGreeks(te::OptionRight::Call, spec).delta;
     CHECK(std::abs(delta) > strategy.hedge_band);
     CHECK(Near(target.future, -delta, 1e-9));
+    CHECK(strategy.live_hedge_band == strategy.hedge_band);
 }
 
 void TestZeroBandFollowsGamma() {
@@ -230,6 +231,50 @@ void TestZeroBandFollowsGamma() {
     late.future += strategy.live_hedge_band + 1;
     const te::Target again = strategy.OnTick(market, late);
     CHECK(std::abs(again.future - late.future) > 1);
+}
+
+void TestHedgeSpreadModes() {
+    constexpr std::uint64_t kMinute = 60'000'000'000ULL;
+    for (const auto mode : {te::HedgeSpreadMode::Current, te::HedgeSpreadMode::Median, te::HedgeSpreadMode::P90}) {
+        te::VolMisprice strategy = MakeStrategy();
+        strategy.hedge_band = 100;
+        strategy.hedge_multiple = 10'000;
+        strategy.hedge_spread_mode = mode;
+        strategy.hedge_spread_window_days = 1;
+        strategy.fair_vol = 0.2;
+        strategy.bar_ns = 0;
+
+        const te::Book option = MakeBook(Premium(0.205), Premium(0.207));
+        const auto check_band = [&](std::uint64_t time, int width, double expected_ticks) {
+            const double half_spread = 0.5 * width * kTick;
+            const te::Book future = MakeBook(100 - half_spread, 100 + half_spread);
+            te::Market market = MakeMarket(future, option);
+            market.time_ns = time;
+            const te::Position held{.option = 100, .future = 0};
+            (void)strategy.OnTick(market, held);
+            const double gamma = te::PriceGreeks(te::OptionRight::Call,
+                                                  {.forward = 100,
+                                                   .strike = 100,
+                                                   .vol = strategy.filter.level,
+                                                   .expiry = 1,
+                                                   .discount = 1})
+                                     .gamma;
+            CHECK(Near(strategy.live_hedge_band, 10'000 * expected_ticks * 100 * gamma * kTick, 1e-7));
+        };
+
+        check_band(kMinute, 2, 2);
+        check_band(kMinute + 1, 10, 10);
+        check_band(2 * kMinute, 4, mode == te::HedgeSpreadMode::Current ? 4 : 2);
+        double expected_ticks = 8;
+        if (mode == te::HedgeSpreadMode::Median) {
+            expected_ticks = 3;
+        } else if (mode == te::HedgeSpreadMode::P90) {
+            expected_ticks = 4;
+        }
+        check_band(3 * kMinute, 8, expected_ticks);
+        check_band(60 * kMinute, 6, 6);
+        check_band((24 * 60 + 4) * kMinute, 12, 12);
+    }
 }
 
 void TestFuturePositionStays() {
@@ -773,6 +818,7 @@ int main() {
     TestHoldsBetweenThresholds();
     TestDeltaHedge();
     TestZeroBandFollowsGamma();
+    TestHedgeSpreadModes();
     TestFuturePositionStays();
     TestGapAccumulates();
     TestEachStrikeBidAskMidVol();
