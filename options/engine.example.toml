@@ -125,11 +125,12 @@ batch_trades = 20
 # При ожидаемом числе сделок < 1 прогноз отмечает few_expected_rebalances.
 [hedge_cost]
 enabled = true
-method = "analytical" # analytical / monte_carlo
+method = "analytical" # analytical / fast_monte_carlo / monte_carlo
 
-# Оба метода проверяют хедж на одной дискретной сетке.
-# analytical использует выборку пар траекторий. monte_carlo использует paths и
-# дополнительно показывает распределение расходов.
+# time_step_seconds задаёт сетку всех трёх методов.
+# analytical считает ожидаемые издержки через нормальные вероятности переходов.
+# fast_monte_carlo использует антитетические пары с заданным seed.
+# monte_carlo использует paths и seed и показывает распределение расходов.
 # market и svi фиксируют исходную IV. effective переносит обученную улыбку
 # по доходности фьючерса и оставшемуся сроку. В момент выхода закрывается остаток.
 [hedge_cost.monte_carlo]

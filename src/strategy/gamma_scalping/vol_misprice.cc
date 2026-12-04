@@ -469,7 +469,7 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
             }
             entry_decisions.emplace(book, EntryDecision{*pnl, *rv, "outscored", {}, NAN});
             choices.push_back({book, level.strike, side, tick, node.expiry});
-            contracts.push_back(MakeHedgeContract(spec, side, node.expiry, size * entry.FuturesPerOptionDelta(id),
+            contracts.push_back(MakeHedgeContract(spec, side, node.expiry, entry.FuturesPerDelta(id, size),
                                                   greeks, smile));
         };
         consider(OptionRight::Call, level.call, level.call_tick);
@@ -592,7 +592,7 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     HedgeForecast hedge;
     double unwind = 0;
     if (entry.hedge_cost.enabled) {
-        const double futures_per_delta = filled.option * entry.FuturesPerOptionDelta(quote.option->component_id);
+        const double futures_per_delta = entry.FuturesPerDelta(quote.option->component_id, filled.option);
         auto contract = MakeHedgeContract(spec, right, date, futures_per_delta, greeks, smile);
         contract.starting_position = filled.future;
         auto horizon = inputs;
@@ -647,14 +647,19 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     const bool managing = position.option != 0 && strike > 0.0;
     const double forward = future ? 0.5 * (future->bid + future->ask) : 0.0;
     double cost_ticks = hedge_cost_ticks;
-    const auto apply_hedge = [&](double scale, DeltaGamma greeks, HedgeAction action) {
-        const auto decision = DecideDeltaHedge(*this, scale, greeks, accounted.future,
-                                                node->future_tick, cost_ticks, action);
+    const auto apply_hedge = [&](double order_scale, double filled_scale, DeltaGamma greeks, HedgeAction action) {
+        const auto decision = DecideDeltaHedge(*this, order_scale, greeks, accounted.future,
+                                               node->future_tick, cost_ticks, action);
+        hedge_residual = order_scale == filled_scale && accounted.future == position.future
+            ? decision.residual
+            : DecideDeltaHedge(*this, filled_scale, greeks, position.future,
+                               node->future_tick, cost_ticks, action).residual;
         live_hedge_band = decision.band;
-        // The close-now PnL pays for unwinding the current hedge after the option sale.
-        const bool closing_option = pnl_exit && position.option > 0 &&
-            (target.option == 0 || market.option_sell_pending);
-        if (!market.future_order_pending && !closing_option) {
+        // Preserve the hedge until the initial close fills. Once a reduction fills,
+        // protect the option quantity that remains.
+        const bool awaiting_first_close_fill = pnl_exit && position.option > 0 &&
+            !position.option_partially_closed && (target.option == 0 || market.option_sell_pending);
+        if (!market.future_order_pending && !awaiting_first_close_fill) {
             target.future = accounted.future + decision.order;
         }
     };
@@ -665,7 +670,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
         // A fully closed option contributes zero delta even without an IV or RV estimate.
         if (fresh_forward && position.option == 0 && position.future != 0 && !market.option_order_pending) {
-            apply_hedge(0, {}, HedgeAction::Flatten);
+            apply_hedge(0, 0, {}, HedgeAction::Flatten);
         }
         NoteFuture(forward, market.time_ns);
     }
@@ -796,10 +801,13 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
         if (hedge_greeks.value && (quote.option || !option_component_id_.empty())) {
             const auto& component = quote.option ? quote.option->component_id : option_component_id_;
-            const double futures_per_delta = entry.FuturesPerOptionDelta(component);
-            const DeltaGamma greeks{hedge_greeks.delta(), hedge_greeks.gamma()};
-            hedge_residual = position.future + (position.option * futures_per_delta) * greeks.delta;
-            apply_hedge(accounted.option * futures_per_delta, greeks, HedgeAction::Rebalance);
+            const double filled_scale = entry.FuturesPerDelta(component, position.option);
+            // Opening leaves contribute to sizing. Closing leaves leave the
+            // exposure in place until their fills are booked.
+            const bool reducing = position.option > 0 ? accounted.option < position.option
+                                                     : accounted.option > position.option;
+            const double order_scale = reducing ? filled_scale : entry.FuturesPerDelta(component, accounted.option);
+            apply_hedge(order_scale, filled_scale, {hedge_greeks.delta(), hedge_greeks.gamma()}, HedgeAction::Rebalance);
         }
     };
     if (active.strikes.empty() && nearby.empty() && !use_svi) {

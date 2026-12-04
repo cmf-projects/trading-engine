@@ -41,7 +41,7 @@ struct FrozenSmileDynamics {
 struct HedgeContract {
     Black76 option; // IV from the actual greek mode (including its fallback)
     OptionRight right;
-    double futures_per_delta; // option quantity * option point value / future point value
+    double futures_per_delta; // signed quantity * option point value in PnL FX / future point value in PnL FX
     double delta, gamma;      // selected per-option greeks at the decision
     std::optional<FrozenSmileDynamics> dynamics;
     // Executed whole futures lots. An entry forecast starts from zero.

@@ -169,6 +169,15 @@ void TestEntryConfig() {
     CHECK(!mc.hedge_cost.enabled && mc.hedge_cost.method == te::HedgeCostMethod::MonteCarlo &&
           mc.hedge_cost.paths == 64 && mc.hedge_cost.time_step_seconds == 2 && mc.hedge_cost.seed == 0);
     CHECK(mc.futures_fee_per_contract == 1.5 && load("").hedge_cost.enabled);
+    for (const std::string method : {"analytical", "fast_monte_carlo", "monte_carlo"}) {
+        const auto cfg = load("[hedge_cost]\nmethod='" + method + "'");
+        CHECK(te::HedgeCostMethodName(cfg.hedge_cost.method) == method);
+        std::ostringstream serialized;
+        te::WriteConfig(serialized, cfg);
+        const auto path = WriteTemp(serialized.str());
+        CHECK(te::LoadConfig(path).hedge_cost.method == cfg.hedge_cost.method);
+        ::unlink(path.c_str());
+    }
     ExpectThrow(base + "[hedge_cost]\nmethod='mc'", "method");
     ExpectThrow(base + "[hedge_cost.monte_carlo]\npaths=0", "paths");
     ExpectThrow(base + "[hedge_cost.monte_carlo]\ntime_step_seconds=-1", "time_step_seconds");
