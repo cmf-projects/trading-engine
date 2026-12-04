@@ -68,6 +68,7 @@ struct ChainQuote {
     double future_tick = 0;
     const Book* option = nullptr;
     double option_tick = 0;
+    int option_expiry = 0;
 };
 
 [[nodiscard]] std::optional<LegDesc> DescribeComponent(const transport::BusComponent& component);
@@ -84,6 +85,7 @@ struct ChainQuote {
 
 // expiry 0 selects the chain only when it contains one expiry.
 // The future is returned even when that strike has no book on this side.
-[[nodiscard]] ChainQuote FindQuote(const Chain& chain, int expiry, double strike, bool call);
+[[nodiscard]] ChainQuote FindQuote(const Chain& chain, int expiry, double strike, bool call,
+                                   std::string_view component_id = {});
 
 }  // namespace te

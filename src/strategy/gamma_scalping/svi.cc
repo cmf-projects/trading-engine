@@ -3,8 +3,10 @@
 #include "strategy/gamma_scalping/numeric.hpp"
 #include <Eigen/Cholesky>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <iterator>
 #include <numeric>
 
 namespace te {
@@ -40,21 +42,25 @@ std::vector<double> Grid(std::span<const double> knots, int points) {
     return grid;
 }
 
-SviDensityCheck CheckDensity(const RawSvi& p, std::vector<double> grid, double epsilon) {
+SviDensityCheck CheckDensity(const RawSvi& p, std::span<const double> base, double epsilon) {
     SviDensityCheck result;
-    if (!p.admissible() || grid.empty()) {
+    if (!p.admissible() || base.empty()) {
         result.violations = 1;
         return result;
     }
-    const double low = grid.front(), high = grid.back();
     // Probe the bend even if its width is much smaller than a grid interval.
-    for (double z : {-8., -2., -1., -0.5, 0., 0.5, 1., 2., 8.}) {
+    constexpr std::array offsets{-8., -2., -1., -0.5, 0., 0.5, 1., 2., 8.};
+    std::array<double, offsets.size()> probes;
+    auto last = probes.begin();
+    for (double z : offsets) {
         const double k = p.m + z * p.s;
-        if (k > low && k < high) {
-            grid.push_back(k);
+        if (k > base.front() && k < base.back()) {
+            *last++ = k;
         }
     }
-    std::sort(grid.begin(), grid.end());
+    std::vector<double> grid;
+    grid.reserve(base.size() + (last - probes.begin()));
+    std::merge(base.begin(), base.end(), probes.begin(), last, std::back_inserter(grid));
     grid.erase(std::unique(grid.begin(), grid.end()), grid.end());
     const auto record = [&](double k, double g) {
         if (!Finite(g) || g < -epsilon) {
@@ -294,7 +300,7 @@ void RawSviSmile::calibrate(const SmileFit& data) {
         d.optimizer = converged ? "converged" : "no_convergence";
     }
     d.candidate = fit;
-    d.density = validate();
+    d.density = CheckDensity(fit, grid, options.epsilon);
     double sq_iv = 0, sq_w = 0;
     d.max_iv_error = d.max_w_error = 0;
     for (const auto& row : rows) {

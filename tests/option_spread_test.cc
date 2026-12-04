@@ -114,10 +114,10 @@ void TestLedger() {
         dump.NoteFill(1, 102, 1, id, 2, {12, 0},
                       {.option = true, .sign = 1, .decision_mid = 10, .decision_time_ns = 100});
         te::VolMisprice strategy;
-        dump.NoteRisk(slot, 102, strategy, te::Position{.option = 3});
+        dump.NoteRisk(slot, 102, strategy, te::Position{.option = 3}, {});
         dump.NoteFill(1, 110, 2, id, 3, {8, 0},
                       {.option = true, .sign = -1, .decision_mid = 10, .decision_time_ns = 100});
-        dump.NoteRisk(slot, 110, strategy, {});
+        dump.NoteRisk(slot, 110, strategy, {}, {});
         dump.NoteOptionSpreads(slot, 111);
         // Record a nonzero hypothetical hedge, then book a futures round trip.
         te::HedgeForecast forecast;
@@ -130,7 +130,7 @@ void TestLedger() {
         dump.NoteGamma(1, 112, std::span(&q, 1), strategy);
         dump.NoteFill(1, 120, 3, "future", 2, {11, 0}, {.option=false, .sign=1, .decision_mid=10});
         dump.NoteFill(1, 130, 4, "future", 2, {9, 0}, {.option=false, .sign=-1, .decision_mid=10});
-        dump.Finish(strategy);
+        CHECK(dump.Finish(strategy));
     }
     const auto summary = Read(path / "summary.txt");
     CHECK(summary.find("actual_option_spread_cost 120\n") != summary.npos);
@@ -178,7 +178,7 @@ void TestLedgerBatchesAndReversal() {
     dump.NoteBooks(1, {mark});
     mark.asks.clear();
     dump.NoteBooks(1, {mark});
-    dump.Finish(te::VolMisprice{});
+    CHECK(dump.Finish(te::VolMisprice{}));
 
     const auto summary = Read(path / "summary.txt");
     CHECK(summary.find("\nfills 4\n") != summary.npos);
@@ -195,11 +195,67 @@ void TestLedgerBatchesAndReversal() {
     CHECK(rows.find("\tnan\t1\t2\tnan\t2.5\tnan\tQUOTE\n") != rows.npos);
     std::filesystem::remove_all(dir);
 }
+
+void TestDumpReuseAndFinalFailure() {
+    char dir[] = "/tmp/option-dump-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    te::Config cfg;
+    cfg.dump_dir = dir;
+    cfg.population_id = "repeated";
+    const auto path = std::filesystem::path(dir) / cfg.population_id / "1";
+    const auto trades = path / "trades_train.tsv";
+    te::SlotBooks slot;
+    slot.slot_id = 1;
+    te::VolMisprice strategy;
+    {
+        te::SessionDump dump(cfg, 1);
+        CHECK(dump.Begin(1));
+        te::SessionDump competing(cfg, 1);
+        CHECK(!competing.Begin(1));
+        dump.NoteRisk(slot, 100, strategy, {}, {});
+        dump.NoteSvi(1, 100, strategy);
+        dump.NoteGamma(1, 100, {}, strategy);
+        dump.NoteOptionSpreads(slot, 100);
+        CHECK(dump.Finish(strategy));
+        CHECK(std::filesystem::exists(path / "svi_fits.tsv"));
+    }
+    {
+        te::SessionDump dump(cfg, 1);
+        dump.NoteRisk(slot, 200, strategy, {}, {});
+        CHECK(dump.Finish(strategy));
+        CHECK(!std::filesystem::exists(path / "svi_fits.tsv"));
+        CHECK(Read(path / "hedge_risk.tsv").find("\n200\t") != std::string::npos);
+    }
+    cfg.full_diagnostics = false;
+    {
+        te::SessionDump dump(cfg, 1);
+        CHECK(dump.Finish(strategy));
+        CHECK(!std::filesystem::exists(path / "hedge_risk.tsv"));
+        CHECK(!std::filesystem::exists(path / "gamma_scores.tsv"));
+        CHECK(!std::filesystem::exists(path / "option_spread_estimates.tsv"));
+        CHECK(std::filesystem::exists(trades));
+    }
+    std::filesystem::remove(trades);
+    std::filesystem::create_directory(trades);
+    {
+        te::SessionDump dump(cfg, 1);
+        dump.NoteFill(1, 300, 1, "future", 1, {10, 0}, {.sign = 1});
+        const auto status = dump.Finish(strategy);
+        CHECK(!status);
+        if (!status) {
+            CHECK(status.error().find(trades.string()) != std::string::npos);
+            CHECK(status.error().find(std::make_error_code(std::errc::is_a_directory).message()) != std::string::npos);
+        }
+        CHECK(!std::filesystem::exists(path / "summary.txt"));
+    }
+    std::filesystem::remove_all(dir);
+}
 } // namespace
 int main() {
     TestExpected();
     TestFill();
     TestLedger();
     TestLedgerBatchesAndReversal();
+    TestDumpReuseAndFinalFailure();
     return failures ? 1 : 0;
 }
