@@ -1221,6 +1221,57 @@ void TestHoldVsCloseExpiryDeadline() {
           strategy.exit_decision->reason == "close_deadline");
 }
 
+void TestInitialHedgeAgainstOrder() {
+    for (auto right : {te::OptionRight::Call, te::OptionRight::Put}) {
+        const bool call = right == te::OptionRight::Call;
+        // Six options at 20% IV give about +3.1 delta for the call and -3.1 for the put.
+        const double strike = call ? 101.17 : 102.88;
+        auto future = MakeBook(100, 100);
+        future.component_id = "FUT";
+        future.bids.front().qty = future.asks.front().qty = 3;
+        const double premium = PremiumAt(right, strike, .20);
+        auto option = MakeBook(premium, premium);
+        option.asks.front().qty = 6;
+        const te::Leg legs[] = {
+            {&future, kTick, te::LegKind::Future, 20260615, 0},
+            {&option, kTick, call ? te::LegKind::Call : te::LegKind::Put, 20260615, strike},
+        };
+        const auto chain = te::BuildChain(legs);
+        te::Market market{chain, 100};
+        future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = market.time_ns;
+
+        for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+            auto strategy = MakeStrategy();
+            strategy.strike = strike;
+            strategy.right = right;
+            strategy.qty = strategy.position_limit = option.asks.front().qty;
+            strategy.fair_vol = .35;
+            strategy.hedge_band = 3;
+            strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+            strategy.entry.holding_seconds = 30;
+            strategy.entry.futures_fee_per_contract = 2;
+            strategy.entry.hedge_cost = {true, method, 16, 60, 42};
+            (void)strategy.OnTick(market, {});
+            const auto decision = strategy.entry_decisions.find(&option);
+            CHECK(decision != strategy.entry_decisions.end() && decision->second.hedge);
+            if (decision == strategy.entry_decisions.end() || !decision->second.hedge) continue;
+            const double initial_cost = decision->second.hedge->initial;
+
+            const te::Position held{.option = strategy.qty};
+            const auto target = strategy.OnTick(market, held);
+            CHECK(Near(target.future, call ? -3.1 : 3.1, .001));
+            std::vector<te::TouchOrder> orders;
+            te::OrdersForTarget(target, held, &option, &future, orders);
+            CHECK(orders.size() == 1);
+            if (orders.size() != 1) continue;
+            const auto& order = orders.front();
+            CHECK(order.component_id == "FUT" && order.qty == 3);
+            CHECK(order.side == (call ? transport::BusSide::Sell : transport::BusSide::Buy));
+            CHECK(initial_cost == order.qty * strategy.entry.futures_fee_per_contract && initial_cost == 6);
+        }
+    }
+}
+
 void TestExpectedPnlEntry() {
     auto strategy = MakeStrategy();
     strategy.strike = 0;
@@ -1277,6 +1328,17 @@ void TestExpectedPnlEntry() {
         CHECK(enter().size() == 1 && strategy.strike == 100);
         for (const auto& [book, d] : strategy.entry_decisions) {
             CHECK(d.hedge && Near(d.expected_net_pnl, d.pnl.net() - d.hedge->total(), 1e-12));
+        }
+
+        strategy.hedge_band = 1.5;
+        CHECK(enter().size() == 1 && strategy.strike == 100);
+        const auto& inside = strategy.entry_decisions.at(&a);
+        CHECK(inside.result == "selected" && inside.hedge);
+        if (inside.hedge) {
+            CHECK(inside.hedge->initial == 0);
+            CHECK(inside.hedge->rebalance > 0 && inside.hedge->closing > 0);
+            CHECK(Near(inside.expected_net_pnl, inside.pnl.net() - inside.hedge->rebalance - inside.hedge->closing,
+                       1e-12));
         }
     }
     strategy = initial;
@@ -1794,6 +1856,7 @@ int main() {
     TestHoldVsCloseHedgeCosts();
     TestHoldVsCloseFillClock();
     TestHoldVsCloseExpiryDeadline();
+    TestInitialHedgeAgainstOrder();
     TestExpectedPnlEntry();
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();

@@ -57,12 +57,23 @@ void Edges() {
     m.rv = 0;
     c.gamma = .04;
     CHECK(Forecast(c, m, 1).count == 0 && Forecast(c, m, 1).closing == 6);
-    // Open the rounded hedge even if the rebalance threshold is wider.
-    c.delta = .25;
-    CHECK(Forecast(c, m, 3).initial == 6 && Forecast(c, m, 3).closing == 6);
-    CHECK(te::FuturesHedgeTarget(2.5, 0, 2.5) == 0);
+    const auto mc = te::HedgeCostSettings{true, te::HedgeCostMethod::MonteCarlo, 16, 60, 3};
+    m.holding_seconds = 30;
+    for (auto cfg : {te::HedgeCostSettings{}, mc}) {
+        auto entry = Contract(1);
+        for (double delta : {-3.1, -3., -2.5, 2.5, 3., 3.1}) {
+            entry.delta = delta;
+            const auto forecast = Forecast(entry, m, 3, cfg);
+            const double cost = std::abs(delta) > 3 ? 6 : 0;
+            CHECK(forecast.initial == cost && forecast.rebalance == 0 && forecast.closing == cost);
+        }
+        auto held = Contract(1);
+        held.delta = 6;
+        held.starting_position = -6;
+        const auto forecast = Forecast(held, m, 3, cfg);
+        CHECK(forecast.initial == 0 && forecast.rebalance == 0 && forecast.closing == 12);
+    }
 
-    auto mc = te::HedgeCostSettings{true, te::HedgeCostMethod::MonteCarlo, 16, 60, 3};
     c = Contract(10);
     m.holding_seconds = 59;
     for (auto cfg : {te::HedgeCostSettings{}, mc}) {
@@ -120,7 +131,8 @@ double ConstantGammaVolume(const te::HedgeContract& c, const te::HedgeForecastMa
     double turnover = 0;
     for (int p = 0; p < mc.paths; ++p) {
         double f = m.forward;
-        double pos = std::round(-c.futures_per_delta * c.delta);
+        const double delta = c.futures_per_delta * c.delta;
+        double pos = std::abs(delta) > band ? std::round(-delta) : 0;
         for (int t = mc.time_step_seconds; t < m.holding_seconds; t += mc.time_step_seconds) {
             f *= std::exp(sigma * z(rng) - .5 * sigma * sigma);
             double error = pos + c.futures_per_delta * (c.delta + c.gamma * (f - m.forward));
