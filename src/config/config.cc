@@ -63,6 +63,36 @@ namespace {
     return static_cast<std::uint64_t>(value);
 }
 
+void ReadHedgeCost(const toml::table& root, HedgeCostSettings& cfg) {
+    if (!root.contains("hedge_cost")) return;
+    const auto* table = root["hedge_cost"].as_table();
+    if (!table) throw std::runtime_error("hedge_cost must be a table");
+    if (const auto enabled = (*table)["enabled"]; enabled) {
+        if (!enabled.is_boolean()) throw std::runtime_error("hedge_cost.enabled must be boolean");
+        cfg.enabled = enabled.as_boolean()->get();
+    }
+    const auto method = OptionalString(*table, "method", "analytical");
+    if (method == "monte_carlo") cfg.method = HedgeCostMethod::MonteCarlo;
+    else if (method != "analytical") throw std::runtime_error("unknown hedge_cost.method");
+    if (!table->contains("monte_carlo")) return;
+    const auto* mc = (*table)["monte_carlo"].as_table();
+    if (!mc) throw std::runtime_error("hedge_cost.monte_carlo must be a table");
+    const auto positive_int = [&](const char* key, int fallback) {
+        if (!mc->contains(key)) return fallback;
+        const auto* v = (*mc)[key].as_integer();
+        if (!v || v->get() <= 0 || v->get() > std::numeric_limits<int>::max())
+            throw std::runtime_error(std::string("expected positive integer for monte_carlo.") + key);
+        return static_cast<int>(v->get());
+    };
+    cfg.paths = positive_int("paths", cfg.paths);
+    cfg.time_step_seconds = positive_int("time_step_seconds", cfg.time_step_seconds);
+    if (mc->contains("seed")) {
+        const auto* seed = (*mc)["seed"].as_integer();
+        if (!seed || seed->get() < 0) throw std::runtime_error("monte_carlo.seed must be a non-negative integer");
+        cfg.seed = static_cast<std::uint64_t>(seed->get());
+    }
+}
+
 }  // namespace
 
 Config LoadConfig(const std::string& path) {
@@ -78,6 +108,7 @@ Config LoadConfig(const std::string& path) {
     }
 
     Config cfg;
+    ReadHedgeCost(table, cfg.hedge_cost);
     cfg.smile = ReadSmileSettings(table);
     cfg.uds_path = RequiredString(table, "uds_path");
     cfg.population_id = RequiredString(table, "population_id");
@@ -204,6 +235,7 @@ Config LoadConfig(const std::string& path) {
             overrides("option_fx_overrides", cfg.option_fx_overrides);
             scalar("future_fx_to_pnl", cfg.future_fx_to_pnl);
             scalar("future_multiplier", cfg.future_multiplier);
+            scalar("futures_fee_per_contract", cfg.futures_fee_per_contract, true);
             scalar("option_entry_commission", cfg.option_entry_commission, true);
             scalar("option_exit_commission", cfg.option_exit_commission, true);
             if (const auto* dir = (*dump)["dir"].as_string()) {

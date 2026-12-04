@@ -94,6 +94,16 @@ void TestEntryConfig() {
         return cfg;
     };
     CHECK(load("").entry_mode == te::EntryMode::IvGap);
+    const auto mc = load("[strategy.dump]\nfutures_fee_per_contract=1.5\n[hedge_cost]\nenabled=false\n"
+                         "method='monte_carlo'\n[hedge_cost.monte_carlo]\npaths=64\ntime_step_seconds=2\nseed=0");
+    CHECK(!mc.hedge_cost.enabled && mc.hedge_cost.method == te::HedgeCostMethod::MonteCarlo &&
+          mc.hedge_cost.paths == 64 && mc.hedge_cost.time_step_seconds == 2 && mc.hedge_cost.seed == 0);
+    CHECK(mc.futures_fee_per_contract == 1.5 && load("").hedge_cost.enabled);
+    ExpectThrow(base + "[hedge_cost]\nmethod='mc'", "method");
+    ExpectThrow(base + "[hedge_cost.monte_carlo]\npaths=0", "paths");
+    ExpectThrow(base + "[hedge_cost.monte_carlo]\ntime_step_seconds=-1", "time_step_seconds");
+    ExpectThrow(base + "[hedge_cost.monte_carlo]\nseed=-1", "seed");
+    ExpectThrow(base + "[strategy.dump]\nfutures_fee_per_contract=-1", "futures_fee_per_contract");
     const auto cfg = load("entry_mode='expected_pnl'\nholding_seconds=3600\n[strategy.dump.option_exit_commissions]\nA=0.5");
     CHECK(cfg.entry_mode == te::EntryMode::ExpectedPnl && cfg.holding_seconds == 3600);
     CHECK(cfg.OptionExitCommission("A") == .5 && cfg.OptionExitCommission("B") == 0);

@@ -85,6 +85,7 @@ add_library(te_strategy
   src/strategy/gamma_scalping/smile_validator.cc
   src/strategy/gamma_scalping/option_spread.cc
   src/strategy/gamma_scalping/gamma_score.cc
+  src/strategy/gamma_scalping/hedge_forecast.cc
   src/strategy/gamma_scalping/hedge_cost.cc
   src/strategy/gamma_scalping/break_even.cc
   src/strategy/gamma_scalping/dynamic_hedge.cc
@@ -288,7 +289,12 @@ add_executable(bus_test tests/bus_test.cc)
 target_link_libraries(bus_test PRIVATE te_book)
 target_compile_options(bus_test PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(hedge_forecast_test tests/hedge_forecast_test.cc)
+target_link_libraries(hedge_forecast_test PRIVATE te_strategy)
+target_compile_options(hedge_forecast_test PRIVATE -Wall -Wextra -Wpedantic)
+
 enable_testing()
+add_test(NAME hedge_forecast COMMAND hedge_forecast_test)
 add_test(NAME control COMMAND control_test)
 add_test(NAME config COMMAND config_test)
 add_test(NAME black76 COMMAND black76_test)

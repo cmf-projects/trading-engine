@@ -1,0 +1,57 @@
+#pragma once
+
+#include "config/config.hpp"
+#include "strategy/gamma_scalping/svi.hpp"
+
+#include <span>
+#include <vector>
+
+namespace te {
+
+enum class HedgeSpreadMode { Fixed, Current, Median, P90 };
+
+struct HedgeBandPolicy {
+    double hedge_band = 0.2;
+    HedgeSpreadMode hedge_spread_mode = HedgeSpreadMode::Fixed;
+    double hedge_multiple = 12;
+    std::optional<double> hedge_max_residual_pct;
+
+    bool UsesFixedHedgeBand() const { return hedge_spread_mode == HedgeSpreadMode::Fixed && hedge_band > 0; }
+    double Band(double position_gamma, double option_delta, double tick, double cost_ticks) const;
+};
+
+double FuturesHedgeTarget(double option_delta, double position, double band);
+
+struct FrozenSmileDynamics {
+    RawSvi smile;
+    double alpha, beta;
+};
+
+struct HedgeContract {
+    Black76 option; // IV from the actual greek mode (including its fallback)
+    OptionRight right;
+    double futures_per_delta; // option quantity * option point value / future point value
+    double delta, gamma;      // selected per-option greeks at the decision
+    std::optional<FrozenSmileDynamics> dynamics;
+};
+
+struct HedgeForecastMarket {
+    double forward, rv, holding_seconds, tick, cost_ticks, cost_per_contract;
+};
+
+struct HedgeForecast {
+    double count = 0, volume = 0; // rebalances only
+    double initial = 0, rebalance = 0, closing = 0;
+    double stddev = NAN, p50 = NAN, p90 = NAN, p95 = NAN;
+    double elapsed_us = 0;
+    bool few_expected_rebalances = false;
+    double total() const { return initial + rebalance + closing; }
+};
+
+// One independent, initially flat hypothetical position per candidate. Missing
+// results indicate invalid inputs or a path the model could not price.
+std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeContract>,
+                                                         const HedgeForecastMarket&, const HedgeBandPolicy&,
+                                                         const HedgeCostSettings&);
+
+} // namespace te

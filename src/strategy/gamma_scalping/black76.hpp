@@ -23,6 +23,13 @@ struct Black76 {
     double discount = 1;
 };
 
+struct DeltaGamma {
+    double delta, gamma;
+};
+
+// Forward sensitivities at fixed IV, used on Monte Carlo hedge paths.
+[[nodiscard]] DeltaGamma PriceDeltaGamma(OptionRight right, const Black76& spec);
+
 struct Black76Greeks {
     double price = 0;
     double delta = 0;

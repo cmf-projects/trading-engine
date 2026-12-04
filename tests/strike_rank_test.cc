@@ -129,6 +129,17 @@ void TestOptionSpreadStrikeChoice() {
     policy.holding_seconds = 86400;
     policy.option_quantity = 1;
 
+    // A signed effective gamma drives hedge turnover. Standard gamma earns cash PnL.
+    auto effective = Option(100, 10, 10);
+    effective.forecast_horizon_seconds = policy.holding_seconds;
+    effective.greeks_model = te::DeltaHedgeModel::StickyMoneyness;
+    te::RankResult positive, negative;
+    te::RankOffers(std::span(&effective, 1), policy, positive);
+    effective.gamma_effective *= -1;
+    te::RankOffers(std::span(&effective, 1), policy, negative);
+    CHECK(positive.candidates[0].pnl_ok && negative.candidates[0].pnl_ok);
+    CHECK(Near(positive.candidates[0].expected_net_pnl, negative.candidates[0].expected_net_pnl, 1e-12));
+
     const double gamma[] = {.015, .020, .017};
     const double daily_theta[] = {-.80, -1., -.85};
     const double gross[] = {1.049, 1.466, 1.246};
@@ -291,7 +302,7 @@ Oracle PriceByHand(const te::StrikeOffer& offer, const te::RankPolicy& policy, d
     input.delta_threshold = out.hedge.dynamic_delta_threshold;
     input.forward = offer.forward;
     const bool sticky = offer.greeks_model == te::DeltaHedgeModel::StickyMoneyness;
-    input.position_gamma = sticky ? position.gamma_effective : position.gamma;
+    input.position_gamma = position.gamma;
     input.position_theta = position.theta;
     input.gamma_in_futures = sticky ? futures.gamma_effective : futures.gamma;
     input.option_round_trip = round_trip.round_trip;

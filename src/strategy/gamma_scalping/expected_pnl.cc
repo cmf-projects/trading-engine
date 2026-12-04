@@ -131,8 +131,11 @@ PnLFactors PrepareExpectedPnL(const ExpectedPnLInput& in, PnLStatus& status) {
     factors.hedge_coefficient =
         in.hedge_cost_per_contract * factors.gamma_futures_sq_forward_sq / in.delta_threshold;
     factors.variance_coefficient = factors.gamma_coefficient - factors.hedge_coefficient;
-    factors.gamma_retention = 1.0 - 2.0 * in.hedge_unit_cost * in.gamma_in_futures / in.delta_threshold;
-    factors.gamma_net = in.position_gamma * factors.gamma_retention;
+    // The monetary gamma earning PnL and the gamma driving futures turnover
+    // can come from different greek modes.
+    factors.gamma_net = in.position_gamma -
+        2.0 * in.hedge_cost_per_contract * in.gamma_in_futures * in.gamma_in_futures / in.delta_threshold;
+    factors.gamma_retention = in.position_gamma != 0 ? factors.gamma_net / in.position_gamma : 0;
     if (!Finite(factors.variance_coefficient, factors.fixed, factors.gamma_retention, factors.hedge_coefficient)) {
         status = PnLStatus::NumericalError;
         return factors;
@@ -179,7 +182,8 @@ void EvaluateExpectedPnL(const PnLFactors& factors, double integrated_variance, 
     out.expected_hedge_count = count;
     out.expected_hedge_turnover = count * factors.threshold;
     out.residual_delta_rms = factors.threshold / std::sqrt(6.0);
-    out.gamma_retention_factor = factors.gamma_retention;
+    if (factors.position_gamma != 0) out.gamma_retention_factor = factors.gamma_retention;
+    else out.gamma_retention_factor.reset();
     out.has_positive_expected_pnl = out.expected_net_pnl > 0.0;
     out.is_valid = true;
     out.status = PnLStatus::Valid;
@@ -203,17 +207,12 @@ void FillExpectedPnL(const ExpectedPnLInput& in, ExpectedPnLResult& out) {
     if (!out.is_valid) {
         return;
     }
-    const double implied_position =
-        in.hedge_cost_per_contract > 0.0 ? in.estimated_final_hedge_cost / in.hedge_cost_per_contract : 0.0;
-    const BoundaryBreakEven break_even = BreakEvenWithBoundaryCosts(
-        in.forward, in.position_gamma, in.position_theta, in.gamma_in_futures, in.hedge_unit_cost, in.delta_threshold,
-        in.option_round_trip, in.initial_hedge_cost, implied_position, in.hedge_cost_per_contract,
-        factors.holding_years);
-    if (break_even.break_even_rv && *break_even.break_even_rv > 0.0) {
-        out.break_even_rv = break_even.break_even_rv;
+    out.break_even_rv = BreakEvenWithCost(factors.gamma_net, in.forward, in.position_theta,
+                                         in.option_round_trip + factors.boundary, factors.holding_years);
+    if (out.break_even_rv && *out.break_even_rv > 0.0) {
         out.has_finite_break_even_rv = true;
         if (const std::optional<VolatilityEdge> edge =
-                CompareVolatility(rv, *break_even.break_even_rv, in.holding_seconds, in.holding_seconds)) {
+                CompareVolatility(rv, *out.break_even_rv, in.holding_seconds, in.holding_seconds)) {
             out.variance_edge = edge->variance_edge;
             out.volatility_edge = edge->volatility_edge;
         }

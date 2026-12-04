@@ -9,6 +9,8 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <filesystem>
+#include <unistd.h>
 
 namespace {
 
@@ -865,6 +867,100 @@ void TestSplineCloseWithStaleFuture() {
     }
 }
 
+void TestFlattenHedgeAfterOptionFill() {
+    for (int initial_future : {5, -5}) {
+        auto strategy = MakeStrategy();
+        strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+        strategy.entry.holding_seconds = 3600;
+        strategy.fair_vol = .2;
+        strategy.hedge_band = .2;
+        strategy.svi_max_quote_age_ns = 10;
+        auto future = MakeBook(99, 101);
+        future.component_id = "FUT";
+        future.bids.front().qty = future.asks.front().qty = 5;
+        future.bid_time_ns = future.ask_time_ns = 1;
+        auto call = MakeBook(Premium(.2), Premium(.2));
+        call.component_id = "C100";
+        call.bids.front().qty = 2;
+        call.bid_time_ns = call.ask_time_ns = 100;
+        auto market = MakeMarket(future, call);
+        market.time_ns = 100;
+        te::Position filled{.option = 2, .future = static_cast<double>(initial_future)};
+        std::unordered_map<std::uint64_t, te::LiveOrder> live;
+        std::vector<te::TouchOrder> orders;
+        const auto tick = [&] {
+            const auto seen = te::SeenPosition(filled, live);
+            const auto target = strategy.OnTick(market, seen);
+            orders.clear();
+            te::OrdersForTarget(target, seen, &call, &future, orders);
+            return target;
+        };
+
+        const auto close = tick();
+        CHECK(close.option == 0 && close.future == initial_future);
+        CHECK(orders.size() == 1 && orders[0].component_id == "C100" &&
+              orders[0].side == transport::BusSide::Sell && orders[0].qty == 2);
+        live[1] = {.option = true, .sign = -1, .leaves = 2};
+        transport::BusTrade fill{};
+        fill.client_order_id = 1;
+        fill.exec_type = transport::BusExecType::Fill;
+        fill.qty = 2;
+        fill.leaves = 0;
+        te::ApplyOwnTrade(fill, live.at(1), filled);
+        CHECK(filled.option == 0 && filled.future == initial_future);
+
+        market.time_ns = 120;
+        future.bid_time_ns = future.ask_time_ns = market.time_ns;
+        const auto flatten = tick();
+        CHECK(flatten.option == 0 && flatten.future == 0);
+        const bool sell = initial_future > 0;
+        CHECK(orders.size() == 1 && orders[0].component_id == "FUT" && orders[0].qty == 5 &&
+              orders[0].side == (sell ? transport::BusSide::Sell : transport::BusSide::Buy) &&
+              Near(te::PriceToDouble(orders[0].price, kTick).value_or(0), sell ? 99 : 101, 1e-12));
+        if (orders.size() != 1) continue;
+
+        live[2] = {.option = false, .sign = sell ? -1 : 1, .leaves = 5};
+        ++market.time_ns;
+        CHECK(tick().future == 0 && orders.empty());
+        fill.client_order_id = 2;
+        fill.qty = 2;
+        fill.leaves = 3;
+        te::ApplyOwnTrade(fill, live.at(2), filled);
+        CHECK(filled.future == (sell ? 3 : -3) && live.at(2).leaves == 3);
+        ++market.time_ns;
+        CHECK(tick().future == 0 && orders.empty());
+    }
+}
+
+void TestFlatOptionHedgeGates() {
+    auto strategy = MakeStrategy();
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.holding_seconds = 3600;
+    strategy.svi_max_quote_age_ns = 10;
+    strategy.hedge_band = 1.5;
+    auto future = MakeBook(99, 101);
+    future.bid_time_ns = future.ask_time_ns = 1;
+    const te::Book empty_call;
+    auto market = MakeMarket(future, empty_call);
+    market.time_ns = 100;
+    std::vector<te::TouchOrder> orders;
+    for (double residual : {5., -5.}) {
+        const te::Position flat{.future = residual};
+        const auto stale = strategy.OnTick(market, flat);
+        CHECK(stale.future == residual);
+        te::OrdersForTarget(stale, flat, nullptr, &future, orders);
+        CHECK(orders.empty());
+    }
+    future.bid_time_ns = future.ask_time_ns = market.time_ns;
+    const te::Position inside{.future = 1};
+    const auto keep = strategy.OnTick(market, inside);
+    CHECK(keep.future == 1);
+    te::OrdersForTarget(keep, inside, nullptr, &future, orders);
+    CHECK(orders.empty());
+    // The remaining futures can also be closed with no IV or warmed-up RV.
+    CHECK(strategy.OnTick(market, {.future = 2}).future == 0);
+}
+
 void TestExpectedPnlEntry() {
     auto strategy = MakeStrategy();
     strategy.strike = 0;
@@ -911,6 +1007,17 @@ void TestExpectedPnlEntry() {
     CHECK(std::abs(strategy.filter.level - strategy.fair_vol) < strategy.edge_in);
     CHECK(strategy.strike == 115 && strategy.right == te::OptionRight::Put);
     const auto held = strategy;
+    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+        strategy = initial;
+        strategy.entry.hedge_cost = {false, method, 100, 18000, 42};
+        strategy.entry.futures_fee_per_contract = .12;
+        CHECK(enter().size() == 1 && strategy.strike == 115);
+        strategy.entry.hedge_cost.enabled = true;
+        CHECK(enter().size() == 1 && strategy.strike == 100);
+        for (const auto& [book, d] : strategy.entry_decisions) {
+            CHECK(d.hedge && Near(d.expected_net_pnl, d.pnl.net() - d.hedge->total(), 1e-12));
+        }
+    }
     strategy = initial;
     strategy.entry.option_exit_commissions["call100"] = 2;
     buys = enter();
@@ -1186,6 +1293,48 @@ void TestEntryWithOnlySmileIv() {
         CHECK(orders.size() == 1 && orders.front().component_id == "P110" &&
               orders.front().side == transport::BusSide::Buy && orders.front().qty == 2 &&
               Near(te::PriceToDouble(orders.front().price, kTick).value_or(0), 10.0001, 1e-12));
+        if (mode == "svi") {
+            auto simulated = strategy;
+            simulated.entry.option_multiplier = 200;
+            simulated.entry.future_multiplier = 2;
+            simulated.entry.future_fx_to_pnl = 2;
+            simulated.entry.futures_fee_per_contract = .01;
+            simulated.entry.hedge_cost = {true, te::HedgeCostMethod::MonteCarlo, 64, 900, 77};
+            (void)simulated.OnTick(market, {});
+            auto svi = simulated.entry_decisions.at(&put);
+            CHECK(svi.hedge && svi.hedge->volume > 0);
+
+            char checkpoint[] = "/tmp/te-forecast-dynamics-XXXXXX";
+            const int fd = mkstemp(checkpoint);
+            CHECK(fd >= 0);
+            if (fd < 0) return;
+            close(fd);
+            settings.dynamics.model_path = checkpoint;
+            settings.greeks_mode = "effective";
+            settings.dynamics.mode = "frozen";
+            te::DynamicsSlice trained;
+            trained.state.coefficients << .7, -.3;
+            trained.state.trained = true;
+            trained.state.observations = 900;
+            te::SaveDynamics(settings.dynamics, {{date, trained}});
+            simulated.InitializeSmile(settings);
+            std::filesystem::remove(checkpoint);
+            (void)simulated.OnTick(market, {});
+            const auto eff = simulated.entry_decisions.at(&put);
+            CHECK(eff.hedge && svi.hedge && eff.hedge->volume != svi.hedge->volume);
+            CHECK(Near(svi.pnl.gamma_pnl, eff.pnl.gamma_pnl, 1e-8));
+            CHECK(simulated.dynamics.slices().at(date).state.observations == 900);
+            const auto& fit = simulated.svi_expiries.at(date).smile;
+            const auto greeks = simulated.dynamics.Greeks(date, te::OptionRight::Put,
+                {100, 110, NAN, expiry, 1}, &fit);
+            CHECK(greeks.mode == "effective");
+            CHECK(eff.hedge && Near(eff.hedge->initial, .01 * std::abs(std::round(100 * greeks.delta())), 1e-12));
+            simulated.entry.hedge_cost.method = te::HedgeCostMethod::Analytical;
+            (void)simulated.OnTick(market, {});
+            const auto& analytical = simulated.entry_decisions.at(&put).hedge;
+            const double sd = 100 * greeks.gamma() * 100 * .4 * std::sqrt(1. / 365);
+            CHECK(analytical && Near(analytical->count, sd * sd / .25, 1e-7));
+        }
         const auto decision = strategy.entry_decisions.find(&put);
         CHECK(decision != strategy.entry_decisions.end() && decision->second.result == "selected" &&
               Near(decision->second.pnl.net(), .09086, .00002));
@@ -1371,6 +1520,8 @@ int main() {
     TestGammaPnlControl();
     TestSplineHedgesWhenAllOptionsStale();
     TestSplineCloseWithStaleFuture();
+    TestFlattenHedgeAfterOptionFill();
+    TestFlatOptionHedgeGates();
     TestExpectedPnlEntry();
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();

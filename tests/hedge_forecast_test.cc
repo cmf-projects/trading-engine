@@ -1,0 +1,180 @@
+#include "strategy/gamma_scalping/discrete_hedge.hpp"
+#include "strategy/gamma_scalping/hedge_forecast.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <iostream>
+#include <random>
+
+namespace {
+int failures = 0;
+#define CHECK(x)                                                                                                 \
+    do {                                                                                                         \
+        if (!(x)) {                                                                                              \
+            std::cerr << __LINE__ << " failed: " #x "\n";                                                        \
+            ++failures;                                                                                          \
+        }                                                                                                        \
+    } while (false)
+
+te::HedgeContract Contract(double scale, double strike = 100) {
+    te::Black76 spec{100, strike, .20, 1, 1};
+    auto g = te::PriceGreeks(te::OptionRight::Call, spec);
+    return {spec, te::OptionRight::Call, scale, g.delta, g.gamma, {}};
+}
+
+te::HedgeForecast Forecast(te::HedgeContract c, te::HedgeForecastMarket m, double band,
+                           const te::HedgeCostSettings& cfg = {}) {
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = band;
+    auto r = te::ForecastHedges(std::span(&c, 1), m, policy, cfg);
+    CHECK(r.front());
+    return r.front().value_or(te::HedgeForecast{});
+}
+
+void Edges() {
+    auto c = Contract(10);
+    c.delta = -.26;
+    c.gamma = .04;
+    te::HedgeForecastMarket m{100, .30, te::kSecondsPerYear / 100, .01, 1, 2};
+    auto base = Forecast(c, m, 1);
+    CHECK(base.initial == 6);
+    CHECK(std::abs(base.count - 1.44) < 1e-12 && base.count == base.volume);
+    CHECK(base.rebalance == 2 * base.volume && base.closing >= 6);
+    auto quarter = m;
+    quarter.holding_seconds *= .25;
+    CHECK(Forecast(c, quarter, 1).count == base.count / 4);
+    CHECK(Forecast(c, quarter, 1).few_expected_rebalances);
+    quarter.rv *= 2;
+    CHECK(Forecast(c, quarter, 1).volume == base.volume);
+    CHECK(Forecast(c, m, 2).count == base.count / 4 && Forecast(c, m, 2).volume == base.volume / 2);
+    c.gamma *= -2;
+    CHECK(Forecast(c, m, 1).count == base.count * 4);
+    c.gamma = 0;
+    CHECK(Forecast(c, m, 1).count == 0 && Forecast(c, m, 1).total() == 12);
+    m.rv = 0;
+    c.gamma = .04;
+    CHECK(Forecast(c, m, 1).count == 0 && Forecast(c, m, 1).closing == 6);
+    // Open the rounded hedge even if the rebalance threshold is wider.
+    c.delta = .25;
+    CHECK(Forecast(c, m, 3).initial == 6 && Forecast(c, m, 3).closing == 6);
+    CHECK(te::FuturesHedgeTarget(2.5, 0, 2.5) == 0);
+
+    auto mc = te::HedgeCostSettings{true, te::HedgeCostMethod::MonteCarlo, 16, 60, 3};
+    c = Contract(10);
+    m.holding_seconds = 59;
+    for (auto cfg : {te::HedgeCostSettings{}, mc}) {
+        CHECK(Forecast(c, m, 1, cfg).total() == 20);
+        auto free = m;
+        free.cost_per_contract = 0;
+        CHECK(Forecast(c, free, 1, cfg).total() == 0);
+    }
+    auto flat = Forecast(c, m, 1, mc);
+    CHECK(flat.count == 0 && flat.p50 == 20 && flat.p90 == 20 && flat.p95 == 20 && flat.stddev == 0);
+}
+
+void PathsAndDistribution() {
+    te::HedgeForecastMarket m{100, .3, 3600, .01, 1, 1};
+    te::HedgeCostSettings mc{true, te::HedgeCostMethod::MonteCarlo, 500, 30, 42};
+    auto c = Contract(1200);
+    auto a = Forecast(c, m, 2, mc);
+    auto b = Forecast(c, m, 2, mc);
+    CHECK(a.total() == b.total() && a.p95 == b.p95 && a.stddev == b.stddev);
+    CHECK(a.stddev > 0 && a.p50 < a.p90 && a.p90 <= a.p95);
+    CHECK(a.count > 0 && a.volume >= 2 * a.count);
+    // Same mid and band, twice the futures spread, with the point value in PnL currency.
+    const auto narrow_cost = te::MakeFuturesTradeCost({100, 99.75, 100.25, 4, 0, 0, true});
+    const auto wide_cost = te::MakeFuturesTradeCost({100, 99.5, 100.5, 4, 0, 0, true});
+    CHECK(narrow_cost && wide_cost && narrow_cost->cost_per_contract == m.cost_per_contract);
+    m.cost_per_contract = wide_cost.value().cost_per_contract;
+    auto wide = Forecast(c, m, 2, mc);
+    CHECK(wide.volume == a.volume && wide.total() == 2 * a.total() && wide.p95 == 2 * a.p95);
+    m.rv *= 2;
+    CHECK(Forecast(c, m, 2, mc).volume > wide.volume);
+    const double high_rv_volume = Forecast(c, m, 2, mc).volume;
+    CHECK(Forecast(c, m, 3, mc).volume < high_rv_volume);
+    ++mc.seed;
+    CHECK(Forecast(c, m, 2, mc).volume != high_rv_volume);
+    --mc.seed;
+    m.rv *= .5;
+    m.cost_per_contract = 1;
+    std::array contracts{Contract(1200, 99), c, c};
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = 2;
+    auto batch = te::ForecastHedges(contracts, m, policy, mc);
+    CHECK(batch[1] && batch[2] && batch[1]->volume == a.volume && batch[2]->closing == a.closing);
+    auto eff = c;
+    eff.dynamics = te::FrozenSmileDynamics{{.035, .03, -.5, 0, .15}, .7, -.3};
+    CHECK(Forecast(eff, m, 2, mc).volume != a.volume);
+}
+
+// Independent constant-gamma hedge on the same GBM grid, with integer trades.
+// Over an hour near ATM the Black-76 delta is locally almost linear.
+double ConstantGammaVolume(const te::HedgeContract& c, const te::HedgeForecastMarket& m, double band,
+                           const te::HedgeCostSettings& mc) {
+    std::mt19937_64 rng(mc.seed);
+    std::normal_distribution<double> z;
+    const double sigma = m.rv * std::sqrt(mc.time_step_seconds / te::kSecondsPerYear);
+    double turnover = 0;
+    for (int p = 0; p < mc.paths; ++p) {
+        double f = m.forward;
+        double pos = std::round(-c.futures_per_delta * c.delta);
+        for (int t = mc.time_step_seconds; t < m.holding_seconds; t += mc.time_step_seconds) {
+            f *= std::exp(sigma * z(rng) - .5 * sigma * sigma);
+            double error = pos + c.futures_per_delta * (c.delta + c.gamma * (f - m.forward));
+            if (std::abs(error) > band) {
+                double order = std::round(-error);
+                turnover += std::abs(order);
+                pos += order;
+            }
+        }
+    }
+    return turnover / mc.paths;
+}
+
+void Convergence() {
+    te::HedgeForecastMarket m{100, .3, 3600, .01, 1, 1};
+    auto c = Contract(1800);
+    constexpr double band = 3;
+    const double analytical = Forecast(c, m, band).volume;
+    te::HedgeCostSettings mc{true, te::HedgeCostMethod::MonteCarlo, 512, 1, 512};
+    auto fine = Forecast(c, m, band, mc);
+    const double linear = ConstantGammaVolume(c, m, band, mc);
+    CHECK(std::abs(linear - analytical) < .16 * analytical);
+    CHECK(std::abs(fine.volume - linear) < .02 * linear);
+    auto coarse = mc;
+    coarse.time_step_seconds = 120;
+    CHECK(std::abs(fine.volume - analytical) < std::abs(Forecast(c, m, band, coarse).volume - analytical));
+    // Independent estimates agree within four pooled standard errors.
+    auto small = mc;
+    small.paths = 32;
+    ++small.seed;
+    auto sample = Forecast(c, m, band, small);
+    CHECK(std::abs(fine.total() - sample.total()) <
+          4 * std::hypot(fine.stddev / std::sqrt(mc.paths), sample.stddev / std::sqrt(small.paths)));
+}
+
+void Performance() {
+    std::vector<te::HedgeContract> chain;
+    for (int i = 0; i < 40; ++i)
+        chain.push_back(Contract(100, 90 + .5 * i));
+    te::HedgeForecastMarket m{100, .30, 3600, .01, 1, .1};
+    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+        const auto start = std::chrono::steady_clock::now();
+        auto rows = te::ForecastHedges(chain, m, {}, {true, method, 1000, 60, 42});
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        CHECK(rows.size() == 40 &&
+              std::ranges::all_of(rows, [](const auto& r) { return r && r->elapsed_us >= 0; }));
+        std::cout << te::HedgeCostMethodName(method) << " 40 strikes: " << ms << " ms\n";
+    }
+}
+} // namespace
+int main() {
+    Edges();
+    PathsAndDistribution();
+    Convergence();
+    Performance();
+    return failures != 0;
+}

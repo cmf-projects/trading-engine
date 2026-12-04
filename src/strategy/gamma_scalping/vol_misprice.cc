@@ -425,40 +425,10 @@ void ApplyGap(VolMisprice& strategy, Target& target, double gap) {
     target.option = std::clamp(target.option, -limit, limit);
 }
 
-// Fixed hedge_band in fixed spread mode, or a dynamic gamma band.
-// The gamma band is how many futures of error equal hedge_multiple round trips.
-// Rounding to a whole future cannot express less than half a contract.
-double HedgeBand(VolMisprice& strategy, double gamma, Position position, double tick, double cost_ticks,
-                 double option_delta) {
-    if (strategy.UsesFixedHedgeBand()) {
-        strategy.live_hedge_band = strategy.hedge_band;
-        return strategy.hedge_band;
-    }
-    const double contracts = std::abs(static_cast<double>(position.option));
-    double band = 0.5;
-    if (contracts > 0.0 && gamma > 0.0 && tick > 0.0 && cost_ticks > 0.0 &&
-        strategy.hedge_multiple > 0.0) {
-        band = strategy.hedge_multiple * cost_ticks * contracts * gamma * tick;
-    }
-    if (strategy.hedge_max_residual_pct) {
-        const double cap = std::abs(option_delta) * (*strategy.hedge_max_residual_pct / 100.0);
-        band = std::min(band, cap);
-    }
-    band = std::max(0.5, band);
-    strategy.live_hedge_band = band;
-    return band;
-}
-
 void Hedge(VolMisprice& strategy, Target& target, Position position, double tick, double cost_ticks,
-           const SelectedGreeks& greeks) {
-    if (!greeks.value) {
-        return;
-    }
-    const double option_delta = position.option * greeks.delta();
-    const double net = option_delta + position.future;
-    if (std::abs(net) > HedgeBand(strategy, std::abs(greeks.gamma()), position, tick, cost_ticks, option_delta)) {
-        target.future = -option_delta;
-    }
+           double option_delta, double gamma) {
+    strategy.live_hedge_band = strategy.Band(position.option * gamma, option_delta, tick, cost_ticks);
+    target.future = FuturesHedgeTarget(option_delta, position.future, strategy.live_hedge_band);
 }
 
 // False when this touch has no usable mid vol. Updates `slot` when it does.
@@ -632,13 +602,18 @@ std::vector<GammaQuote> VolMisprice::GammaQuotes(const Market& market) {
 }
 
 std::optional<std::pair<double, OptionRight>> VolMisprice::ChooseLongOption(
-    const ExpiryNode& node, std::uint64_t now, double forward, const RawSviSmile* smile, bool restricted) {
+    const ExpiryNode& node, std::uint64_t now, const HedgeForecastMarket& market,
+    const RawSviSmile* smile, bool restricted) {
+    const double forward = market.forward;
     const int size = EntryQuantity();
     const double years = entry.holding_seconds / kSecondsPerYear;
     if (size == 0 || !Pos(forward, fair_vol, years, expiry) || years > expiry ||
         !node.future->fresh(now, svi_max_quote_age_ns)) {
         return {};
     }
+    std::vector<const Book*> books;
+    std::vector<HedgeContract> contracts;
+    const double point_value = entry.future_multiplier * entry.future_fx_to_pnl;
     const Book* best = nullptr;
     double best_pnl = 0;
     std::pair<double, OptionRight> winner;
@@ -674,17 +649,37 @@ std::optional<std::pair<double, OptionRight>> VolMisprice::ChooseLongOption(
             if (!pnl || !rv) {
                 return;
             }
-            const double net = pnl->net();
-            const bool profitable = net > 0 && fair_vol > *rv;
-            entry_decisions.emplace(book, EntryDecision{*pnl, *rv, profitable ? "outscored" : "nonpositive"});
-            if (profitable && net > best_pnl) {
-                best_pnl = net;
-                best = book;
-                winner = {level.strike, side};
+            entry_decisions.emplace(book, EntryDecision{*pnl, *rv, "outscored", {}, NAN});
+            books.push_back(book);
+            HedgeContract contract{spec, side, size * scale / point_value, greeks.delta(), greeks.gamma(), {}};
+            if (entry.hedge_cost.enabled && greeks.mode != "market") {
+                contract.option.vol = smile->iv(std::log(level.strike / forward)).value_or(NAN);
+                if (greeks.mode == "effective") {
+                    const auto& params = dynamics.slices().at(node.expiry).state.coefficients;
+                    contract.dynamics = FrozenSmileDynamics{*smile->diagnostics.candidate, params[0], params[1]};
+                }
             }
+            contracts.push_back(contract);
         };
         consider(OptionRight::Call, level.call, level.call_tick);
         consider(OptionRight::Put, level.put, level.put_tick);
+    }
+    const auto forecasts = ForecastHedges(contracts, market, *this, entry.hedge_cost);
+    for (size_t i = 0; i < books.size(); ++i) {
+        auto& d = entry_decisions.at(books[i]);
+        d.hedge = forecasts[i];
+        if (entry.hedge_cost.enabled && !d.hedge) {
+            d.result = "invalid_hedge_forecast";
+            continue;
+        }
+        d.expected_net_pnl = d.pnl.net() - (d.hedge ? d.hedge->total() : 0);
+        if (!(d.expected_net_pnl > 0 && fair_vol > d.break_even_rv)) {
+            d.result = "nonpositive";
+        } else if (d.expected_net_pnl > best_pnl) {
+            best_pnl = d.expected_net_pnl;
+            best = books[i];
+            winner = {contracts[i].option.strike, contracts[i].right};
+        }
     }
     if (!best) {
         return {};
@@ -713,6 +708,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         if (hedge_spread_mode != HedgeSpreadMode::Fixed && node->future_tick > 0.0) {
             cost_ticks = EstimateHedgeCostTicks((future->ask - future->bid) / node->future_tick,
                                                 node->future->component_id, market.time_ns);
+        }
+        // A fully closed option contributes zero delta even without an IV or RV estimate.
+        if (pnl_entry && !use_svi && position.option == 0 && position.future != 0 && !market.option_order_pending) {
+            Hedge(*this, target, position, node->future_tick, cost_ticks, 0.0, 0.0);
         }
         NoteFuture(forward, market.time_ns);
         FillStrikeVols(node, forward);
@@ -827,7 +826,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             hedge_greeks.mode = "emergency";
             hedge_greeks.fallback = "last_known_market_iv";
         }
-        Hedge(*this, target, position, node->future_tick, cost_ticks, hedge_greeks);
+        if (hedge_greeks.value) {
+            Hedge(*this, target, position, node->future_tick, cost_ticks,
+                  position.option * hedge_greeks.delta(), hedge_greeks.gamma());
+        }
     };
     if (strikes.empty() && !use_svi) {
         if (pnl_entry && managing && fresh_forward) {
@@ -863,7 +865,11 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     }
 
     if (pnl_entry && position.option == 0 && !market.option_order_pending) {
-        const auto winner = ChooseLongOption(*node, market.time_ns, forward, slice ? &slice->smile : nullptr, restricted);
+        const auto trade = MakeFuturesTradeCost({forward, future->bid, future->ask,
+            entry.future_multiplier * entry.future_fx_to_pnl, entry.futures_fee_per_contract, 0, true});
+        const HedgeForecastMarket inputs{forward, fair_vol, entry.holding_seconds, node->future_tick,
+                                         cost_ticks, trade ? trade->cost_per_contract : NAN};
+        const auto winner = ChooseLongOption(*node, market.time_ns, inputs, slice ? &slice->smile : nullptr, restricted);
         if (winner && restricted) {
             ++blocked_option_targets;
         } else if (winner) {

@@ -49,6 +49,11 @@ struct Terms {
     return t;
 }
 
+DeltaGamma ForwardDerivatives(OptionRight right, const Black76& spec, const Terms& t, double nd1) {
+    const double delta = spec.discount * (right == OptionRight::Call ? nd1 : nd1 - 1);
+    return {delta, spec.discount * t.pdf / (spec.forward * spec.vol * t.sqrt_t)};
+}
+
 [[nodiscard]] double Undiscounted(OptionRight right, double forward, double strike,
                                   double std_dev) noexcept {
     const double w = Omega(right);
@@ -82,6 +87,13 @@ struct Terms {
 
 }  // namespace
 
+DeltaGamma PriceDeltaGamma(OptionRight right, const Black76& spec) {
+    const Terms t = MakeTerms(spec);
+    if (t.live) return ForwardDerivatives(right, spec, t, NormCdf(t.d1));
+    const auto at_boundary = PriceGreeks(right, spec);
+    return {at_boundary.delta, at_boundary.gamma};
+}
+
 Black76Greeks PriceGreeks(OptionRight right, const Black76& spec) {
     Black76Greeks g;
     if (!(spec.forward > 0) || !(spec.strike > 0) || !(spec.discount > 0)) {
@@ -101,13 +113,12 @@ Black76Greeks PriceGreeks(OptionRight right, const Black76& spec) {
     const double df = spec.discount;
     if (right == OptionRight::Call) {
         g.price = df * (spec.forward * nd1 - spec.strike * nd2);
-        g.delta = df * nd1;
     } else {
         g.price = df * (spec.strike * NormCdf(-t.d2) - spec.forward * NormCdf(-t.d1));
-        g.delta = df * (nd1 - 1);
     }
-    const double denom = spec.forward * spec.vol * t.sqrt_t;
-    g.gamma = df * t.pdf / denom;
+    const auto derivatives = ForwardDerivatives(right, spec, t, nd1);
+    g.delta = derivatives.delta;
+    g.gamma = derivatives.gamma;
     g.vega = df * spec.forward * t.pdf * t.sqrt_t;
     const double rate = -std::log(df) / spec.expiry;
     // ∂V/∂t with t calendar time: discount unwinds as +rV, the diffusion term decays.
