@@ -10,6 +10,7 @@
 namespace te {
 
 enum class EntryMode { IvGap, ExpectedPnl };
+enum class ExitMode { IvGap, HoldVsClose };
 
 enum class HedgeCostMethod { Analytical, MonteCarlo };
 
@@ -30,7 +31,9 @@ struct OptionEntrySettings {
     double future_fx_to_pnl = 1, future_multiplier = 1;
     double futures_fee_per_contract = 0;
     EntryMode entry_mode = EntryMode::IvGap;
+    ExitMode exit_mode = ExitMode::IvGap;
     double holding_seconds = 0;
+    double exit_pnl_buffer = 0;
     double option_multiplier = 1;
     std::map<std::string, double> option_multipliers; // component_id overrides
     std::map<std::string, double> option_fx_overrides;
@@ -43,6 +46,13 @@ struct OptionEntrySettings {
     [[nodiscard]] double OptionMultiplier(const std::string& id) const {
         auto it = option_multipliers.find(id);
         return it == option_multipliers.end() ? option_multiplier : it->second;
+    }
+    [[nodiscard]] double OptionPointValue(const std::string& id) const {
+        return OptionMultiplier(id) * OptionFx(id);
+    }
+    [[nodiscard]] double FuturePointValue() const { return future_multiplier * future_fx_to_pnl; }
+    [[nodiscard]] double FuturesPerOptionDelta(const std::string& id) const {
+        return OptionPointValue(id) / FuturePointValue();
     }
     std::map<std::string, double> option_exit_commissions;
     [[nodiscard]] double OptionExitCommission(const std::string& id) const {

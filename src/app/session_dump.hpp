@@ -30,6 +30,7 @@ public:
     void NoteOptionSpreads(const SlotBooks&, std::uint64_t now);
     void NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows,
                    const VolMisprice& strategy);
+    void NoteExit(std::uint32_t slot_id, const Market&, Position seen, const VolMisprice&);
     void NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy);
     void NoteRisk(const SlotBooks&, std::uint64_t, const VolMisprice&, Position);
     void Finish(const VolMisprice& strategy);
@@ -51,7 +52,7 @@ private:
         std::optional<OptionFillCost> option_cost;
     };
     struct Slot {
-        std::ofstream svi_log, risk_log, gamma_log, spread_log;
+        std::ofstream svi_log, risk_log, gamma_log, spread_log, exit_log;
         struct LastSpread {
             OptionSpreadQuote quote;
             std::uint64_t seen;

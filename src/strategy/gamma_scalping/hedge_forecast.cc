@@ -32,7 +32,8 @@ double Micros(Clock::time_point start) {
 }
 
 struct Initial {
-    int position;
+    double position;
+    int adjustment;
     double band, gamma;
 };
 
@@ -40,7 +41,10 @@ Initial Opening(const HedgeContract& c, const HedgeForecastMarket& m, const Hedg
     const double delta = c.futures_per_delta * c.delta;
     const double gamma = c.futures_per_delta * c.gamma;
     const double band = policy.Band(gamma, delta, m.tick, m.cost_ticks);
-    return {FuturesOrderQuantity(-delta), band, gamma};
+    const double starting = c.starting_position.value_or(0);
+    const double target = c.starting_position ? FuturesHedgeTarget(delta, starting, band) : -delta;
+    const int adjustment = FuturesOrderQuantity(target - starting);
+    return {starting + adjustment, adjustment, band, gamma};
 }
 
 bool Analytical(const Initial& open, const HedgeForecastMarket& m, HedgeForecast& out) {
@@ -56,7 +60,7 @@ bool Analytical(const Initial& open, const HedgeForecastMarket& m, HedgeForecast
     out.few_expected_rebalances = out.count < 1;
     out.rebalance = out.volume * m.cost_per_contract;
     // The change in absolute inventory cannot exceed all intervening trades.
-    out.closing = std::min(end.estimated_cost, out.initial + out.rebalance);
+    out.closing = std::min(end.estimated_cost, std::abs(open.position) * m.cost_per_contract + out.rebalance);
     return NonNeg(out.count, out.volume, out.total());
 }
 
@@ -65,7 +69,7 @@ struct PathPoint {
 };
 
 struct Simulation {
-    int opening = 0;
+    double opening = 0;
     double log_strike = 0;
     std::vector<double> totals;
 };
@@ -146,12 +150,12 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
         const auto start = Clock::now();
         const auto& c = contracts[i];
         if (!Pos(c.futures_per_delta, c.option.strike, c.option.expiry, c.option.discount, c.option.vol) ||
-            !Finite(c.delta * c.futures_per_delta, c.gamma * c.futures_per_delta) ||
-            m.holding_seconds / kSecondsPerYear > c.option.expiry)
+            !Finite(c.delta * c.futures_per_delta, c.gamma * c.futures_per_delta, c.starting_position.value_or(0)) ||
+            m.holding_seconds > c.option.expiry * kSecondsPerYear)
             continue;
         const auto open = Opening(c, m, policy);
         auto& out = result[i].emplace();
-        out.initial = std::abs(open.position) * m.cost_per_contract;
+        out.initial = std::abs(open.adjustment) * m.cost_per_contract;
         if (mc) {
             sims[i].opening = open.position;
             sims[i].log_strike = std::log(c.option.strike / m.forward);

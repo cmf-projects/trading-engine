@@ -33,6 +33,8 @@ struct HedgeContract {
     double futures_per_delta; // option quantity * option point value / future point value
     double delta, gamma;      // selected per-option greeks at the decision
     std::optional<FrozenSmileDynamics> dynamics;
+    // Absent for an entry forecast, which starts with a new delta hedge.
+    std::optional<double> starting_position{};
 };
 
 struct HedgeForecastMarket {
@@ -48,8 +50,8 @@ struct HedgeForecast {
     double total() const { return initial + rebalance + closing; }
 };
 
-// One independent, initially flat hypothetical position per candidate. Missing
-// results indicate invalid inputs or a path the model could not price.
+// One independent hypothetical hedge per candidate. A held option supplies its
+// existing futures inventory. Missing results indicate an unpriceable forecast.
 std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeContract>,
                                                          const HedgeForecastMarket&, const HedgeBandPolicy&,
                                                          const HedgeCostSettings&);

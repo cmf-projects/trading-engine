@@ -1,5 +1,6 @@
 #include "strategy/gamma_scalping/discrete_hedge.hpp"
 #include "strategy/gamma_scalping/hedge_forecast.hpp"
+#include "strategy/strategy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -155,6 +156,33 @@ void Convergence() {
           4 * std::hypot(fine.stddev / std::sqrt(mc.paths), sample.stddev / std::sqrt(small.paths)));
 }
 
+void HeldInventory() {
+    const te::HedgeForecastMarket market{100, .3, 3600, .01, 1, 2};
+    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+        const te::HedgeCostSettings settings{true, method, 128, 60, 42};
+        for (int sign : {-1, 1}) {
+            auto contract = Contract(1000);
+            contract.right = sign > 0 ? te::OptionRight::Put : te::OptionRight::Call;
+            const auto greeks = te::PriceGreeks(contract.right, contract.option);
+            contract.delta = greeks.delta;
+            contract.gamma = greeks.gamma;
+            const double position = te::FuturesOrderQuantity(-contract.delta * contract.futures_per_delta);
+            contract.starting_position = position;
+            const auto held = Forecast(contract, market, 1, settings);
+            CHECK(held.initial == 0 && held.rebalance > 0 && held.closing > 0);
+            auto short_horizon = market;
+            short_horizon.holding_seconds = 30;
+            short_horizon.rv = 0;
+            const auto balanced = Forecast(contract, short_horizon, 1, settings);
+            CHECK(balanced.initial == 0 && balanced.rebalance == 0);
+            CHECK(balanced.closing == std::abs(position) * market.cost_per_contract);
+            contract.starting_position = position + sign * 3;
+            const auto adjusted = Forecast(contract, short_horizon, 1, settings);
+            CHECK(adjusted.initial == 3 * market.cost_per_contract && adjusted.closing == balanced.closing);
+        }
+    }
+}
+
 void Performance() {
     std::vector<te::HedgeContract> chain;
     for (int i = 0; i < 40; ++i)
@@ -175,6 +203,7 @@ int main() {
     Edges();
     PathsAndDistribution();
     Convergence();
+    HeldInventory();
     Performance();
     return failures != 0;
 }
