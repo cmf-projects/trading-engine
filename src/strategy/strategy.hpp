@@ -43,6 +43,9 @@ struct Market {
     Position filled{};
     bool future_order_pending = false;
     bool option_sell_pending = false;
+    // Fills plus live IOC leaves, used to size orders. Without live order
+    // bookkeeping the strategy uses the position passed to OnTick.
+    std::optional<Position> accounted_position{};
 };
 
 class Strategy {
