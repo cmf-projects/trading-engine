@@ -64,14 +64,14 @@ void TestFillThenCancelRestoresSeenPosition() {
     fill.exec_type = transport::BusExecType::Fill;
     fill.qty = 1;
     fill.leaves = 1;
-    te::ApplyOwnTrade(fill, live.at(7), filled);
+    te::ApplyOwnTrade(fill, live.at(7), filled, 1);
     CHECK(filled.option == 1);
     CHECK(te::SeenPosition(filled, live).option == 2);
 
     transport::BusTrade cancel;
     cancel.client_order_id = 7;
     cancel.exec_type = transport::BusExecType::Cancel;
-    te::ApplyOwnTrade(cancel, live.at(7), filled);
+    te::ApplyOwnTrade(cancel, live.at(7), filled, 2);
     CHECK(live.at(7).leaves == 0);
     CHECK(filled.option == 1);
 }

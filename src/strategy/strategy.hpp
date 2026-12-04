@@ -10,12 +10,14 @@
 
 #include <cstdint>
 #include <cmath>
+#include <optional>
 
 namespace te {
 
 struct Position {
     int option = 0;
     double future = 0;
+    std::optional<std::uint64_t> first_long_fill_ns{};
 };
 
 struct Target {
@@ -36,6 +38,7 @@ struct Market {
     std::uint64_t time_ns = 0;
     bool option_order_pending = false;
     bool full_diagnostics = true;
+    Position filled{};
 };
 
 class Strategy {
