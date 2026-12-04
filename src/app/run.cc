@@ -62,18 +62,6 @@ void LogBooks(std::uint64_t pop_ts, const Books& books, int trades) {
     }
 }
 
-void Arm(VolMisprice& strategy, const Chain& chain) {
-    if (strategy.expiry_date != 0) {
-        return;
-    }
-    for (const ExpiryNode& expiry : chain.expiries) {
-        if (expiry.future != nullptr && !expiry.strikes.empty()) {
-            strategy.expiry_date = expiry.expiry;
-            return;
-        }
-    }
-}
-
 [[nodiscard]] int CountTrades(const transport::BusTick& tick) {
     int n = 0;
     for (const transport::BusSlotTick& slot : tick.slots) {
@@ -139,8 +127,19 @@ struct FeedLink {
     return opened;
 }
 
-void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint64_t, LiveOrder>& live,
-                   Position& filled, SessionDump& dump) {
+struct OrderState {
+    Position filled;
+    std::unordered_map<std::uint64_t, LiveOrder> live;
+    std::uint64_t next_id = 1;
+    int option_expiry = 0, future_expiry = 0;
+    std::vector<TouchOrder> intentions;
+
+    void ApplyFills(const transport::BusTick&, SessionDump&);
+    [[nodiscard]] int ExpiredExposure(int active_expiry, int day) const;
+    [[nodiscard]] Status Send(FeedLink&, FeedResult&, std::uint64_t time_ns);
+};
+
+void OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump) {
     for (const transport::BusSlotTick& slot : tick.slots) {
         for (const transport::BusTrade& trade : slot.trades) {
             const auto it = live.find(trade.client_order_id);
@@ -163,9 +162,25 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
     }
 }
 
-[[nodiscard]] Status SendOrders(FeedLink& link, const std::vector<TouchOrder>& intentions,
-                                std::unordered_map<std::uint64_t, LiveOrder>& live, std::uint64_t& next_id,
-                                FeedResult& result, std::uint64_t time_ns) {
+int OrderState::ExpiredExposure(int active_expiry, int day) const {
+    const auto passed = [day](int expiry) { return expiry > 0 && day > expiry; };
+    if (passed(active_expiry) && (filled.option != 0 || filled.future != 0 || !live.empty())) {
+        return active_expiry;
+    }
+    if (passed(option_expiry) && (filled.option != 0 || std::ranges::any_of(live, [](const auto& item) {
+            return item.second.option;
+        }))) {
+        return option_expiry;
+    }
+    if (passed(future_expiry) && (filled.future != 0 || std::ranges::any_of(live, [](const auto& item) {
+            return !item.second.option;
+        }))) {
+        return future_expiry;
+    }
+    return 0;
+}
+
+Status OrderState::Send(FeedLink& link, FeedResult& result, std::uint64_t time_ns) {
     if (intentions.empty()) {
         return {};
     }
@@ -186,6 +201,8 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
                                                       .leaves = order.qty,
                                                       .decision_mid = intention.decision_mid,
                                                       .decision_time_ns = time_ns});
+        const auto leg = DescribeEncoded(order.component_id, 1.0);
+        (intention.option ? option_expiry : future_expiry) = leg ? leg->expiry : 0;
         LOG_INFO("order id={} {} {} qty={} px={}+{}", order.client_order_id, order.component_id,
                  sign > 0 ? "buy" : "sell", order.qty, order.price.whole, order.price.frac);
         batch.orders.push_back(std::move(order));
@@ -214,10 +231,22 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
     return (tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday;
 }
 
+struct InstrumentState {
+    std::vector<LegDesc> legs;
+    std::unordered_set<std::string> seen;
+    int last_day = 0;
+
+    void Update(Books&, const transport::BusTick&, VolMisprice&, int day, double tick_size, bool new_books);
+
+private:
+    [[nodiscard]] bool NoteInstrument(const std::string&, double tick_size);
+    [[nodiscard]] bool NoteArrivals(const transport::BusTick&, double tick_size);
+    [[nodiscard]] bool DropExpired(Books&, int day);
+};
+
 // First time this component id is a real leg. Directory names and ids already
 // in `seen` are skipped. Returns true when a leg was added.
-[[nodiscard]] bool NoteInstrument(const std::string& id, double tick_size, std::vector<LegDesc>& legs,
-                                  std::unordered_set<std::string>& seen) {
+bool InstrumentState::NoteInstrument(const std::string& id, double tick_size) {
     if (id.empty() || id == "futures" || id == "options" || seen.contains(id)) {
         return false;
     }
@@ -233,24 +262,22 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
     return true;
 }
 
-[[nodiscard]] bool NoteArrivals(const transport::BusTick& tick, double tick_size, std::vector<LegDesc>& legs,
-                                std::unordered_set<std::string>& seen) {
+bool InstrumentState::NoteArrivals(const transport::BusTick& tick, double tick_size) {
     bool changed = false;
     const std::uint32_t n_shared = std::min(tick.n_books, static_cast<std::uint32_t>(tick.books.size()));
     for (std::uint32_t i = 0; i < n_shared; ++i) {
-        changed = NoteInstrument(tick.books[i].component_id, tick_size, legs, seen) || changed;
+        changed = NoteInstrument(tick.books[i].component_id, tick_size) || changed;
     }
     for (const transport::BusSlotTick& slot : tick.slots) {
         const std::uint32_t n_books = std::min(slot.n_books, static_cast<std::uint32_t>(slot.books.size()));
         for (std::uint32_t i = 0; i < n_books; ++i) {
-            changed = NoteInstrument(slot.books[i].component_id, tick_size, legs, seen) || changed;
+            changed = NoteInstrument(slot.books[i].component_id, tick_size) || changed;
         }
     }
     return changed;
 }
 
-[[nodiscard]] bool DropExpired(Books& books, std::vector<LegDesc>& legs, std::unordered_set<std::string>& seen,
-                               int day) {
+bool InstrumentState::DropExpired(Books& books, int day) {
     bool changed = false;
     for (auto it = legs.begin(); it != legs.end();) {
         if (it->expiry <= 0 || day <= it->expiry) {
@@ -270,44 +297,48 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
     return changed;
 }
 
-void BindLegs(Books& books, VolMisprice& strategy, std::span<const LegDesc> legs) {
-    for (const SlotBooks& slot : books.slots()) {
-        books.Bind(slot.slot_id, legs, strategy.use_svi || strategy.entry.entry_mode == EntryMode::ExpectedPnl);
+void InstrumentState::Update(Books& books, const transport::BusTick& tick, VolMisprice& strategy,
+                             int day, double tick_size, bool new_books) {
+    bool changed = NoteArrivals(tick, tick_size);
+    if (changed || day != last_day) {
+        changed = DropExpired(books, day) || changed;
     }
-    if (strategy.expiry_date != 0) {
-        return;
-    }
-    for (const SlotBooks& slot : books.slots()) {
-        Arm(strategy, slot.chain);
-        if (strategy.expiry_date != 0) {
-            return;
+    last_day = day;
+    if (changed || new_books) {
+        for (const SlotBooks& slot : books.slots()) {
+            books.Bind(slot.slot_id, legs, strategy.use_svi || strategy.entry.entry_mode == EntryMode::ExpectedPnl);
         }
     }
+    // RunFeed opens one slot. Its chain owns the contract currently bound to this strategy.
+    strategy.BindExpiry(books.slots().front().chain, day);
 }
 
-void CollectOrders(VolMisprice& strategy, const Books& books, const Position& filled,
-                   const std::unordered_map<std::uint64_t, LiveOrder>& live, std::uint64_t time_ns,
-                   std::vector<TouchOrder>& intentions, SessionDump& dump) {
+void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders,
+                   std::uint64_t time_ns, SessionDump& dump) {
+    auto& intentions = orders.intentions;
     intentions.clear();
-    Position held = SeenPosition(filled, live);
+    Position held = SeenPosition(orders.filled, orders.live);
     for (const SlotBooks& slot : books.slots()) {
         if (strategy.expiry_date != 0) {
             strategy.expiry = YearFraction(strategy.expiry_date, time_ns);
         }
-        Market market;
-        market.chain = slot.chain;
-        market.time_ns = time_ns;
-        market.option_order_pending = std::ranges::any_of(live, [](const auto& item) {
+        Market market{slot.chain, time_ns};
+        market.full_diagnostics = dump.FullDiagnostics();
+        market.option_order_pending = std::ranges::any_of(orders.live, [](const auto& item) {
             return item.second.option && item.second.leaves > 0;
         });
         const double strike_before = strategy.strike;
         const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, held);
-        dump.NoteOptionSpreads(slot, time_ns);
-        dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market), strategy);
-        dump.NoteRisk(slot, time_ns, strategy, filled);
-        if (strategy.use_svi) {
-            dump.NoteSvi(slot.slot_id, time_ns, strategy);
+        if (market.full_diagnostics) {
+            dump.NoteOptionSpreads(slot, time_ns);
+            dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market), strategy);
+            dump.NoteRisk(slot, time_ns, strategy, orders.filled);
+            if (strategy.use_svi) {
+                dump.NoteSvi(slot.slot_id, time_ns, strategy);
+            }
+        } else {
+            dump.NoteBooks(slot.slot_id, slot.books);
         }
         if (strategy.strike > 0.0 &&
             (strategy.strike != strike_before || strategy.right != right_before)) {
@@ -344,32 +375,27 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
 }
 
 [[nodiscard]] Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& result,
-                                VolMisprice& strategy, Position& filled,
-                                std::unordered_map<std::uint64_t, LiveOrder>& live, std::uint64_t& next_id,
-                                std::vector<TouchOrder>& intentions, std::vector<LegDesc>& legs,
-                                std::unordered_set<std::string>& seen, int& last_day, double tick_size,
-                                SessionDump& dump) {
+                                VolMisprice& strategy, OrderState& orders, InstrumentState& instruments,
+                                double tick_size, SessionDump& dump) {
 #if CMF_HOT_LOG
     const auto t0 = std::chrono::steady_clock::now();
 #endif
     const int trades = CountTrades(tick);
+    const auto previous_books = result.books.slots().empty() ? 0 : result.books.slots().front().books.size();
     result.books.Apply(tick);
-    ApplyOwnFills(tick, live, filled, dump);
+    orders.ApplyFills(tick, dump);
     if (result.books.slots().empty()) {
         return Err("tick has no slots");
     }
 #if CMF_HOT_LOG
     const auto t1 = std::chrono::steady_clock::now();
 #endif
-    bool changed = NoteArrivals(tick, tick_size, legs, seen);
     const int day = ClockDay(tick.pop_ts_ns);
-    if (last_day != 0 && day != last_day) {
-        changed = DropExpired(result.books, legs, seen, day) || changed;
+    if (const int expired = orders.ExpiredExposure(strategy.expiry_date, day); expired != 0) {
+        return Err("expiry " + std::to_string(expired) + " passed with open positions or unresolved IOC orders");
     }
-    last_day = day;
-    if (changed) {
-        BindLegs(result.books, strategy, legs);
-    }
+    const bool new_books = result.books.slots().front().books.size() != previous_books;
+    instruments.Update(result.books, tick, strategy, day, tick_size, new_books);
     result.trades += trades;
     ++result.ticks;
     if (result.ticks <= 1 || result.ticks % 5000 == 0) {
@@ -379,11 +405,11 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
     const auto t2 = std::chrono::steady_clock::now();
     const auto t3 = t2;
 #endif
-    CollectOrders(strategy, result.books, filled, live, tick.pop_ts_ns, intentions, dump);
+    CollectOrders(strategy, result.books, orders, tick.pop_ts_ns, dump);
 #if CMF_HOT_LOG
     const auto t4 = std::chrono::steady_clock::now();
 #endif
-    if (Status status = SendOrders(link, intentions, live, next_id, result, tick.pop_ts_ns); !status) {
+    if (Status status = orders.Send(link, result, tick.pop_ts_ns); !status) {
         return status;
     }
     transport::EncodeBusAdvanceInto(link.encode_buf);
@@ -420,13 +446,8 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
 
 [[nodiscard]] Status DriveTicks(FeedLink& link, FeedResult& result, VolMisprice& strategy,
                                   double tick_size, SessionDump& dump) {
-    Position filled;
-    std::unordered_map<std::uint64_t, LiveOrder> live;
-    std::uint64_t next_id = 1;
-    std::vector<TouchOrder> intentions;
-    std::vector<LegDesc> legs;
-    std::unordered_set<std::string> seen;
-    int last_day = 0;
+    OrderState orders;
+    InstrumentState instruments;
     transport::BusTick tick;
     transport::BusMsgType type{};
     for (;;) {
@@ -455,8 +476,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
         if (!transport::DecodeBusTick(link.payload.data(), link.payload.size(), tick)) {
             return Err("bad Tick");
         }
-        if (Status status = HandleTick(link, tick, result, strategy, filled, live, next_id, intentions, legs,
-                                       seen, last_day, tick_size, dump);
+        if (Status status = HandleTick(link, tick, result, strategy, orders, instruments, tick_size, dump);
             !status) {
             for (const SlotBooks& slot : result.books.slots()) {
                 dump.NoteBooks(slot.slot_id, slot.books);

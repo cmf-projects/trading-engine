@@ -23,10 +23,12 @@ struct Target {
 };
 
 struct Market {
-    Chain chain;
+    // Borrowed for the synchronous strategy and diagnostic calls on this tick.
+    const Chain& chain;
     // Venue clock of this tick. Realized vol samples the futures mid on it.
     std::uint64_t time_ns = 0;
     bool option_order_pending = false;
+    bool full_diagnostics = true;
 };
 
 class Strategy {

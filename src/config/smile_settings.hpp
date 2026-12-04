@@ -1,7 +1,6 @@
 #pragma once
 #include <cstdint>
 #include <string>
-#include <iosfwd>
 #include <toml++/toml.hpp>
 
 namespace te {
@@ -22,6 +21,6 @@ struct SmileSettings {
     std::int64_t svi_max_quote_age_ns = 60'000'000'000ULL;
 };
 SmileSettings ReadSmileSettings(const toml::table& root);
-void WriteSmileSettings(std::ostream&, const SmileSettings&);
+toml::table SmileSettingsTable(const SmileSettings&);
 void ValidateSmileSettings(const SmileSettings&);
 } // namespace te

@@ -147,6 +147,10 @@ void TestTouchAge() {
     tick.slots[0].books[0] = Diff("F", {}, {Lvl(11, 0)});
     books.Apply(tick);
     CHECK(!book->fresh(112, 5));
+    tick.pop_ts_ns = 115;
+    tick.slots[0].books[0] = Keyframe("F", {}, {Lvl(12, 1)});
+    books.Apply(tick);
+    CHECK(book->bids.empty() && !book->bid_time_ns && book->ask_time_ns == 115);
 }
 
 void TestIgnoresStoragePastLivePrefix() {

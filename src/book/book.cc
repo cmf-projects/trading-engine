@@ -63,6 +63,7 @@ void ApplySide(std::vector<Level>& levels, const std::vector<transport::BusBookL
         return;
     }
 
+    bool added = false;
     for (const transport::BusBookLevel& level : patch) {
         const auto it = std::find_if(levels.begin(), levels.end(), [&](const Level& have) {
             return have.price == level.price;
@@ -78,8 +79,11 @@ void ApplySide(std::vector<Level>& levels, const std::vector<transport::BusBookL
             continue;
         }
         levels.push_back(Level{.price = level.price, .qty = level.qty});
+        added = true;
     }
-    SortSide(levels, higher_first);
+    if (added) {
+        SortSide(levels, higher_first);
+    }
 }
 
 void ApplyUpdate(Book& book, const transport::BusBookUpdate& update, std::uint64_t now) {

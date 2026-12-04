@@ -1,5 +1,6 @@
 #include "app/session_dump.hpp"
 #include "strategy/gamma_scalping/gamma_score.hpp"
+#include "strategy/gamma_scalping/numeric.hpp"
 
 #include "book/book.hpp"
 #include "book/chain.hpp"
@@ -192,36 +193,65 @@ void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::ui
     fill.decision_time_ns = order.decision_time_ns;
     Slot& slot = slots_[slot_id];
     const double signed_qty = fill.sign * static_cast<double>(qty);
-    auto& holding = slot.positions[fill.instrument];
+    auto [it, first_instrument_fill] = slot.positions.try_emplace(fill.instrument);
+    auto& holding = it->second;
+    if (first_instrument_fill) {
+        slot.first_fill_order.push_back(fill.instrument);
+    }
     holding.scale = fill.scale;
-    slot.cash -= signed_qty * fill.price * fill.scale;
+    slot.unit_scale &= fill.scale == 1;
+    const double gross = signed_qty * fill.price * fill.scale;
+    slot.cash -= gross;
+    holding.cash -= gross;
     if (order.option) {
         fill.option_cost =
             MeasureOptionFill(holding.qty, order.sign, qty, fill.price, order.decision_mid, fill.scale,
                               cfg_.option_entry_commission, cfg_.OptionExitCommission(fill.instrument));
-        slot.cash -= fill.option_cost->commission;
+        const auto& cost = *fill.option_cost;
+        slot.cash -= cost.commission;
+        holding.cash -= cost.commission;
+        holding.realized -= cost.commission;
+        slot.option_commission += cost.commission;
+        slot.option_spread += cost.spread.value_or(0);
+        slot.option_fills_without_mid += !cost.spread;
+
+        const double closed_long = std::min(std::max(holding.qty, 0.0), std::max(-signed_qty, 0.0));
+        const double opened_long = std::max(signed_qty + std::min(holding.qty, 0.0), 0.0);
+        const double premium_change = opened_long * fill.price - closed_long * holding.avg;
+        slot.long_premium += premium_change;
+        slot.peak_long_premium = std::max(slot.peak_long_premium, slot.long_premium);
+        slot.long_premium_pnl += premium_change * fill.scale;
+        slot.peak_premium_pnl = std::max(slot.peak_premium_pnl, slot.long_premium_pnl);
+        slot.short_option_opened |= holding.qty + signed_qty < 0;
     } else {
         ++slot.hedge_fills;
         slot.hedge_volume += qty;
         slot.hedge_cost += signed_qty * (fill.price - order.decision_mid) * fill.scale;
     }
-    holding.qty += signed_qty;
-    slot.traded.insert(fill.instrument);
-    slot.fills.push_back(std::move(fill));
+    ApplyInventory(holding.qty, holding.avg, holding.realized, signed_qty, fill.price, fill.scale);
+    if (slot.fill_count++ == 0) {
+        slot.first_fill_time = time_ns;
+    }
+    slot.last_fill_time = time_ns;
+    slot.pending_fills.push_back(std::move(fill));
     const int batch = cfg_.dump_batch_trades > 0 ? cfg_.dump_batch_trades : 20;
-    if (static_cast<int>(slot.fills.size() - slot.flushed) >= batch) {
+    if (slot.pending_fills.size() >= static_cast<std::size_t>(batch)) {
         WriteTrades(slot_id, slot, false);
     }
 }
 
 void SessionDump::NoteBooks(std::uint32_t slot_id, const std::vector<Book>& books) {
     const auto it = slots_.find(slot_id);
-    if (it == slots_.end() || it->second.traded.empty()) {
+    if (it == slots_.end() || it->second.positions.empty()) {
         return;
     }
     Slot& slot = it->second;
     for (const Book& book : books) {
-        if (book.bids.empty() || book.asks.empty() || !slot.traded.contains(book.component_id)) {
+        if (book.bids.empty() || book.asks.empty()) {
+            continue;
+        }
+        auto holding = slot.positions.find(book.component_id);
+        if (holding == slot.positions.end()) {
             continue;
         }
         const std::optional<double> bid = PriceToDouble(book.bids.front().price, tick_size_);
@@ -229,7 +259,7 @@ void SessionDump::NoteBooks(std::uint32_t slot_id, const std::vector<Book>& book
         if (!bid || !ask || !(*ask >= *bid)) {
             continue;
         }
-        slot.marks[book.component_id] = 0.5 * (*bid + *ask);
+        holding->second.mark = 0.5 * (*bid + *ask);
     }
 }
 
@@ -255,12 +285,11 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
         if (pos.qty == 0) {
             continue;
         }
-        auto it = slot.marks.find(id);
-        if (it == slot.marks.end()) {
+        if (!pos.mark) {
             equity = NAN;
             break;
         }
-        equity += pos.qty * it->second * pos.scale;
+        equity += pos.qty * *pos.mark * pos.scale;
     }
     const auto& g = strategy.hedge_greeks;
     const auto quote =
@@ -287,9 +316,7 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
 }
 
 void SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass) {
-    const bool pending = slot.flushed < slot.fills.size();
-    const bool empty_final = final_pass && slot.fills.empty() && !slot.wrote;
-    if (!pending && !empty_final) {
+    if (slot.pending_fills.empty() && (!final_pass || slot.trade_bytes != 0)) {
         return;
     }
     const std::string dir = Dir(slot_id);
@@ -300,13 +327,22 @@ void SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass
         return;
     }
     const std::string path = dir + "/trades_" + Mode(cfg_) + ".tsv";
-    std::ofstream out(path, slot.wrote ? std::ios::app : std::ios::trunc);
+    const bool append = slot.trade_bytes != 0;
+    if (append && slot.retry_trades) {
+        // A failed write may have left a partial batch on disk.
+        std::filesystem::resize_file(path, slot.trade_bytes, error);
+        if (error) {
+            LOG_ERROR("restore dump trades {} {}", path, error.message());
+            return;
+        }
+    }
+    std::ofstream out(path, append ? std::ios::app | std::ios::ate : std::ios::trunc);
     if (!out) {
         LOG_ERROR("dump trades {}", path);
         return;
     }
     out.precision(17);
-    if (!slot.wrote) {
+    if (!append) {
         out << "mode\t" << Mode(cfg_) << "\n";
         out << "population\t" << cfg_.population_id << "\n";
         out << "slot\t" << slot_id << "\n";
@@ -314,10 +350,8 @@ void SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass
                "ns\tdecision_mid\topening_"
                "qty\tclosing_qty\tactual_option_spread_cost\tactual_option_commission\tactual_option_total_"
                "cost\tpnl_currency\n";
-        slot.wrote = true;
     }
-    for (std::size_t i = slot.flushed; i < slot.fills.size(); ++i) {
-        const Fill& fill = slot.fills[i];
+    for (const Fill& fill : slot.pending_fills) {
         out << "fill\t" << fill.time_ns << "\t" << fill.order_id << "\t" << fill.instrument << "\t";
         if (fill.right == 'C' || fill.right == 'P') {
             out << fill.right;
@@ -350,7 +384,17 @@ void SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass
         }
         out << '\t' << cfg_.pnl_currency << '\n';
     }
-    slot.flushed = slot.fills.size();
+    out.flush();
+    const auto end = out.tellp();
+    out.close();
+    if (!out || end < 0) {
+        slot.retry_trades = true;
+        LOG_ERROR("write dump trades {}", path);
+        return;
+    }
+    slot.trade_bytes = static_cast<std::uintmax_t>(end);
+    slot.retry_trades = false;
+    slot.pending_fills.clear();
 }
 
 void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const VolMisprice& strategy) const {
@@ -359,109 +403,37 @@ void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const Vo
     if (!out) {
         return;
     }
-    struct Lot {
-        double pos = 0;
-        double avg = 0;
-        double scale = 1;
-        double realized = 0;
-        double cash = 0;
-    };
-    std::vector<std::pair<std::string, Lot>> lots;
-    double long_premium = 0;
-    double peak_long_premium = 0;
-    double long_premium_pnl = 0, peak_premium_pnl = 0, option_commission = 0, option_spread = 0;
-    std::size_t option_fills_without_mid = 0;
-    bool unit_scale = true;
-    bool short_option_opened = false;
-    double first = 0;
-    double last = 0;
-    for (std::size_t i = 0; i < slot.fills.size(); ++i) {
-        const Fill& fill = slot.fills[i];
-        if (i == 0) {
-            first = static_cast<double>(fill.time_ns);
-        }
-        last = static_cast<double>(fill.time_ns);
-        Lot* lot = nullptr;
-        for (auto& item : lots) {
-            if (item.first == fill.instrument) {
-                lot = &item.second;
-                break;
-            }
-        }
-        if (lot == nullptr) {
-            lots.emplace_back(fill.instrument, Lot{});
-            lot = &lots.back().second;
-        }
-        const double qty = static_cast<double>(fill.sign) * static_cast<double>(fill.qty);
-        lot->scale = fill.scale;
-        unit_scale &= fill.scale == 1;
-        lot->cash -= qty * fill.price * fill.scale;
-        if (const auto& c = fill.option_cost) {
-            option_commission += c->commission;
-            option_spread += c->spread.value_or(0);
-            option_fills_without_mid += !c->spread;
-            lot->cash -= c->commission;
-            lot->realized -= c->commission;
-        }
-        const double pos = lot->pos;
-        if (fill.option_cost) {
-            const double closed_long = std::min(std::max(pos, 0.0), std::max(-qty, 0.0));
-            const double opened_long = std::max(qty + std::min(pos, 0.0), 0.0);
-            long_premium += opened_long * fill.price - closed_long * lot->avg;
-            peak_long_premium = std::max(peak_long_premium, long_premium);
-            long_premium_pnl += (opened_long * fill.price - closed_long * lot->avg) * fill.scale;
-            peak_premium_pnl = std::max(peak_premium_pnl, long_premium_pnl);
-            short_option_opened |= pos + qty < 0.0;
-        }
-        if (pos == 0.0 || (pos > 0.0) == (qty > 0.0)) {
-            const double next = pos + qty;
-            lot->avg = next == 0.0 ? 0.0 : (lot->avg * pos + fill.price * qty) / next;
-            lot->pos = next;
-            continue;
-        }
-        const double close = std::min(std::abs(pos), std::abs(qty));
-        const double direction = pos > 0.0 ? 1.0 : -1.0;
-        lot->realized += direction * (fill.price - lot->avg) * close * fill.scale;
-        const double left = std::abs(pos) - close;
-        const double opened = std::abs(qty) - close;
-        if (left > 0.0) {
-            lot->pos = direction * left;
-        } else if (opened > 0.0) {
-            lot->pos = -direction * opened;
-            lot->avg = fill.price;
-        } else {
-            lot->pos = 0.0;
-            lot->avg = 0.0;
-        }
-    }
     double cash = 0;
     double realized = 0;
     double pnl = 0;
     bool marked = true;
-    for (const auto& item : lots) {
-        cash += item.second.cash;
-        realized += item.second.realized;
-        if (item.second.pos == 0.0) {
+    int open_positions = 0;
+    for (const auto& id : slot.first_fill_order) {
+        const auto& holding = slot.positions.at(id);
+        cash += holding.cash;
+        realized += holding.realized;
+        if (holding.qty == 0) {
             continue;
         }
-        const auto mark = slot.marks.find(item.first);
-        if (mark == slot.marks.end()) {
+        ++open_positions;
+        if (!holding.mark) {
             marked = false;
             continue;
         }
-        pnl += item.second.pos * mark->second * item.second.scale;
+        pnl += holding.qty * *holding.mark * holding.scale;
     }
     pnl += cash;
-    const double span_s = (last - first) / 1e9;
+    const double span_s = (static_cast<double>(slot.last_fill_time) -
+                           static_cast<double>(slot.first_fill_time)) / 1e9;
     out << "mode " << Mode(cfg_) << "\n";
     out << "population " << cfg_.population_id << "\n";
     out << "slot " << slot_id << "\n";
-    out << "fills " << slot.fills.size() << "\n";
+    out << "fills " << slot.fill_count << "\n";
     out << "pnl_currency " << cfg_.pnl_currency << "\n"
-        << "option_commission " << option_commission << "\n"
-        << "option_fills_without_mid " << option_fills_without_mid << "\n"
-        << "actual_option_spread_cost " << (option_fills_without_mid ? NAN : option_spread) << "\n"
-        << "actual_option_total_cost " << (option_fills_without_mid ? NAN : option_spread + option_commission)
+        << "option_commission " << slot.option_commission << "\n"
+        << "option_fills_without_mid " << slot.option_fills_without_mid << "\n"
+        << "actual_option_spread_cost " << (slot.option_fills_without_mid ? NAN : slot.option_spread) << "\n"
+        << "actual_option_total_cost " << (slot.option_fills_without_mid ? NAN : slot.option_spread + slot.option_commission)
         << "\n";
     out << "cash " << cash << "\n";
     out << "realized_pnl " << realized << "\n";
@@ -471,38 +443,32 @@ void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const Vo
         out << "pnl -\n";
         out << "note open_unmarked\n";
     }
-    out << "peak_long_option_premium_quote " << peak_long_premium << "\n";
-    out << "peak_long_option_premium " << peak_premium_pnl << "\n";
-    if (marked && peak_premium_pnl > 0 && !short_option_opened) {
-        out << "pnl_pct_on_peak_long_option_premium " << 100 * pnl / peak_premium_pnl << "\n";
+    out << "peak_long_option_premium_quote " << slot.peak_long_premium << "\n";
+    out << "peak_long_option_premium " << slot.peak_premium_pnl << "\n";
+    if (marked && slot.peak_premium_pnl > 0 && !slot.short_option_opened) {
+        out << "pnl_pct_on_peak_long_option_premium " << 100 * pnl / slot.peak_premium_pnl << "\n";
     } else {
         out << "pnl_pct_on_peak_long_option_premium -\n";
     }
-    if (unit_scale && marked && peak_long_premium > 0.0 && !short_option_opened) {
-        out << "pnl_pct_on_peak_long_option_premium_quote " << 100.0 * pnl / peak_long_premium << "\n";
+    if (slot.unit_scale && marked && slot.peak_long_premium > 0.0 && !slot.short_option_opened) {
+        out << "pnl_pct_on_peak_long_option_premium_quote " << 100.0 * pnl / slot.peak_long_premium << "\n";
     } else {
         out << "pnl_pct_on_peak_long_option_premium_quote -\n";
-    }
-    int open_positions = 0;
-    for (const auto& item : lots) {
-        if (item.second.pos != 0.0) {
-            ++open_positions;
-        }
     }
     out << "open_positions " << open_positions << "\n";
     if (open_positions > 0) {
         out << "note negative_pnl_only_after_sale\n";
     }
-    for (const auto& item : lots) {
-        if (item.second.pos == 0.0) {
+    for (const auto& id : slot.first_fill_order) {
+        const auto& holding = slot.positions.at(id);
+        if (holding.qty == 0) {
             continue;
         }
-        out << "open " << item.first << " " << item.second.pos << " " << item.second.avg << " ";
-        const auto mark = slot.marks.find(item.first);
-        if (mark == slot.marks.end()) {
-            out << "-\n";
+        out << "open " << id << " " << holding.qty << " " << holding.avg << " ";
+        if (holding.mark) {
+            out << *holding.mark << "\n";
         } else {
-            out << mark->second << "\n";
+            out << "-\n";
         }
     }
     out << "fair_vol " << strategy.fair_vol << "\n";
@@ -521,13 +487,13 @@ void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const Vo
     };
     write_grid("nodes", strategy.validation_totals.nodes);
     write_grid(strategy.use_svi ? "svi" : "spline", strategy.validation_totals.spline);
-    if (slot.fills.size() >= 2 && span_s > 0.0) {
-        out << "mean_gap_s " << span_s / static_cast<double>(slot.fills.size() - 1) << "\n";
-        out << "fills_per_s " << static_cast<double>(slot.fills.size()) / span_s << "\n";
+    if (slot.fill_count >= 2 && span_s > 0.0) {
+        out << "mean_gap_s " << span_s / static_cast<double>(slot.fill_count - 1) << "\n";
+        out << "fills_per_s " << static_cast<double>(slot.fill_count) / span_s << "\n";
     } else {
         out << "mean_gap_s -\nfills_per_s -\n";
     }
-    if (slot.fills.empty()) {
+    if (slot.fill_count == 0) {
         out << "note no_fills\n";
     }
 }
@@ -537,55 +503,7 @@ void SessionDump::WriteConfig(std::uint32_t slot_id) const {
     if (!out) {
         return;
     }
-    out << "population_id = \"" << cfg_.population_id << "\"\n";
-    out << "fut_dataset = \"" << cfg_.fut_dataset << "\"\n";
-    out << "opt_dataset = \"" << cfg_.opt_dataset << "\"\n";
-    out << "tick_size = \"" << cfg_.tick_size << "\"\n";
-    out << "\n[strategy]\n";
-    out << "mode = \"" << Mode(cfg_) << "\"\n";
-    out << "entry_mode = " << (cfg_.entry_mode == EntryMode::ExpectedPnl ? "\"expected_pnl\"" : "\"iv_gap\"") << "\n";
-    if (cfg_.holding_seconds > 0) {
-        out << std::setprecision(17) << "holding_seconds = " << cfg_.holding_seconds << "\n";
-    }
-    out << "edge_in = " << cfg_.edge_in << "\n";
-    out << "edge_out = " << cfg_.edge_out << "\n";
-    out << "qty = " << cfg_.qty << "\n";
-    out << "position_limit = " << cfg_.position_limit << "\n";
-    out << "allow_reduce_on_invalid_smile = " << std::boolalpha << cfg_.allow_reduce_on_invalid_smile << "\n";
-    out << "hedge_band = " << cfg_.hedge_band << "\n";
-    out << "hedge_spread_mode = \"" << cfg_.hedge_spread_mode << "\"\n";
-    out << "hedge_spread_window_days = " << cfg_.hedge_spread_window_days << "\n";
-    out << "hedge_cost_ticks = " << cfg_.hedge_cost_ticks << "\n";
-    out << "hedge_multiple = " << cfg_.hedge_multiple << "\n";
-    if (cfg_.hedge_max_residual_pct) {
-        out << "hedge_max_residual_pct = " << *cfg_.hedge_max_residual_pct << "\n";
-    }
-    out << "rv_bars = " << cfg_.rv_bars << "\n";
-    out << "q = " << cfg_.strategy_q << "\n";
-    out << "\n[strategy.dump]\n";
-    out << "dir = \"" << (cfg_.dump_dir.empty() ? "dump" : cfg_.dump_dir) << "\"\n";
-    out << "batch_trades = " << cfg_.dump_batch_trades << "\n";
-    out << std::setprecision(17) << "option_multiplier = " << cfg_.option_multiplier << "\n";
-    out << "pnl_currency = " << toml::value{cfg_.pnl_currency} << "\n"
-        << "option_fx_to_pnl = " << cfg_.option_fx_to_pnl << "\n"
-        << "future_fx_to_pnl = " << cfg_.future_fx_to_pnl << "\n"
-        << "future_multiplier = " << cfg_.future_multiplier << "\n"
-        << "option_entry_commission = " << cfg_.option_entry_commission << "\n"
-        << "option_exit_commission = " << cfg_.option_exit_commission << "\n";
-    const auto write_overrides = [&](const char* key, const auto& values) {
-        if (values.empty()) {
-            return;
-        }
-        toml::table overrides;
-        for (const auto& [id, v] : values) {
-            overrides.insert(id, v);
-        }
-        out << "\n[strategy.dump." << key << "]\n" << overrides << "\n";
-    };
-    write_overrides("option_multipliers", cfg_.option_multipliers);
-    write_overrides("option_exit_commissions", cfg_.option_exit_commissions);
-    write_overrides("option_fx_overrides", cfg_.option_fx_overrides);
-    WriteSmileSettings(out, cfg_.smile);
+    te::WriteConfig(out, cfg_);
 }
 
 void SessionDump::WriteModel(std::uint32_t slot_id, const VolMisprice& strategy) const {
@@ -623,7 +541,7 @@ void SessionDump::Finish(const VolMisprice& strategy) {
         WriteSummary(slot_id, slot, strategy);
         WriteConfig(slot_id);
         WriteModel(slot_id, strategy);
-        LOG_INFO("dump population={} slot={} fills={} dir={}", cfg_.population_id, slot_id, slot.fills.size(), dir);
+        LOG_INFO("dump population={} slot={} fills={} dir={}", cfg_.population_id, slot_id, slot.fill_count, dir);
     }
 }
 
