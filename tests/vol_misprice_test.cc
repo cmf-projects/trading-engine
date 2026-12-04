@@ -1504,32 +1504,82 @@ void TestHedgePointValues() {
                 CHECK(orders.front().qty == static_cast<std::uint64_t>(qty) &&
                       orders.front().side == (sign > 0 ? transport::BusSide::Sell : transport::BusSide::Buy));
 
-                // The live option leaves contribute to order sizing. The risk
-                // remains based on actual fills on both legs.
-                te::Position partial{.option = 5};
+                te::Position partial;
                 std::unordered_map<std::uint64_t, te::LiveOrder> live{
-                    {1, {.option = true, .sign = 1, .leaves = 5}},
+                    {1, {.option = true, .sign = 1, .leaves = 10}},
                 };
                 market.option_order_pending = true;
-                market.accounted_position = te::SeenPosition(partial, live);
-                const auto opening_hedge = strategy.OnTick(market, partial);
                 std::vector<te::TouchOrder> partial_orders;
-                te::OrdersForTarget(opening_hedge, *market.accounted_position, target.quote.option,
-                                    target.quote.future, partial_orders);
+                const auto collect = [&] {
+                    partial_orders.clear();
+                    market.accounted_position = te::SeenPosition(partial, live);
+                    const auto want = strategy.OnTick(market, partial);
+                    te::OrdersForTarget(want, *market.accounted_position, want.quote.option, want.quote.future,
+                                        partial_orders);
+                };
+
+                collect();
+                CHECK(partial_orders.empty() && strategy.hedge_residual == 0);
+
+                transport::BusTrade first_fill{};
+                first_fill.exec_type = transport::BusExecType::Fill;
+                first_fill.qty = 5;
+                first_fill.leaves = 5;
+                te::ApplyOwnTrade(first_fill, live.at(1), partial, market.time_ns);
+                const auto hedge_qty = static_cast<std::uint64_t>(qty / 2);
+                collect();
                 CHECK(partial_orders.size() == 1 && partial_orders.front().component_id == "FUT" &&
-                      partial_orders.front().side == orders.front().side && partial_orders.front().qty == orders.front().qty);
+                      partial_orders.front().side == orders.front().side && partial_orders.front().qty == hedge_qty);
                 CHECK(Near(strategy.hedge_residual, sign * qty / 2., .0001));
-                partial.future = -sign * 2;
-                live[2] = {.option = false, .sign = -sign, .leaves = static_cast<std::uint64_t>(qty - 2)};
+
+                auto dynamic = strategy;
+                dynamic.hedge_band = 0;
+                dynamic.hedge_cost_ticks = 1;
+                dynamic.hedge_multiple = 1.6 / (10 * greeks.gamma * kTick);
+                dynamic.hedge_max_residual_pct = 40;
+                (void)dynamic.OnTick(market, partial);
+                CHECK(Near(dynamic.live_hedge_band, .8 * ratio, .0001));
+
+                live[2] = {.option = false, .sign = -sign, .leaves = hedge_qty};
+                transport::BusTrade hedge_fill{};
+                hedge_fill.exec_type = transport::BusExecType::Fill;
+                hedge_fill.qty = 2;
+                hedge_fill.leaves = hedge_qty - 2;
+                te::ApplyOwnTrade(hedge_fill, live.at(2), partial, market.time_ns);
                 market.future_order_pending = true;
-                market.accounted_position = te::SeenPosition(partial, live);
-                const auto pending = strategy.OnTick(market, partial);
-                partial_orders.clear();
-                te::OrdersForTarget(pending, *market.accounted_position, target.quote.option,
-                                    target.quote.future, partial_orders);
+                collect();
                 CHECK(partial_orders.empty() && Near(strategy.hedge_residual, sign * (qty / 2. - 2), .0001));
+
+                transport::BusTrade hedge_rest{};
+                hedge_rest.exec_type = transport::BusExecType::Fill;
+                hedge_rest.qty = hedge_qty - 2;
+                te::ApplyOwnTrade(hedge_rest, live.at(2), partial, market.time_ns);
+                live.erase(2);
+                market.future_order_pending = false;
+
+                // A second Fill needs the incremental hedge. Cancelling the same
+                // leaves instead leaves the first hedge sufficient.
+                auto second_fill = first_fill;
+                second_fill.leaves = 0;
+                const auto first_position = partial;
+                const auto opening_order = live.at(1);
+                te::ApplyOwnTrade(second_fill, live.at(1), partial, market.time_ns);
+                market.option_order_pending = false;
+                collect();
+                CHECK(partial_orders.size() == 1 && partial_orders.front().component_id == "FUT" &&
+                      partial_orders.front().side == orders.front().side && partial_orders.front().qty == hedge_qty);
+
+                partial = first_position;
+                live.at(1) = opening_order;
+                transport::BusTrade cancel{};
+                cancel.exec_type = transport::BusExecType::Cancel;
+                te::ApplyOwnTrade(cancel, live.at(1), partial, market.time_ns);
+                collect();
+                CHECK(std::ranges::none_of(partial_orders, [](const te::TouchOrder& order) {
+                    return order.component_id == "FUT";
+                }));
+                CHECK(Near(strategy.hedge_residual, 0, .0001));
                 market.accounted_position.reset();
-                market.option_order_pending = market.future_order_pending = false;
 
                 // Forecast the same entry independently of the already-filled strategy tick.
                 if (mode == te::EntryMode::ExpectedPnl) {
