@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace te {
@@ -76,6 +77,8 @@ public:
     void Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry = false);
     // Removes one book. The chain is stale until the next Bind.
     bool Drop(std::uint32_t slot_id, const std::string& component_id);
+    // Removes these books from every slot. Rebind the chains before using them.
+    void DropMany(const std::unordered_set<std::string>& component_ids);
 
     void Apply(const transport::BusTick& tick);
 

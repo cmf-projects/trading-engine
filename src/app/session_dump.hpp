@@ -10,6 +10,7 @@
 #include "strategy/gamma_scalping/vol_misprice.hpp"
 #include "transport/bus_messages.hpp"
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <fstream>
@@ -83,6 +84,19 @@ private:
         bool retry_trades = false;
     };
 
+    struct DiagnosticLog {
+        const char* name;
+        std::ofstream Slot::*stream;
+    };
+    static constexpr std::array kDiagnosticLogs{
+        DiagnosticLog{"svi_fits.tsv", &Slot::svi_log},
+        DiagnosticLog{"hedge_risk.tsv", &Slot::risk_log},
+        DiagnosticLog{"gamma_scores.tsv", &Slot::gamma_log},
+        DiagnosticLog{"option_spread_estimates.tsv", &Slot::spread_log},
+        DiagnosticLog{"gamma_exit.tsv", &Slot::exit_log},
+    };
+
+    [[nodiscard]] std::string LogPath(std::uint32_t slot_id, std::ofstream Slot::*stream) const;
     [[nodiscard]] std::expected<void, std::string> BeginSlot(std::uint32_t slot_id, Slot&);
     Slot& SlotFor(std::uint32_t slot_id);
     [[nodiscard]] std::expected<void, std::string> WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass);
