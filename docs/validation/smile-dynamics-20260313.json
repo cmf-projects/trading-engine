@@ -1,0 +1,16 @@
+{
+  "version":1,
+  "model":"raw_svi_iv_rls",
+  "variance_roll":"fixed_total_variance",
+  "expiries":{
+    "20260612":{
+      "alpha":0.47517667700828548,
+      "beta":0.11142038418292861,
+      "p00":0.64273042543914261,
+      "p01":-0.091115480700881643,
+      "p11":0.01656573357659227,
+      "observations":35980,
+      "trained":true
+    }
+  }
+}
