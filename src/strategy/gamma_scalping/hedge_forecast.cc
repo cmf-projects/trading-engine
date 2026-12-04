@@ -42,7 +42,7 @@ Initial Opening(const HedgeContract& c, const HedgeForecastMarket& m, const Hedg
     const double gamma = c.futures_per_delta * c.gamma;
     const double band = policy.Band(gamma, delta, m.tick, m.cost_ticks);
     const double starting = c.starting_position.value_or(0);
-    const double target = c.starting_position ? FuturesHedgeTarget(delta, starting, band) : -delta;
+    const double target = FuturesHedgeTarget(delta, starting, band);
     const int adjustment = FuturesOrderQuantity(target - starting);
     return {starting + adjustment, adjustment, band, gamma};
 }
