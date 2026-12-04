@@ -14,6 +14,8 @@
 #include <unistd.h>
 
 namespace {
+constexpr auto kForecastMethods = {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::FastMonteCarlo,
+                                   te::HedgeCostMethod::MonteCarlo};
 
 int g_failures = 0;
 
@@ -755,6 +757,7 @@ void TestGammaPnlControl() {
     strategy.strike = 0;
     strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
     strategy.entry.holding_seconds = .1 * te::kSecondsPerYear;
+    strategy.entry.hedge_cost.time_step_seconds = 18000;
     strategy.fair_vol = .30;
     auto future = MakeBook(100, 100);
     // At zero rates both specified theta/gamma ratios imply IV = sqrt(.05).
@@ -894,7 +897,7 @@ void TestExpiryRebind() {
 }
 
 void TestFlattenHedgeAfterOptionFill() {
-    for (int initial_future : {1, -1, 5, -5}) {
+    for (int initial_future : {1, -1, -3, 2}) {
         auto strategy = MakeStrategy();
         strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
         strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
@@ -969,18 +972,88 @@ void TestFlattenHedgeAfterOptionFill() {
             CHECK(tick().future == 0 && orders.empty() && strategy.hedge_residual == 0);
             continue;
         }
-        fill.qty = 2;
-        fill.leaves = 3;
+        fill.qty = 1;
+        fill.leaves = quantity - 1;
         te::ApplyOwnTrade(fill, live.at(2), filled, market.time_ns);
-        CHECK(filled.future == (sell ? 3 : -3) && live.at(2).leaves == 3);
+        CHECK(filled.future == (sell ? 1 : -1) * static_cast<double>(quantity - 1) &&
+              live.at(2).leaves == quantity - 1);
         ++market.time_ns;
         CHECK(te::SeenPosition(filled, live).future == 0);
         CHECK(tick().future == filled.future && orders.empty());
         CHECK(strategy.hedge_residual == filled.future);
         fill.exec_type = transport::BusExecType::Cancel;
         te::ApplyOwnTrade(fill, live.at(2), filled, market.time_ns);
-        CHECK(tick().future == 0 && orders.size() == 1 && orders.front().qty == 3);
+        CHECK(tick().future == 0 && orders.size() == 1 && orders.front().qty == quantity - 1);
     }
+}
+
+void TestProtectiveHedgeAfterPartialCloseFill() {
+    auto strategy = MakeStrategy();
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+    strategy.entry.holding_seconds = 30;
+    strategy.fair_vol = .1;
+    strategy.hedge_band = .55;
+    strategy.svi_max_quote_age_ns = 10;
+    auto future = MakeBook(99, 101);
+    auto option = MakeBook(Premium(.2), Premium(.2));
+    future.component_id = "FUT";
+    option.component_id = "OPTION";
+    const auto chain = MakeChain(future, option);
+    te::Market market{chain, 100};
+    future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = market.time_ns;
+    te::Position filled{.option = 6, .future = -3, .first_long_fill_ns = 0};
+    const auto initial = strategy.OnTick(market, filled);
+    CHECK(initial.option == 0 && initial.future == -3);
+
+    te::LiveOrder sale{.option = true, .sign = -1, .leaves = 6};
+    market.option_order_pending = market.option_sell_pending = true;
+    ++market.time_ns;
+    const auto delayed = strategy.OnTick(market, filled);
+    CHECK(delayed.option == 6 && delayed.future == -3);
+    const double before = strategy.hedge_residual;
+
+    transport::BusTrade fill{};
+    fill.exec_type = transport::BusExecType::Fill;
+    fill.qty = 4;
+    fill.leaves = 2;
+    ++market.time_ns;
+    te::ApplyOwnTrade(fill, sale, filled, market.time_ns);
+    const auto protect = strategy.OnTick(market, filled);
+    CHECK(protect.option == 2 && protect.future == -1);
+    CHECK(Near(strategy.hedge_residual, before - 4 * strategy.hedge_greeks.delta(), 1e-12));
+    std::vector<te::TouchOrder> orders;
+    te::OrdersForTarget(protect, filled, nullptr, &future, orders);
+    CHECK(orders.size() == 1 && orders.front().side == transport::BusSide::Buy && orders.front().qty == 2);
+
+    te::LiveOrder hedge{.option = false, .sign = 1, .leaves = 2};
+    market.future_order_pending = true;
+    fill.qty = 1;
+    fill.leaves = 1;
+    te::ApplyOwnTrade(fill, hedge, filled, market.time_ns);
+    CHECK(strategy.OnTick(market, filled).future == -2);
+
+    transport::BusTrade cancel{};
+    cancel.exec_type = transport::BusExecType::Cancel;
+    te::ApplyOwnTrade(cancel, sale, filled, market.time_ns);
+    te::ApplyOwnTrade(cancel, hedge, filled, market.time_ns);
+    market.option_order_pending = market.option_sell_pending = market.future_order_pending = false;
+    strategy.fair_vol = .005;
+    const auto retry = strategy.OnTick(market, filled);
+    CHECK(retry.option == 0 && retry.future == -1);
+
+    sale.leaves = 2;
+    hedge.leaves = 1;
+    market.future_order_pending = true;
+    fill.qty = 2;
+    fill.leaves = 0;
+    te::ApplyOwnTrade(fill, sale, filled, market.time_ns);
+    strategy.hedge_band = 10;
+    CHECK(strategy.OnTick(market, filled).future == -2);
+    fill.qty = 1;
+    te::ApplyOwnTrade(fill, hedge, filled, market.time_ns);
+    market.future_order_pending = false;
+    CHECK(filled.future == -1 && strategy.OnTick(market, filled).future == 0);
 }
 
 void TestFlatOptionHedgeGates() {
@@ -1119,7 +1192,7 @@ void TestHoldVsCloseHedgeCosts() {
         const double inventory = right == te::OptionRight::Call ? -2 : 2;
         market.filled = {.option = 2, .future = inventory, .first_long_fill_ns = 0};
         const auto initial = strategy;
-        for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+        for (auto method : kForecastMethods) {
             strategy = initial;
             strategy.entry.hedge_cost.method = method;
             const auto target = strategy.OnTick(market, market.filled);
@@ -1268,7 +1341,7 @@ void TestInitialHedgeAgainstOrder() {
         future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = market.time_ns;
 
         for (double band : {3., 3.25}) {
-            for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+            for (auto method : kForecastMethods) {
                 auto strategy = MakeStrategy();
                 strategy.strike = strike;
                 strategy.right = right;
@@ -1317,6 +1390,51 @@ void TestInitialHedgeAgainstOrder() {
                 }
             }
         }
+    }
+}
+
+void TestForecastRebalanceAgainstOrder() {
+    auto strategy = MakeStrategy();
+    strategy.strike = 99.975;
+    strategy.qty = strategy.position_limit = 6;
+    strategy.fair_vol = .35;
+    strategy.hedge_band = .55;
+    constexpr auto right = te::OptionRight::Call;
+    te::Black76 option{100, strategy.strike, .2, 120 / te::kSecondsPerYear, 1};
+    strategy.expiry = option.expiry;
+    const auto greeks = te::PriceGreeks(right, option);
+    auto future = MakeBook(100, 100);
+    future.component_id = "FUT";
+    auto call = MakeBook(greeks.price, greeks.price);
+    call.component_id = "CALL";
+    const te::Leg legs[] = {{&future, kTick, te::LegKind::Future, 20260615, 0},
+                            {&call, kTick, te::LegKind::Call, 20260615, strategy.strike}};
+    const auto chain = te::BuildChain(legs);
+    te::Market market{chain, 100};
+    call.bid_time_ns = call.ask_time_ns = future.bid_time_ns = future.ask_time_ns = market.time_ns;
+    const te::Position filled{.option = 6, .future = -4};
+    CHECK(strategy.OnTick(market, filled).future == -4);
+
+    const te::HedgeContract contract{option, right, strategy.entry.FuturesPerDelta(call.component_id, filled.option),
+                                     greeks.delta, greeks.gamma, {}, filled.future};
+    constexpr auto review_seconds = 60;
+    market.time_ns += review_seconds * 1'000'000'000ULL;
+    call.bid_time_ns = call.ask_time_ns = future.bid_time_ns = future.ask_time_ns = market.time_ns;
+    option.expiry -= review_seconds / te::kSecondsPerYear;
+    strategy.expiry = option.expiry;
+    call.bids.front().price = call.asks.front().price = Grid(te::PriceGreeks(right, option).price);
+    const auto review = strategy.OnTick(market, filled);
+    CHECK(review.future == -5);
+    std::vector<te::TouchOrder> orders;
+    te::OrdersForTarget(review, filled, &call, &future, orders);
+    CHECK(orders.size() == 1 && orders.front().side == transport::BusSide::Sell && orders.front().qty == 1);
+
+    const auto unwind = strategy.OnTick(market, {.future = review.future});
+    CHECK(unwind.future == 0);
+    for (const auto method : kForecastMethods) {
+        const auto out = te::ForecastHedges(std::span(&contract, 1), {100, 0, 90, kTick, 1, 2}, strategy,
+                                            {true, method, 16, review_seconds, 42}).front();
+        CHECK(out && out->initial == 0 && out->count == 1 && out->volume == 1 && out->closing == 10);
     }
 }
 
@@ -1406,6 +1524,7 @@ void TestExpectedPnlEntry() {
     strategy.strike = 0;
     strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
     strategy.entry.holding_seconds = .1 * te::kSecondsPerYear;
+    strategy.entry.hedge_cost.time_step_seconds = 18000;
     strategy.qty = 5;
     strategy.position_limit = 2;
     strategy.edge_in = .08;
@@ -1448,7 +1567,7 @@ void TestExpectedPnlEntry() {
     CHECK(std::abs(strategy.filter.level - strategy.fair_vol) < strategy.edge_in);
     CHECK(strategy.strike == 115 && strategy.right == te::OptionRight::Put);
     const auto held = strategy;
-    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+    for (auto method : kForecastMethods) {
         strategy = initial;
         strategy.entry.hedge_cost = {false, method, 100, 18000, 42};
         strategy.entry.futures_fee_per_contract = .12;
@@ -1474,7 +1593,7 @@ void TestExpectedPnlEntry() {
     strategy.entry.option_exit_commissions["call100"] = 2;
     buys = enter();
     CHECK(buys.size() == 1 && buys[0].component_id == "put115" && strategy.entry_decisions.at(&a).pnl.net() < 0);
-    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+    for (auto method : kForecastMethods) {
         auto full = initial;
         full.entry.option_exit_commissions["call100"] = 2;
         full.entry.hedge_cost = {true, method, 100, 18000, 42};
@@ -2114,6 +2233,7 @@ int main() {
     TestSplineCloseWithStaleFuture();
     TestExpiryRebind();
     TestFlattenHedgeAfterOptionFill();
+    TestProtectiveHedgeAfterPartialCloseFill();
     TestFlatOptionHedgeGates();
     TestExitPnLArithmetic();
     TestHoldVsCloseOverridesGap();
@@ -2121,6 +2241,7 @@ int main() {
     TestHoldVsCloseFillClock();
     TestHoldVsCloseExpiryDeadline();
     TestInitialHedgeAgainstOrder();
+    TestForecastRebalanceAgainstOrder();
     TestHedgePointValues();
     TestExpectedPnlEntry();
     TestFlatScanPicksRicherStrike();

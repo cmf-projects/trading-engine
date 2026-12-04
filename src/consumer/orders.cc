@@ -35,6 +35,11 @@ void ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position&
         if (order.option) {
             const int before = position.option;
             position.option += signed_qty;
+            if (before == 0 || position.option == 0 || (before > 0) != (position.option > 0)) {
+                position.option_partially_closed = false;
+            } else if ((before > 0) != (signed_qty > 0) && signed_qty != 0) {
+                position.option_partially_closed = true;
+            }
             if (position.option <= 0) {
                 position.first_long_fill_ns.reset();
             } else if (before <= 0) {

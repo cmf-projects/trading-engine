@@ -74,6 +74,7 @@ void ReadHedgeCost(const toml::table& root, HedgeCostSettings& cfg) {
     }
     const auto method = OptionalString(*table, "method", "analytical");
     if (method == "monte_carlo") cfg.method = HedgeCostMethod::MonteCarlo;
+    else if (method == "fast_monte_carlo") cfg.method = HedgeCostMethod::FastMonteCarlo;
     else if (method != "analytical") throw std::runtime_error("unknown hedge_cost.method");
     if (!table->contains("monte_carlo")) return;
     const auto* mc = (*table)["monte_carlo"].as_table();

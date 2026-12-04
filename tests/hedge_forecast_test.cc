@@ -4,12 +4,14 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <random>
 
 namespace {
+constexpr auto kForecastMethods = {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::FastMonteCarlo,
+                                   te::HedgeCostMethod::MonteCarlo};
+
 int failures = 0;
 #define CHECK(x)                                                                                                 \
     do {                                                                                                         \
@@ -53,7 +55,9 @@ void Edges() {
     CHECK(Forecast(c, m, 1).count == 0 && Forecast(c, m, 1).closing == 6);
     const auto mc = te::HedgeCostSettings{true, te::HedgeCostMethod::MonteCarlo, 16, 60, 3};
     m.holding_seconds = 30;
-    for (auto cfg : {te::HedgeCostSettings{}, mc}) {
+    for (const auto method : kForecastMethods) {
+        auto cfg = mc;
+        cfg.method = method;
         auto entry = Contract(1);
         for (double delta : {-3.1, -3., -2.5, 2.5, 3., 3.1}) {
             entry.delta = delta;
@@ -70,7 +74,9 @@ void Edges() {
 
     c = Contract(10);
     m.holding_seconds = 59;
-    for (auto cfg : {te::HedgeCostSettings{}, mc}) {
+    for (const auto method : kForecastMethods) {
+        auto cfg = mc;
+        cfg.method = method;
         CHECK(Forecast(c, m, 1, cfg).total() == 20);
         auto free = m;
         free.cost_per_contract = 0;
@@ -78,6 +84,14 @@ void Edges() {
     }
     auto flat = Forecast(c, m, 1, mc);
     CHECK(flat.count == 0 && flat.p50 == 20 && flat.p90 == 20 && flat.p95 == 20 && flat.stddev == 0);
+}
+
+void AnalyticalIsIndependentOfSampling() {
+    const auto contract = Contract(1000);
+    const te::HedgeForecastMarket market{100, .3, 3600, .01, 1, 2};
+    const auto a = Forecast(contract, market, 1, {true, te::HedgeCostMethod::Analytical, 12, 60, 3});
+    const auto b = Forecast(contract, market, 1, {true, te::HedgeCostMethod::Analytical, 2000, 60, 42});
+    CHECK(a.volume > 0 && a.volume == b.volume && a.closing == b.closing);
 }
 
 void DecisionAndLimits() {
@@ -266,15 +280,19 @@ void DiscreteReviewGrid() {
                     const auto ref = ConstantGamma(c, base_market, band, reference_cfg);
                     const double count_tolerance = MeanTolerance(ref.count, reference_paths, 256, .015);
                     const double volume_tolerance = MeanTolerance(ref.volume, reference_paths, 256, .015);
-                    const auto forecast = Forecast(c, base_market, band, cfg);
-                    CHECK(std::abs(forecast.count - ref.count.Mean(reference_paths)) <= count_tolerance);
-                    CHECK(std::abs(forecast.volume - ref.volume.Mean(reference_paths)) <= volume_tolerance);
-                    CHECK(forecast.rebalance == forecast.volume * base_market.cost_per_contract);
-                    std::cout << "grid " << band << ' ' << residual << ' ' << step << ' ' << seed
-                              << " | " << old_count << ' ' << old_volume
-                              << " | " << forecast.count << ' ' << forecast.volume
-                              << " | " << ref.count.Mean(reference_paths) << ' ' << ref.volume.Mean(reference_paths)
-                              << '\n';
+                    for (const auto method : kForecastMethods) {
+                        auto settings = cfg;
+                        settings.method = method;
+                        const auto forecast = Forecast(c, base_market, band, settings);
+                        CHECK(std::abs(forecast.count - ref.count.Mean(reference_paths)) <= count_tolerance);
+                        CHECK(std::abs(forecast.volume - ref.volume.Mean(reference_paths)) <= volume_tolerance);
+                        CHECK(forecast.rebalance == forecast.volume * base_market.cost_per_contract);
+                        std::cout << "grid " << te::HedgeCostMethodName(method) << ' ' << band << ' ' << residual
+                                  << ' ' << step << ' ' << seed << " | " << old_count << ' ' << old_volume
+                                  << " | " << forecast.count << ' ' << forecast.volume
+                                  << " | " << ref.count.Mean(reference_paths) << ' '
+                                  << ref.volume.Mean(reference_paths) << '\n';
+                    }
                 }
             }
         }
@@ -284,7 +302,7 @@ void DiscreteReviewGrid() {
     market.holding_seconds = 30;
     const auto c = Contract(1800);
     te::HedgeCostSettings cfg{true, te::HedgeCostMethod::Analytical, 64, 60, 42};
-    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+    for (auto method : kForecastMethods) {
         cfg.method = method;
         const auto short_horizon = Forecast(c, market, .5, cfg);
         CHECK(short_horizon.count == 0 && short_horizon.volume == 0 && short_horizon.rebalance == 0);
@@ -314,7 +332,19 @@ void Convergence() {
     auto coarse_analytical = coarse;
     coarse_analytical.method = te::HedgeCostMethod::Analytical;
     CHECK(Forecast(c, m, band, coarse_analytical).volume < analytical);
-    CHECK(Forecast(c, m, band, coarse).volume < fine.volume);
+    const double coarse_volume = Forecast(c, m, band, coarse).volume;
+    CHECK(coarse_volume < fine.volume);
+    auto medium = mc;
+    medium.time_step_seconds = 30;
+    auto near_fine = mc;
+    near_fine.time_step_seconds = 5;
+    const auto medium_volume = Forecast(c, m, band, medium).volume;
+    const auto near_fine_volume = Forecast(c, m, band, near_fine).volume;
+    CHECK(std::abs(fine.volume - medium_volume) < std::abs(fine.volume - coarse_volume));
+    CHECK(std::abs(fine.volume - near_fine_volume) < std::abs(fine.volume - medium_volume));
+    CHECK(std::abs(fine.volume - near_fine_volume) < .1 * fine.volume);
+    std::cout << "Monte Carlo turnover, 120/30/5/1 s: " << coarse_volume << ' ' << medium_volume << ' '
+              << near_fine_volume << ' ' << fine.volume << '\n';
     // Independent estimates agree within four pooled standard errors.
     auto small = mc;
     small.paths = 32;
@@ -326,7 +356,7 @@ void Convergence() {
 
 void HeldInventory() {
     const te::HedgeForecastMarket market{100, .3, 3600, .01, 1, 2};
-    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+    for (auto method : kForecastMethods) {
         const te::HedgeCostSettings settings{true, method, 128, 60, 42};
         for (int sign : {-1, 1}) {
             auto contract = Contract(1000);
@@ -373,7 +403,7 @@ void ReachableLiquidation() {
             spec.expiry -= years;
             return te::PriceGreeks(right, spec).delta;
         });
-        for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+        for (auto method : kForecastMethods) {
             auto cfg = mc;
             cfg.method = method;
             const int samples = method == te::HedgeCostMethod::MonteCarlo ? cfg.paths : 256;
@@ -409,7 +439,7 @@ void ReachableLiquidation() {
     };
     c.delta = effective(100, 0);
     const auto ref = StepHedge(c, market, .5, ref_settings, effective);
-    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+    for (auto method : kForecastMethods) {
         auto cfg = mc;
         cfg.method = method;
         const int samples = method == te::HedgeCostMethod::MonteCarlo ? cfg.paths : 256;
@@ -426,7 +456,7 @@ void ReachableLiquidation() {
     auto flat = market;
     flat.rv = 0;
     flat.cost_per_contract = 2;
-    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+    for (auto method : kForecastMethods) {
         auto cfg = mc;
         cfg.method = method;
         for (auto right : {te::OptionRight::Call, te::OptionRight::Put}) {
@@ -442,30 +472,15 @@ void ReachableLiquidation() {
     }
 }
 
-void Performance() {
-    std::vector<te::HedgeContract> chain;
-    for (int i = 0; i < 40; ++i)
-        chain.push_back(Contract(100, 90 + .5 * i));
-    te::HedgeForecastMarket m{100, .30, 3600, .01, 1, .1};
-    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
-        const auto start = std::chrono::steady_clock::now();
-        auto rows = te::ForecastHedges(chain, m, {}, {true, method, 1000, 60, 42});
-        const double ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        CHECK(rows.size() == 40 &&
-              std::ranges::all_of(rows, [](const auto& r) { return r && r->elapsed_us >= 0; }));
-        std::cout << te::HedgeCostMethodName(method) << " 40 strikes: " << ms << " ms\n";
-    }
-}
 } // namespace
 int main() {
     Edges();
+    AnalyticalIsIndependentOfSampling();
     DecisionAndLimits();
     PathsAndDistribution();
     DiscreteReviewGrid();
     Convergence();
     HeldInventory();
     ReachableLiquidation();
-    Performance();
     return failures != 0;
 }

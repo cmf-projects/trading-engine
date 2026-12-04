@@ -469,7 +469,7 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
             }
             entry_decisions.emplace(book, EntryDecision{*pnl, *rv, "outscored", {}, NAN});
             choices.push_back({book, level.strike, side, tick, node.expiry});
-            contracts.push_back(MakeHedgeContract(spec, side, node.expiry, size * entry.FuturesPerOptionDelta(id),
+            contracts.push_back(MakeHedgeContract(spec, side, node.expiry, entry.FuturesPerDelta(id, size),
                                                   greeks, smile));
         };
         consider(OptionRight::Call, level.call, level.call_tick);
@@ -592,7 +592,7 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     HedgeForecast hedge;
     double unwind = 0;
     if (entry.hedge_cost.enabled) {
-        const double futures_per_delta = filled.option * entry.FuturesPerOptionDelta(quote.option->component_id);
+        const double futures_per_delta = entry.FuturesPerDelta(quote.option->component_id, filled.option);
         auto contract = MakeHedgeContract(spec, right, date, futures_per_delta, greeks, smile);
         contract.starting_position = filled.future;
         auto horizon = inputs;
@@ -651,10 +651,11 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
                                                 node->future_tick, cost_ticks, action);
         hedge_residual = decision.residual;
         live_hedge_band = decision.band;
-        // The close-now PnL pays for unwinding the current hedge after the option sale.
-        const bool closing_option = pnl_exit && position.option > 0 &&
-            (target.option == 0 || market.option_sell_pending);
-        if (!market.future_order_pending && !closing_option) {
+        // Preserve the hedge for the initial close request modelled by close-now PnL.
+        // As soon as a reduction fills, protect the option quantity that remains.
+        const bool awaiting_first_close_fill = pnl_exit && position.option > 0 &&
+            !position.option_partially_closed && (target.option == 0 || market.option_sell_pending);
+        if (!market.future_order_pending && !awaiting_first_close_fill) {
             target.future = position.future + decision.order;
         }
     };
@@ -796,7 +797,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
         if (hedge_greeks.value && (quote.option || !option_component_id_.empty())) {
             const auto& component = quote.option ? quote.option->component_id : option_component_id_;
-            const double scale = position.option * entry.FuturesPerOptionDelta(component);
+            const double scale = entry.FuturesPerDelta(component, position.option);
             apply_hedge(scale, {hedge_greeks.delta(), hedge_greeks.gamma()}, HedgeAction::Rebalance);
         }
     };

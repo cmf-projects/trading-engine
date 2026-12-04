@@ -12,10 +12,15 @@ namespace te {
 enum class EntryMode { IvGap, ExpectedPnl };
 enum class ExitMode { IvGap, HoldVsClose };
 
-enum class HedgeCostMethod { Analytical, MonteCarlo };
+enum class HedgeCostMethod { Analytical, FastMonteCarlo, MonteCarlo };
 
 inline const char* HedgeCostMethodName(HedgeCostMethod method) {
-    return method == HedgeCostMethod::Analytical ? "analytical" : "monte_carlo";
+    switch (method) {
+        case HedgeCostMethod::Analytical: return "analytical";
+        case HedgeCostMethod::FastMonteCarlo: return "fast_monte_carlo";
+        case HedgeCostMethod::MonteCarlo: return "monte_carlo";
+    }
+    return "unknown";
 }
 
 struct HedgeCostSettings {
@@ -51,8 +56,8 @@ struct OptionEntrySettings {
         return OptionMultiplier(id) * OptionFx(id);
     }
     [[nodiscard]] double FuturePointValue() const { return future_multiplier * future_fx_to_pnl; }
-    [[nodiscard]] double FuturesPerOptionDelta(const std::string& id) const {
-        return OptionPointValue(id) / FuturePointValue();
+    [[nodiscard]] double FuturesPerDelta(const std::string& id, int option_quantity) const {
+        return option_quantity * (OptionPointValue(id) / FuturePointValue());
     }
     std::map<std::string, double> option_exit_commissions;
     [[nodiscard]] double OptionExitCommission(const std::string& id) const {
