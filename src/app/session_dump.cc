@@ -239,6 +239,20 @@ void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const Vo
     }
     out << "fair_vol " << strategy.fair_vol << "\n";
     out << "kalman_level " << strategy.filter.level << "\n";
+    out << "smile_restricted_ticks " << strategy.restricted_ticks << "\n";
+    out << "smile_blocked_option_targets " << strategy.blocked_option_targets << "\n";
+    const auto write_grid = [&](const char* grid, const SmileGridReport& report) {
+        const auto write_rule = [&](const char* rule, const PriceViolations& violations) {
+            out << "smile_" << grid << "_" << rule << "_count " << violations.count << "\n";
+            out << "smile_" << grid << "_" << rule << "_max_error " << violations.max_error << "\n";
+        };
+        out << "smile_" << grid << "_invalid " << report.invalid << "\n";
+        write_rule("bounds", report.bounds);
+        write_rule("vertical", report.vertical);
+        write_rule("butterfly", report.butterfly);
+    };
+    write_grid("nodes", strategy.validation_totals.nodes);
+    write_grid("spline", strategy.validation_totals.spline);
     if (slot.fills.size() >= 2 && span_s > 0.0) {
         out << "mean_gap_s " << span_s / static_cast<double>(slot.fills.size() - 1) << "\n";
         out << "fills_per_s " << static_cast<double>(slot.fills.size()) / span_s << "\n";
@@ -265,6 +279,7 @@ void SessionDump::WriteConfig(std::uint32_t slot_id) const {
     out << "edge_out = " << cfg_.edge_out << "\n";
     out << "qty = " << cfg_.qty << "\n";
     out << "position_limit = " << cfg_.position_limit << "\n";
+    out << "allow_reduce_on_invalid_smile = " << std::boolalpha << cfg_.allow_reduce_on_invalid_smile << "\n";
     out << "hedge_band = " << cfg_.hedge_band << "\n";
     out << "rv_bars = " << cfg_.rv_bars << "\n";
     out << "q = " << cfg_.strategy_q << "\n";

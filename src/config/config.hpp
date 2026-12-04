@@ -27,6 +27,7 @@ struct Config {
     double edge_out = 0.003;
     int qty = 1;
     int position_limit = 1;
+    bool allow_reduce_on_invalid_smile = true;
     double hedge_band = 0.2;
     double hedge_cost_ticks = 1;
     double hedge_multiple = 12;

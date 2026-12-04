@@ -748,6 +748,78 @@ void TestOpenPositionDoesNotSwitchStrike() {
     CHECK(target.option == 1);
 }
 
+void TestSmileRestrictsNewExposure(bool allow_reduce) {
+    auto strategy = MakeStrategy();
+    strategy.allow_reduce_on_invalid_smile = allow_reduce;
+    strategy.qty = strategy.position_limit = 2;
+    const auto now = WarmRv(strategy);
+    const auto future = MakeBook(100, 100);
+    auto left = MakeBook(15, 15);
+    auto middle = MakeBook(12, 12);
+    const auto right = MakeBook(5, 5);
+    const te::Leg legs[] = {{&future, kTick, te::LegKind::Future, 20260615, 0},
+                            {&left, kTick, te::LegKind::Call, 20260615, 90},
+                            {&middle, kTick, te::LegKind::Call, 20260615, 100},
+                            {&right, kTick, te::LegKind::Call, 20260615, 110}};
+    te::Market market;
+    market.chain = te::BuildChain(legs);
+    market.time_ns = now;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    CHECK(strategy.strike == 100 && strategy.restricted_ticks == 1 && strategy.blocked_option_targets == 1);
+    CHECK(strategy.validation_totals.nodes.butterfly.count == 1);
+    const auto close = strategy.OnTick(market, {.option = 1});
+    CHECK(close.option == (allow_reduce ? 0 : 1) && close.future < -0.5);
+    CHECK(strategy.OnTick(market, {.option = -1}).option == -1);  // no short increase
+    // Normal exit and hedge with a bad wing and no reversal signal.
+    left = MakeBook(10.1, 10.1);
+    middle = MakeBook(Premium(0.20), Premium(0.20));
+    const auto exit = strategy.OnTick(market, {.option = -1});
+    CHECK(exit.option == (allow_reduce ? 0 : -1) && exit.future > 0.5 && strategy.restricted_ticks == 4);
+    CHECK(strategy.blocked_option_targets == (allow_reduce ? 3u : 4u));
+
+    // Only the interpolated curve fails for collinear nodes.
+    left = MakeBook(15, 15);
+    middle = MakeBook(10, 10);
+    const auto violations = strategy.validation_totals.nodes.butterfly.count;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    CHECK(strategy.validation_totals.nodes.butterfly.count == violations);
+    CHECK(strategy.validation_totals.spline.butterfly.count > 0);
+    strategy.qty = 1;
+    CHECK(strategy.OnTick(market, {.option = -2}).option == (allow_reduce ? -1 : -2));
+    strategy.qty = 2;
+    // A fresh valid slice permits new risk immediately.
+    const auto single = MakeMarket(future, middle);
+    CHECK(strategy.OnTick(single, {}).option == -2);
+    CHECK(strategy.OnTick(single, {.option = 1}).option == -2);
+    strategy.Reset();
+    CHECK(strategy.restricted_ticks == 0 && strategy.validation_totals.spline.butterfly.count == 0);
+}
+
+void TestPutSmileRestrictsEntries() {
+    auto strategy = MakeStrategy();
+    const auto now = WarmRv(strategy);
+    const auto future = MakeBook(100, 100);
+    const auto call = [](double strike) {
+        const double price = PremiumAt(te::OptionRight::Call, strike, 0.2);
+        return MakeBook(price, price);
+    };
+    const auto left = call(90), middle = call(100), right = call(110);
+    const auto put = MakeBook(18, 18);
+    const te::Leg legs[] = {{&future, kTick, te::LegKind::Future, 20260615, 0},
+                            {&left, kTick, te::LegKind::Call, 20260615, 90},
+                            {&middle, kTick, te::LegKind::Call, 20260615, 100},
+                            {&put, kTick, te::LegKind::Put, 20260615, 100},
+                            {&right, kTick, te::LegKind::Call, 20260615, 110}};
+    te::Market market;
+    market.chain = te::BuildChain(legs);
+    market.time_ns = now;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    CHECK(strategy.right == te::OptionRight::Put);
+    CHECK(strategy.blocked_option_targets == 1 && strategy.validation_totals.nodes.butterfly.count > 0);
+    strategy.fair_vol = 0.8;
+    CHECK(strategy.OnTick(market, {.option = -1}).option == 0);
+}
+
 void TestMissingBookKeepsPosition() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
@@ -785,6 +857,9 @@ int main() {
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();
     TestMissingBookKeepsPosition();
+    TestSmileRestrictsNewExposure(true);
+    TestSmileRestrictsNewExposure(false);
+    TestPutSmileRestrictsEntries();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

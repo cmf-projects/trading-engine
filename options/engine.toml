@@ -15,3 +15,8 @@ md_lag_ns = 60000000
 delta_ns = 30000000
 step_ns = 100000000
 impact_lambda = "1e-15"
+
+[strategy]
+# При нарушении улыбки true разрешает сокращение и закрытие опциона.
+# При false стратегия удерживает опцион и продолжает дельта-хедж фьючерсом.
+allow_reduce_on_invalid_smile = true

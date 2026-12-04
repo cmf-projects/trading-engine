@@ -517,6 +517,7 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     strategy.edge_out = cfg.edge_out;
     strategy.qty = cfg.qty;
     strategy.position_limit = cfg.position_limit;
+    strategy.allow_reduce_on_invalid_smile = cfg.allow_reduce_on_invalid_smile;
     strategy.hedge_band = cfg.hedge_band;
     strategy.live_hedge_band = cfg.hedge_band;
     strategy.hedge_cost_ticks = cfg.hedge_cost_ticks;

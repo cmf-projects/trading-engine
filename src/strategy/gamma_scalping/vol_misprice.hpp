@@ -60,6 +60,7 @@
 
 #include "strategy/gamma_scalping/black76.hpp"
 #include "strategy/gamma_scalping/filter.hpp"
+#include "strategy/gamma_scalping/smile_validator.hpp"
 #include "strategy/strategy.hpp"
 
 #include <cstdint>
@@ -106,6 +107,7 @@ public:
     double edge_out = 0.003;
     int qty = 1;
     int position_limit = 1;
+    bool allow_reduce_on_invalid_smile = true;
     // Positive: fixed band in futures. Zero: recompute from gamma each tick.
     double hedge_band = 0.2;
     // Round trip of one future, in price ticks. Used only when hedge_band is 0.
@@ -129,6 +131,9 @@ public:
     // Fixed filter step in seconds. Folded into Q once, not inside predict().
     double dt = 1;
     VolFilter filter;
+    SmileValidation validation_totals;
+    std::uint64_t restricted_ticks = 0;
+    std::uint64_t blocked_option_targets = 0;
     // Rebuilt every OnTick. One row per strike of the active expiry.
     std::vector<StrikeVol> strike_vols;
     // Diagonal of R, in strike order, skipping strikes with no noise.

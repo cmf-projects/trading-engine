@@ -78,6 +78,7 @@ add_library(te_strategy
   src/strategy/gamma_scalping/filter.cc
   src/strategy/gamma_scalping/vol_misprice.cc
   src/strategy/gamma_scalping/smile.cc
+  src/strategy/gamma_scalping/smile_validator.cc
   src/strategy/gamma_scalping/gamma_score.cc
   src/strategy/gamma_scalping/hedge_cost.cc
   src/strategy/gamma_scalping/break_even.cc

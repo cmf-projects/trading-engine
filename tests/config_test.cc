@@ -46,7 +46,18 @@ void TestReadsBothKeys() {
     const te::Config cfg = te::LoadConfig(path);
     CHECK(cfg.uds_path == "/tmp/cmf-population.sock");
     CHECK(cfg.population_id == "te-1");
+    CHECK(cfg.allow_reduce_on_invalid_smile);
     ::unlink(path.c_str());
+}
+
+void TestSmileReductionPolicy() {
+    const std::string header = "uds_path = '/tmp/x.sock'\npopulation_id = 'test'\n[strategy]\n";
+    for (const bool enabled : {false, true}) {
+        const auto path = WriteTemp(header + "allow_reduce_on_invalid_smile = " + (enabled ? "true" : "false"));
+        CHECK(te::LoadConfig(path).allow_reduce_on_invalid_smile == enabled);
+        ::unlink(path.c_str());
+    }
+    ExpectThrow(header + "allow_reduce_on_invalid_smile = 'false'", "must be a boolean");
 }
 
 void TestMissingFile() {
@@ -64,6 +75,7 @@ void TestMissingFile() {
 
 int main() {
     TestReadsBothKeys();
+    TestSmileReductionPolicy();
     TestMissingFile();
     ExpectThrow("uds_path = \"/tmp/x.sock\"\n", "population_id");
     ExpectThrow("population_id = \"te-1\"\n", "uds_path");

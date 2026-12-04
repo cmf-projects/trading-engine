@@ -116,6 +116,13 @@ Config LoadConfig(const std::string& path) {
                 slot = static_cast<int>(*value);
             }
         };
+        if (const auto setting = (*strategy)["allow_reduce_on_invalid_smile"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled) {
+                throw std::runtime_error("toml: strategy.allow_reduce_on_invalid_smile must be a boolean");
+            }
+            cfg.allow_reduce_on_invalid_smile = enabled->get();
+        }
         number("edge_in", cfg.edge_in);
         number("edge_out", cfg.edge_out);
         number("hedge_band", cfg.hedge_band);

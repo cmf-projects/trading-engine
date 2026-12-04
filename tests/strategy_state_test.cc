@@ -101,8 +101,8 @@ void Touch(te::StrategyMemory& memory, double time) {
 
 void TestYamlAndRoundTrip() {
     te::StrategyConfig loaded;
-    CHECK(te::LoadStrategyToml("/home/alexander/Projects/trading-engine/options/engine.example.toml", loaded) ==
-          te::StoreStatus::Ok);
+    const auto example = std::filesystem::path(__FILE__).parent_path().parent_path() / "options/engine.example.toml";
+    CHECK(te::LoadStrategyToml(example.string(), loaded) == te::StoreStatus::Ok);
     CHECK(loaded.mode == te::StrategyMode::Frozen);
     CHECK(loaded.load_checkpoint);
     CHECK(!loaded.save_checkpoint);

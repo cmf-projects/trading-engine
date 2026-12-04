@@ -1,4 +1,5 @@
 #include "strategy/gamma_scalping/smile.hpp"
+#include "strategy/gamma_scalping/smile_validator.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -135,9 +136,55 @@ void TestNonPositiveVarianceSkipsIv() {
     CHECK(saw_non_positive);
 }
 
+void TestCallPriceValidation() {
+    const te::CallPrice butterfly[] = {{90, 15}, {100, 12}, {110, 5}};
+    auto report = te::ValidateCallPrices(butterfly, 100, 1);
+    CHECK(report.butterfly.count == 1 && Near(report.butterfly.max_error, 2, 1e-12));
+    CHECK(report.vertical.count == 0 && report.bounds.count == 0);
+    CHECK(report.BlocksEntry(1) && !report.BlocksEntry(2));
+
+    // Unequal intervals and non-unit discount. A slope equal to -D is admissible.
+    const te::CallPrice linear[] = {{90, 15}, {95, 11}, {110, 0}};
+    CHECK(!te::ValidateCallPrices(linear, 100, 0.8).BlocksEntry(0));
+    const te::CallPrice unequal[] = {{90, 15}, {95, 14}, {110, 5}};
+    report = te::ValidateCallPrices(unequal, 100, 1);
+    CHECK(report.butterfly.count == 1 && Near(report.butterfly.max_error, 1.5, 1e-12));
+    const te::CallPrice bad_vertical[] = {{90, 16}, {95, 11}, {110, 12}};
+    report = te::ValidateCallPrices(bad_vertical, 100, 0.8);
+    CHECK(report.vertical.count == 2 && Near(report.vertical.max_error, 1, 1e-12));
+    const te::CallPrice bad_bounds[] = {{90, 7}, {110, 81}};
+    report = te::ValidateCallPrices(bad_bounds, 100, 0.8);
+    CHECK(report.bounds.count == 2 && Near(report.bounds.max_error, 1, 1e-12));
+
+    const te::CallPrice near[] = {{100, 1}, {101, 1 + 1e-9}};
+    CHECK(!te::ValidateCallPrices(near, 100, 1).BlocksEntry(0));
+    const te::CallPrice invalid[] = {{100, 2}, {100, 1}};
+    CHECK(te::ValidateCallPrices(invalid, 100, 1).invalid > 0);
+}
+
+void TestValidationBetweenKnots() {
+    const std::vector<double> k = {90, 100, 110};
+    std::vector<double> iv;
+    for (double strike : k) {
+        // Collinear call prices (15, 10, 5) pass all nodal constraints.
+        iv.push_back(te::ImpliedVol(te::OptionRight::Call, 100, strike, 1, (120 - strike) / 2).value());
+    }
+    auto report = te::ValidateSmile(FitOf(100, 1, k, iv), 1);
+    CHECK(!report.nodes.BlocksEntry(0));
+    CHECK(report.spline.butterfly.count > 0 && report.BlocksEntry(1e-4));
+    report = te::ValidateSmile(FitOf(100, 1, k, {0.2, 0.2, 0.2}), 0.97);
+    CHECK(!report.BlocksEntry(0));
+    report = te::ValidateSmile(FitOf(100, 1, k, {0.2, 0, 0.2}), 1);
+    CHECK(report.nodes.invalid > 0 && report.BlocksEntry(1));
+    report = te::ValidateSmile(FitOf(100, 1, {80, 100, 120, 140}, {0.50, 0.02, 0.50, 0.02}), 1);
+    CHECK(report.spline.invalid > 0 && report.BlocksEntry(100));
+}
+
 }  // namespace
 
 int main() {
+    TestCallPriceValidation();
+    TestValidationBetweenKnots();
     TestFlatSmile();
     TestPassesThroughKnotsAndDerivatives();
     TestRejectsBadInputAndOutsideRange();

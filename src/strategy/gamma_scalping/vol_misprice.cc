@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 
 namespace te {
@@ -276,6 +277,9 @@ void VolMisprice::Reset() {
     filter.level = 0.0;
     filter.variance = 0.0;
     fair_vol = 0.0;
+    validation_totals = {};
+    restricted_ticks = 0;
+    blocked_option_targets = 0;
     Clear(strike_vols, obs_r, obs_q, state_x, state_p, state_strikes_, kalman_col_, kalman_gain_, sides_);
     obs_l = 0;
     has_mid_ = false;
@@ -423,41 +427,39 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         return target;
     }
 
-    // An open option stays on its contract. The position is one integer, so
-    // another strike cannot be entered until this one is flat.
-    if (position.option != 0 && strike > 0.0) {
-        const ChainQuote quote = FindQuote(market.chain, expiry_date, strike, right == OptionRight::Call);
-        const std::optional<Touch> option = Best(quote.option, quote.option_tick);
-        if (!option || !Observe(*this, filter, right, strike, *option, forward)) {
-            return target;
-        }
-        quoted_ = true;
-        ApplyGap(*this, target, filter.level - fair_vol);
-        Hedge(*this, target, position, forward, node->future_tick);
-        return target;
-    }
-
+    const bool managing = position.option != 0 && strike > 0.0;
+    // Calls and puts have independent signal filters. Validate each side using
+    // the other side only at strikes where the preferred quote is missing.
+    std::vector<double> strikes;
+    std::vector<double> call_iv;
+    std::vector<double> put_iv;
+    strikes.reserve(node->strikes.size());
+    call_iv.reserve(node->strikes.size());
+    put_iv.reserve(node->strikes.size());
+    double option_tick = std::numeric_limits<double>::infinity();
     bool touched_current = false;
     bool any = false;
     double best_gap = 0;
     double best_strike = 0;
     OptionRight best_right = OptionRight::Call;
-    const auto consider = [&](OptionRight side, const Book* book, double tick, double strike_k) {
+    const auto consider = [&](OptionRight side, const Book* book, double tick,
+                              double strike_k) -> std::optional<double> {
         const std::optional<Touch> option = Best(book, tick);
         if (!option) {
-            return;
+            return std::nullopt;
         }
         const bool current = strike > 0.0 && side == right && SameStrike(strike, strike_k);
         VolFilter* slot = current ? &filter : &FindSide(strike_k, side).filter;
         if (!Observe(*this, *slot, side, strike_k, *option, forward)) {
-            return;
+            return std::nullopt;
         }
         if (current) {
             touched_current = true;
         }
+        option_tick = std::min(option_tick, tick);
         const double gap = slot->level - fair_vol;
-        if (std::abs(gap) < edge_in) {
-            return;
+        if (managing || std::abs(gap) < edge_in) {
+            return slot->level;
         }
         const bool closer_strike = any && std::abs(std::abs(gap) - std::abs(best_gap)) <= 1e-15 &&
                                    (strike_k < best_strike ||
@@ -469,11 +471,34 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             best_strike = strike_k;
             best_right = side;
         }
+        return slot->level;
     };
     for (const StrikeNode& level : node->strikes) {
-        consider(OptionRight::Call, level.call, level.call_tick, level.strike);
-        consider(OptionRight::Put, level.put, level.put_tick, level.strike);
+        const auto call = consider(OptionRight::Call, level.call, level.call_tick, level.strike);
+        const auto put = consider(OptionRight::Put, level.put, level.put_tick, level.strike);
+        if (call || put) {
+            strikes.push_back(level.strike);
+            call_iv.push_back(call ? *call : *put);
+            put_iv.push_back(put ? *put : *call);
+        }
     }
+    if (strikes.empty()) {
+        return target;
+    }
+    const auto validate = [&](const std::vector<double>& iv) {
+        return ValidateSmile({.forward = forward, .expiry = expiry, .strikes = strikes, .iv = iv,
+                              .covariance = {}}, discount);
+    };
+    SmileValidation validation = validate(call_iv);
+    if (put_iv != call_iv) {
+        validation.Merge(validate(put_iv));
+    }
+    validation_totals.Merge(validation);
+    const bool restricted = validation.BlocksEntry(option_tick);
+    if (restricted) {
+        ++restricted_ticks;
+    }
+
     if (any && !(strike > 0.0 && best_right == right && SameStrike(strike, best_strike))) {
         if (strike > 0.0) {
             FindSide(strike, right).filter = filter;
@@ -486,8 +511,15 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         return target;
     }
     quoted_ = true;
-    if (any) {
+    if (any || managing) {
         ApplyGap(*this, target, filter.level - fair_vol);
+        if (restricted) {
+            const int requested = target.option;
+            target.option = allow_reduce_on_invalid_smile
+                ? std::clamp(requested, std::min(0, position.option), std::max(0, position.option))
+                : position.option;
+            blocked_option_targets += target.option != requested;
+        }
     }
     Hedge(*this, target, position, forward, node->future_tick);
     return target;
