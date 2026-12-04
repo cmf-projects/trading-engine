@@ -170,6 +170,21 @@ Config LoadConfig(const std::string& path) {
                 throw std::runtime_error("toml: holding_seconds must be explicit, finite and positive");
             }
         }
+        const auto exit = OptionalString(*strategy, "exit_mode", "iv_gap");
+        if (exit == "hold_vs_close" && cfg.entry_mode == EntryMode::ExpectedPnl) {
+            cfg.exit_mode = ExitMode::HoldVsClose;
+        } else if (exit == "hold_vs_close") {
+            throw std::runtime_error("toml: exit_mode hold_vs_close requires entry_mode expected_pnl");
+        } else if (exit != "iv_gap") {
+            throw std::runtime_error("toml: exit_mode must be iv_gap or hold_vs_close");
+        }
+        if (strategy->contains("exit_pnl_buffer")) {
+            cfg.exit_pnl_buffer = -1;
+            number("exit_pnl_buffer", cfg.exit_pnl_buffer);
+            if (!std::isfinite(cfg.exit_pnl_buffer) || cfg.exit_pnl_buffer < 0) {
+                throw std::runtime_error("toml: exit_pnl_buffer must be finite and nonnegative");
+            }
+        }
         number("edge_in", cfg.edge_in);
         number("edge_out", cfg.edge_out);
         number("hedge_band", cfg.hedge_band);
@@ -290,6 +305,8 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
         toml::table strategy{
             {"mode", cfg.strategy_mode},
             {"entry_mode", cfg.entry_mode == EntryMode::ExpectedPnl ? "expected_pnl" : "iv_gap"},
+            {"exit_mode", cfg.exit_mode == ExitMode::HoldVsClose ? "hold_vs_close" : "iv_gap"},
+            {"exit_pnl_buffer", cfg.exit_pnl_buffer},
             {"q", cfg.strategy_q},
             {"edge_in", cfg.edge_in},
             {"edge_out", cfg.edge_out},

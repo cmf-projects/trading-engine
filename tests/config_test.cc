@@ -58,6 +58,8 @@ impact_lambda = "1e-9"
 mode = "frozen"
 entry_mode = "expected_pnl"
 holding_seconds = 123456.78901234567
+exit_mode = "hold_vs_close"
+exit_pnl_buffer = 1.25
 hedge_spread_mode = "p90"
 hedge_spread_window_days = 3
 hedge_max_residual_pct = 1.25
@@ -87,6 +89,7 @@ model_path = '/tmp/model "quoted".json'
     te::WriteConfig(text, source);
     const auto result = te::LoadConfig(WriteTemp(text.str()));
     CHECK(result.has_strategy && !result.full_diagnostics);
+    CHECK(result.exit_mode == te::ExitMode::HoldVsClose && result.exit_pnl_buffer == 1.25);
     CHECK(result.uds_path == source.uds_path && result.dataset == source.dataset);
     CHECK(result.fut_dataset == source.fut_dataset && result.opt_dataset == source.opt_dataset);
     CHECK(result.class_code == "XEUR" && result.sec_code == "EUCO" && result.tick_size == "0.0001");
@@ -174,6 +177,15 @@ void TestEntryConfig() {
     const auto cfg = load("entry_mode='expected_pnl'\nholding_seconds=3600\n[strategy.dump.option_exit_commissions]\nA=0.5");
     CHECK(cfg.entry_mode == te::EntryMode::ExpectedPnl && cfg.holding_seconds == 3600);
     CHECK(cfg.OptionExitCommission("A") == .5 && cfg.OptionExitCommission("B") == 0);
+    CHECK(cfg.exit_mode == te::ExitMode::IvGap && cfg.exit_pnl_buffer == 0);
+    const std::string hold = "entry_mode='expected_pnl'\nholding_seconds=3600\nexit_mode='hold_vs_close'\n";
+    const auto exit = load(hold + "exit_pnl_buffer=1.25");
+    CHECK(exit.exit_mode == te::ExitMode::HoldVsClose && exit.exit_pnl_buffer == 1.25);
+    ExpectThrow(base + "exit_mode='hold_vs_close'", "requires entry_mode expected_pnl");
+    ExpectThrow(base + "exit_mode='typo'", "exit_mode");
+    for (const auto* invalid : {"-1", "nan", "inf", "'money'"}) {
+        ExpectThrow(base + hold + "exit_pnl_buffer=" + invalid, "exit_pnl_buffer");
+    }
     ExpectThrow(base + "entry_mode='typo'", "entry_mode");
     for (const auto suffix : {"", "\nholding_seconds=0", "\nholding_seconds=-1", "\nholding_seconds=nan",
                               "\nholding_seconds='day'"}) {

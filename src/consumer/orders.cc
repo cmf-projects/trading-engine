@@ -28,11 +28,18 @@ void OrdersForTarget(const Target& want, const Position& have, const Book* optio
     Push(out, future, FuturesOrderQuantity(want.future - have.future));
 }
 
-void ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position& position) {
+void ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position& position,
+                   std::uint64_t time_ns) {
     if (trade.exec_type == transport::BusExecType::Fill) {
         const int signed_qty = order.sign * static_cast<int>(trade.qty);
         if (order.option) {
+            const int before = position.option;
             position.option += signed_qty;
+            if (position.option <= 0) {
+                position.first_long_fill_ns.reset();
+            } else if (before <= 0) {
+                position.first_long_fill_ns = time_ns;
+            }
         } else {
             position.future += signed_qty;
         }

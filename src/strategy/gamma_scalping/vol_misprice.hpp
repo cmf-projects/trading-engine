@@ -80,6 +80,14 @@ public:
         double expected_net_pnl = NAN;
     };
     std::unordered_map<const Book*, EntryDecision> entry_decisions;
+    struct ExitDecision {
+        std::string_view instrument;
+        std::string_view reason = "missing_first_fill";
+        std::optional<std::uint64_t> deadline_ns;
+        double remaining_seconds = NAN;
+        std::optional<OptionExitPnL> pnl;
+    };
+    std::optional<ExitDecision> exit_decision;
     [[nodiscard]] int EntryQuantity() const { return std::max(0, std::min(qty, position_limit)); }
     bool use_svi = false;
     void InitializeSmile(const SmileSettings&);
@@ -132,6 +140,10 @@ public:
 private:
     std::optional<std::pair<double, OptionRight>> ChooseLongOption(const ExpiryNode&, std::uint64_t now,
             const HedgeForecastMarket&, const RawSviSmile*, bool restricted, bool cache_greeks);
+    HedgeContract MakeHedgeContract(Black76, OptionRight, int date, double futures_per_delta,
+                                    const SelectedGreeks&, const RawSviSmile*) const;
+    void EvaluateLongExit(Target&, const Market&, const ChainQuote&, const HedgeForecastMarket&,
+                          const RawSviSmile*, bool smile_restricted);
     // The historical estimate uses one observation per minute, grouped by UTC hour.
     double EstimateHedgeCostTicks(double current_ticks, const std::string& component, std::uint64_t time_ns);
     struct SpreadSample {

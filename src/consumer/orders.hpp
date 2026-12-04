@@ -38,7 +38,9 @@ void OrdersForTarget(const Target& want, const Position& have, const Book* optio
                      std::vector<TouchOrder>& out);
 
 // Fill moves the position and shrinks leaves. Cancel drops the remainder.
-void ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position& position);
+// time_ns is the strategy clock on the tick delivering the execution.
+void ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position& position,
+                   std::uint64_t time_ns);
 
 [[nodiscard]] Position SeenPosition(const Position& filled,
                                     const std::unordered_map<std::uint64_t, LiveOrder>& live);

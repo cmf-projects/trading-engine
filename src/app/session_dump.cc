@@ -83,6 +83,50 @@ void SessionDump::NoteOptionSpreads(const SlotBooks& books, std::uint64_t now) {
     });
 }
 
+void SessionDump::NoteExit(std::uint32_t slot_id, const Market& market, Position seen,
+                           const VolMisprice& strategy) {
+    if (!strategy.exit_decision) {
+        return;
+    }
+    const auto& d = *strategy.exit_decision;
+    auto& out = slots_[slot_id].exit_log;
+    if (!out.is_open()) {
+        std::filesystem::create_directories(Dir(slot_id));
+        out.open(Dir(slot_id) + "/gamma_exit.tsv");
+        if (!out) {
+            throw std::runtime_error("cannot open gamma exit decisions");
+        }
+        out << std::setprecision(17)
+            << "time_ns\tinstrument\texpiry\tstrike\tright\tfilled_option\tseen_option\tfilled_future\tseen_future"
+               "\tfirst_fill_ns\tdeadline_ns\tremaining_seconds\tforecast_rv\tpnl_currency\texit_pnl_buffer\treason"
+               "\tgamma_pnl\ttheta_cost\toption_exit_now\tfutures_unwind_now\thedge_adjustment\thedge_rebalance"
+               "\toption_exit_at_end\tfutures_unwind_at_end\tclose_now\thold\thold_advantage\n";
+    }
+    out << market.time_ns << '\t' << d.instrument << '\t' << strategy.expiry_date << '\t' << strategy.strike
+        << '\t' << (strategy.right == OptionRight::Call ? 'C' : 'P')
+        << '\t' << market.filled.option << '\t' << seen.option << '\t' << market.filled.future << '\t' << seen.future
+        << '\t';
+    if (market.filled.first_long_fill_ns) {
+        out << *market.filled.first_long_fill_ns;
+    }
+    out << '\t';
+    if (d.deadline_ns) {
+        out << *d.deadline_ns;
+    }
+    out << '\t' << d.remaining_seconds << '\t' << strategy.fair_vol << '\t' << cfg_.pnl_currency
+        << '\t' << cfg_.exit_pnl_buffer << '\t' << d.reason;
+    if (d.pnl) {
+        const auto& p = *d.pnl;
+        out << '\t' << p.gamma_pnl << '\t' << p.theta_cost << '\t' << p.option_exit_now
+            << '\t' << p.futures_unwind_now << '\t' << p.hedge_adjustment << '\t' << p.hedge_rebalance
+            << '\t' << p.option_exit_at_end << '\t' << p.futures_unwind_at_end
+            << '\t' << p.close_now() << '\t' << p.hold() << '\t' << p.advantage();
+    } else {
+        out << "\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan";
+    }
+    out << '\n';
+}
+
 void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows,
                             const VolMisprice& strategy) {
     auto& out = slots_[slot_id].gamma_log;
@@ -322,8 +366,10 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
             quote_ns = std::max(*quote.option->bid_time_ns, *quote.option->ask_time_ns);
         }
     }
+    const double scale = cfg_.exit_mode == ExitMode::HoldVsClose && quote.option
+        ? cfg_.FuturesPerOptionDelta(quote.option->component_id) : 1;
     const double residual =
-        filled.option == 0 ? filled.future : (g.value ? filled.future + filled.option * g.delta() : NAN);
+        filled.option == 0 ? filled.future : (g.value ? filled.future + filled.option * g.delta() * scale : NAN);
     out << now << '\t' << strategy.dynamics.settings().greeks_mode << '\t' << g.mode << '\t' << g.fallback << '\t'
         << g.elapsed_us << '\t' << filled.option << '\t' << filled.future << '\t' << residual << '\t' << equity
         << '\t' << slot.hedge_cost << '\t' << slot.hedge_fills << '\t' << slot.hedge_volume << '\t' << forward
@@ -533,6 +579,8 @@ void SessionDump::WriteModel(std::uint32_t slot_id, const VolMisprice& strategy)
     out << "kalman_variance = " << strategy.filter.variance << "\n";
     out << "q = " << strategy.q << "\n";
     out << "entry_mode = " << (cfg_.entry_mode == EntryMode::ExpectedPnl ? "\"expected_pnl\"" : "\"iv_gap\"") << "\n";
+    out << "exit_mode = " << (cfg_.exit_mode == ExitMode::HoldVsClose ? "\"hold_vs_close\"" : "\"iv_gap\"") << "\n";
+    out << std::setprecision(17) << "exit_pnl_buffer = " << cfg_.exit_pnl_buffer << "\n";
     if (cfg_.holding_seconds > 0) {
         out << std::setprecision(17) << "holding_seconds = " << cfg_.holding_seconds << "\n";
     }

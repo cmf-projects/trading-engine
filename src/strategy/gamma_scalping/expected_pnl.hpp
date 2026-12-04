@@ -107,6 +107,22 @@ struct OptionPnL {
 [[nodiscard]] std::optional<OptionPnL> PriceLongOption(double forward, double standard_position_gamma,
     double standard_position_theta, double annual_rv, double holding_years, double round_trip_cost);
 
+struct OptionExitPnL {
+    double gamma_pnl, theta_cost;
+    double option_exit_now, futures_unwind_now;
+    double hedge_adjustment, hedge_rebalance, option_exit_at_end, futures_unwind_at_end;
+
+    [[nodiscard]] double close_now() const { return -option_exit_now - futures_unwind_now; }
+    [[nodiscard]] double hold() const {
+        return gamma_pnl - theta_cost - hedge_adjustment - hedge_rebalance - option_exit_at_end - futures_unwind_at_end;
+    }
+    [[nodiscard]] double advantage() const {
+        return gamma_pnl - theta_cost - hedge_adjustment - hedge_rebalance
+             + (option_exit_now - option_exit_at_end) + (futures_unwind_now - futures_unwind_at_end);
+    }
+    [[nodiscard]] bool should_close(double buffer) const { return advantage() < -buffer; }
+};
+
 struct ExpectedPnLResult {
     int instrument_id = 0;
     double expiration = 0;

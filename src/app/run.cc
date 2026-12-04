@@ -135,7 +135,7 @@ struct OrderState {
     std::vector<TouchOrder> intentions;
 
     void ApplyFills(const transport::BusTick&, SessionDump&);
-    [[nodiscard]] int ExpiredExposure(int active_expiry, int day) const;
+    [[nodiscard]] int ExpiredExposure(int active_expiry, int day, bool pnl_exit) const;
     [[nodiscard]] Status Send(FeedLink&, FeedResult&, std::uint64_t time_ns);
 };
 
@@ -154,7 +154,7 @@ void OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump) {
                 dump.NoteFill(slot.slot_id, tick.pop_ts_ns, trade.client_order_id, trade.component_id, trade.qty,
                               trade.price, it->second);
             }
-            ApplyOwnTrade(trade, it->second, filled);
+            ApplyOwnTrade(trade, it->second, filled, tick.pop_ts_ns);
             if (it->second.leaves == 0) {
                 live.erase(it);
             }
@@ -162,12 +162,12 @@ void OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump) {
     }
 }
 
-int OrderState::ExpiredExposure(int active_expiry, int day) const {
+int OrderState::ExpiredExposure(int active_expiry, int day, bool pnl_exit) const {
     const auto passed = [day](int expiry) { return expiry > 0 && day > expiry; };
     if (passed(active_expiry) && (filled.option != 0 || filled.future != 0 || !live.empty())) {
         return active_expiry;
     }
-    if (passed(option_expiry) && (filled.option != 0 || std::ranges::any_of(live, [](const auto& item) {
+    if (!pnl_exit && passed(option_expiry) && (filled.option != 0 || std::ranges::any_of(live, [](const auto& item) {
             return item.second.option;
         }))) {
         return option_expiry;
@@ -236,7 +236,8 @@ struct InstrumentState {
     std::unordered_set<std::string> seen;
     int last_day = 0;
 
-    void Update(Books&, const transport::BusTick&, VolMisprice&, int day, double tick_size, bool new_books);
+    void Update(Books&, const transport::BusTick&, VolMisprice&, int day, double tick_size, bool new_books,
+                bool keep_expiry);
 
 private:
     [[nodiscard]] bool NoteInstrument(const std::string&, double tick_size);
@@ -298,9 +299,10 @@ bool InstrumentState::DropExpired(Books& books, int day) {
 }
 
 void InstrumentState::Update(Books& books, const transport::BusTick& tick, VolMisprice& strategy,
-                             int day, double tick_size, bool new_books) {
+                             int day, double tick_size, bool new_books, bool keep_expiry) {
     bool changed = NoteArrivals(tick, tick_size);
-    if (changed || day != last_day) {
+    const bool past_active_expiry = strategy.expiry_date != 0 && day > strategy.expiry_date;
+    if ((changed || day != last_day || past_active_expiry) && !(keep_expiry && past_active_expiry)) {
         changed = DropExpired(books, day) || changed;
     }
     last_day = day;
@@ -310,7 +312,9 @@ void InstrumentState::Update(Books& books, const transport::BusTick& tick, VolMi
         }
     }
     // RunFeed opens one slot. Its chain owns the contract currently bound to this strategy.
-    strategy.BindExpiry(books.slots().front().chain, day);
+    if (!keep_expiry) {
+        strategy.BindExpiry(books.slots().front().chain, day);
+    }
 }
 
 void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders,
@@ -324,6 +328,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         }
         Market market{slot.chain, time_ns};
         market.full_diagnostics = dump.FullDiagnostics();
+        market.filled = orders.filled;
         market.option_order_pending = std::ranges::any_of(orders.live, [](const auto& item) {
             return item.second.option && item.second.leaves > 0;
         });
@@ -331,6 +336,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, held);
         if (market.full_diagnostics) {
+            dump.NoteExit(slot.slot_id, market, held, strategy);
             dump.NoteOptionSpreads(slot, time_ns);
             dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market), strategy);
             dump.NoteRisk(slot, time_ns, strategy, orders.filled);
@@ -391,11 +397,15 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
     const auto t1 = std::chrono::steady_clock::now();
 #endif
     const int day = ClockDay(tick.pop_ts_ns);
-    if (const int expired = orders.ExpiredExposure(strategy.expiry_date, day); expired != 0) {
+    const bool pnl_exit = strategy.entry.exit_mode == ExitMode::HoldVsClose;
+    const bool keep_expiry = pnl_exit && strategy.expiry_date != 0 &&
+                             (orders.filled.option != 0 || orders.filled.future != 0 || !orders.live.empty());
+    if (const int expired = orders.ExpiredExposure(keep_expiry ? 0 : strategy.expiry_date, day, pnl_exit);
+        expired != 0) {
         return Err("expiry " + std::to_string(expired) + " passed with open positions or unresolved IOC orders");
     }
     const bool new_books = result.books.slots().front().books.size() != previous_books;
-    instruments.Update(result.books, tick, strategy, day, tick_size, new_books);
+    instruments.Update(result.books, tick, strategy, day, tick_size, new_books, keep_expiry);
     result.trades += trades;
     ++result.ticks;
     if (result.ticks <= 1 || result.ticks % 5000 == 0) {
