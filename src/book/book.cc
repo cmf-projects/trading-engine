@@ -10,38 +10,6 @@ namespace {
     return a.whole < b.whole || (a.whole == b.whole && a.frac < b.frac);
 }
 
-[[nodiscard]] Book* FindBook(std::vector<Book>& books, const std::string& id) {
-    for (Book& book : books) {
-        if (book.component_id == id) {
-            return &book;
-        }
-    }
-    return nullptr;
-}
-
-[[nodiscard]] const Book* FindBook(const std::vector<Book>& books, const std::string& id) {
-    for (const Book& book : books) {
-        if (book.component_id == id) {
-            return &book;
-        }
-    }
-    return nullptr;
-}
-
-Book* EnsureBook(std::vector<Book>& books, const std::string& id, bool prepared) {
-    if (Book* found = FindBook(books, id)) {
-        return found;
-    }
-    if (prepared) {
-        return nullptr;
-    }
-    if (books.empty()) {
-        books.reserve(64);
-    }
-    books.push_back(Book{.component_id = id, .bids = {}, .asks = {}});
-    return &books.back();
-}
-
 void SortSide(std::vector<Level>& levels, bool higher_first) {
     std::sort(levels.begin(), levels.end(), [&](const Level& a, const Level& b) {
         return higher_first ? PriceLess(b.price, a.price) : PriceLess(a.price, b.price);
@@ -116,6 +84,28 @@ SlotBooks& EnsureSlot(std::vector<SlotBooks>& slots, std::uint32_t slot_id) {
 
 }  // namespace
 
+Book* Books::EnsureBook(SlotBooks& slot, const std::string& id) {
+    const auto found = slot.book_positions_.find(id);
+    if (found != slot.book_positions_.end()) {
+        return &slot.books[found->second];
+    }
+    if (slot.prepared) {
+        return nullptr;
+    }
+    if (slot.books.empty()) {
+        slot.books.reserve(64);
+        slot.book_positions_.reserve(64);
+    }
+    slot.books.push_back(Book{.component_id = id, .bids = {}, .asks = {}});
+    try {
+        slot.book_positions_.emplace(id, slot.books.size() - 1);
+    } catch (...) {
+        slot.books.pop_back();
+        throw;
+    }
+    return &slot.books.back();
+}
+
 void Books::Apply(const transport::BusTick& tick) {
     const std::uint32_t n_shared =
         std::min(tick.n_books, static_cast<std::uint32_t>(tick.books.size()));
@@ -129,7 +119,7 @@ void Books::Apply(const transport::BusTick& tick) {
                 if (update.component_id.empty()) {
                     continue;
                 }
-                Book* book = EnsureBook(slot.books, update.component_id, slot.prepared);
+                Book* book = EnsureBook(slot, update.component_id);
                 if (book == nullptr) {
                     continue;
                 }
@@ -143,7 +133,7 @@ void Books::Apply(const transport::BusTick& tick) {
             if (update.component_id.empty()) {
                 continue;
             }
-            Book* book = EnsureBook(slot.books, update.component_id, slot.prepared);
+            Book* book = EnsureBook(slot, update.component_id);
             if (book == nullptr) {
                 continue;
             }
@@ -154,13 +144,15 @@ void Books::Apply(const transport::BusTick& tick) {
 
 void Books::Prepare(std::uint32_t slot_id, std::span<const std::string> component_ids) {
     SlotBooks& slot = EnsureSlot(slots_, slot_id);
+    slot.prepared = false;
     slot.books.clear();
+    slot.book_positions_.clear();
     slot.books.reserve(component_ids.size());
+    slot.book_positions_.reserve(component_ids.size());
     for (const std::string& id : component_ids) {
-        if (id.empty() || FindBook(slot.books, id) != nullptr) {
-            continue;
+        if (!id.empty()) {
+            EnsureBook(slot, id);
         }
-        slot.books.push_back(Book{.component_id = id, .bids = {}, .asks = {}});
     }
     slot.prepared = true;
 }
@@ -170,12 +162,17 @@ bool Books::Drop(std::uint32_t slot_id, const std::string& component_id) {
         if (slot.slot_id != slot_id) {
             continue;
         }
-        for (auto it = slot.books.begin(); it != slot.books.end(); ++it) {
-            if (it->component_id == component_id) {
-                slot.books.erase(it);
-                return true;
-            }
+        const auto found = slot.book_positions_.find(component_id);
+        if (found == slot.book_positions_.end()) {
+            return false;
         }
+        const auto index = found->second;
+        slot.book_positions_.erase(found);
+        slot.books.erase(slot.books.begin() + index);
+        for (std::size_t i = index; i < slot.books.size(); ++i) {
+            slot.book_positions_.at(slot.books[i].component_id) = i;
+        }
+        return true;
     }
     return false;
 }
@@ -203,7 +200,8 @@ const Book* Books::Find(std::uint32_t slot_id, const std::string& component_id) 
         if (slot.slot_id != slot_id) {
             continue;
         }
-        return FindBook(slot.books, component_id);
+        const auto found = slot.book_positions_.find(component_id);
+        return found == slot.book_positions_.end() ? nullptr : &slot.books[found->second];
     }
     return nullptr;
 }

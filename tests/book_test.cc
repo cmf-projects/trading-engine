@@ -165,6 +165,40 @@ void TestIgnoresStoragePastLivePrefix() {
     CHECK(books.Find(1, "SPOT") == nullptr);
 }
 
+void TestBookLookupSurvivesGrowthDropAndRebind() {
+    constexpr int expiry = 20260615;
+    te::Books books;
+    transport::BusTick tick;
+    auto& slot = tick.slots.emplace_back();
+    slot.slot_id = 1;
+    slot.books.push_back(Keyframe("option", {Lvl(7, 1)}, {Lvl(8, 1)}));
+    slot.books.push_back(Keyframe("future", {Lvl(99, 1)}, {Lvl(101, 1)}));
+    slot.n_books = 2;
+    books.Apply(tick);
+    const te::LegDesc legs[] = {
+        {"option", 1, te::LegKind::Call, expiry, 100},
+        {"future", 1, te::LegKind::Future, expiry, 0},
+    };
+    books.Bind(1, legs);
+    CHECK(te::FindQuote(*books.chain(1), expiry, 100, true).option == books.Find(1, "option"));
+
+    slot.books.clear();
+    for (int i = 0; i < 128; ++i) {
+        slot.books.push_back(Keyframe("added-" + std::to_string(i), {Lvl(8, 1)}, {}));
+    }
+    slot.n_books = slot.books.size();
+    books.Apply(tick);
+    CHECK(books.Find(1, "added-127") != nullptr && books.Find(1, "option") != nullptr);
+    CHECK(books.Drop(1, "option") && !books.Drop(1, "option") && books.Find(1, "option") == nullptr);
+    slot.books = {Diff("future", {Lvl(99, 3)}, {}), Keyframe("option", {Lvl(9, 1)}, {Lvl(10, 1)})};
+    slot.n_books = 2;
+    books.Apply(tick);
+    books.Bind(1, legs);
+    const auto quote = te::FindQuote(*books.chain(1), expiry, 100, true);
+    CHECK(quote.future && quote.future == books.Find(1, "future") && quote.future->bids.front().qty == 3);
+    CHECK(quote.option && quote.option == books.Find(1, "option") && quote.option->bids.front().price.whole == 9);
+}
+
 }  // namespace
 
 int main() {
@@ -174,6 +208,7 @@ int main() {
     TestPrepareKeepsBookAddress();
     TestIgnoresStoragePastLivePrefix();
     TestTouchAge();
+    TestBookLookupSurvivesGrowthDropAndRebind();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

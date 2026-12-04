@@ -335,11 +335,12 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         const double strike_before = strategy.strike;
         const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, held);
+        const auto& quote = target.quote;
         if (market.full_diagnostics) {
             dump.NoteExit(slot.slot_id, market, held, strategy);
             dump.NoteOptionSpreads(slot, time_ns);
             dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market), strategy);
-            dump.NoteRisk(slot, time_ns, strategy, orders.filled);
+            dump.NoteRisk(slot, time_ns, strategy, orders.filled, quote);
             if (strategy.use_svi) {
                 dump.NoteSvi(slot.slot_id, time_ns, strategy);
             }
@@ -348,11 +349,9 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         }
         if (strategy.strike > 0.0 &&
             (strategy.strike != strike_before || strategy.right != right_before)) {
-            LOG_INFO("strategy strike={} expiry={} right={}", strategy.strike, strategy.expiry_date,
+            LOG_INFO("strategy strike={} expiry={} right={}", strategy.strike, quote.option_expiry,
                      strategy.right == OptionRight::Call ? "C" : "P");
         }
-        const ChainQuote quote = FindQuote(slot.chain, strategy.expiry_date, strategy.strike,
-                                            strategy.right == OptionRight::Call);
         const std::size_t from = intentions.size();
         OrdersForTarget(target, held, quote.option, quote.future, intentions);
         for (std::size_t i = from; i < intentions.size(); ++i) {
@@ -513,7 +512,6 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
     if (result.ticks < 1) {
         return Err("no ticks");
     }
-    result.ok = true;
     return {};
 }
 
@@ -523,7 +521,7 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     FeedResult result;
     auto fail = [&](std::string message) {
         result.error = std::move(message);
-        return result;
+        return std::move(result);
     };
 
     if (std::expected<void, std::string> valid = ValidateFeedConfig(cfg); !valid) {
@@ -569,15 +567,29 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
 
     const double tick_size = std::stod(cfg.tick_size);
     SessionDump dump(cfg, tick_size);
+    if (Status status = dump.Begin(opened->slots.front().slot_id); !status) {
+        return fail(Err(std::move(status.error())).error());
+    }
     if (Status status = DriveTicks(*link, result, strategy, tick_size, dump); !status) {
-        dump.Finish(strategy);
+        if (Status output = dump.Finish(strategy); !output) {
+            LOG_ERROR("{}", output.error());
+            status.error() += "; " + output.error();
+        }
         return fail(std::move(status.error()));
     }
-    dump.Finish(strategy);
+    const Status output = dump.Finish(strategy);
     if (Status status = FinishSession(conn, *link, result); !status) {
+        if (!output) {
+            LOG_ERROR("{}", output.error());
+            status.error() += "; " + output.error();
+        }
         return fail(std::move(status.error()));
+    }
+    if (!output) {
+        return fail(Err(output.error()).error());
     }
     strategy.dynamics.Save();
+    result.ok = true;
     return result;
 }
 

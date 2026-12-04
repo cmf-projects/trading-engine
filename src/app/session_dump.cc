@@ -7,11 +7,15 @@
 #include "log/log.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <iomanip>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace te {
 namespace {
@@ -20,20 +24,111 @@ namespace {
     return cfg.strategy_mode.empty() ? "train" : cfg.strategy_mode.c_str();
 }
 
+std::unexpected<std::string> DumpError(std::string_view operation, const std::string& path,
+                                       std::error_code error = {}) {
+    if (!error) {
+        error = std::make_error_code(std::errc::io_error);
+    }
+    return std::unexpected(std::string(operation) + " " + path + ": " + error.message());
+}
+
+std::error_code FileError() {
+    return {errno, std::generic_category()};
+}
+
+std::expected<void, std::string> CloseOutput(std::ofstream& out, const std::string& path) {
+    if (out.is_open()) {
+        out.close();
+    }
+    if (!out) {
+        return DumpError("write dump file", path, FileError());
+    }
+    return {};
+}
+
 }  // namespace
 
 SessionDump::SessionDump(const Config& cfg, double tick_size) : cfg_(cfg), tick_size_(tick_size) {}
+
+SessionDump::~SessionDump() {
+    for (auto& [id, slot] : slots_) {
+        if (slot.directory_fd >= 0) {
+            // Keep the slot locked until its streams have closed, even on exceptions.
+            for (auto* stream : {&slot.svi_log, &slot.risk_log, &slot.gamma_log, &slot.spread_log, &slot.exit_log}) {
+                if (stream->is_open()) {
+                    stream->close();
+                }
+            }
+            close(slot.directory_fd);
+        }
+    }
+}
 
 std::string SessionDump::Dir(std::uint32_t slot_id) const {
     const std::string root = cfg_.dump_dir.empty() ? "dump" : cfg_.dump_dir;
     return root + "/" + cfg_.population_id + "/" + std::to_string(slot_id);
 }
 
+std::expected<void, std::string> SessionDump::BeginSlot(std::uint32_t slot_id, Slot& slot) {
+    if (slot.directory_fd >= 0) {
+        return {};
+    }
+    const std::string dir = Dir(slot_id);
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if (error) {
+        return DumpError("create dump directory", dir, error);
+    }
+    const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return DumpError("open dump directory", dir, FileError());
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        error = FileError();
+        close(fd);
+        return DumpError("lock dump directory", dir, error);
+    }
+    // These files describe the current session. Some are only emitted in full mode,
+    // or only when a particular strategy/approximation is active.
+    for (const auto* name : {"summary.txt", "option_spread_estimates.tsv", "gamma_exit.tsv", "gamma_scores.tsv",
+                             "svi_fits.tsv", "hedge_risk.tsv"}) {
+        const auto path = dir + "/" + name;
+        const auto type = std::filesystem::symlink_status(path, error).type();
+        if (type == std::filesystem::file_type::not_found) {
+            error.clear();
+            continue;
+        }
+        if (!error && type != std::filesystem::file_type::regular && type != std::filesystem::file_type::symlink) {
+            error = std::make_error_code(std::errc::invalid_argument);
+        }
+        if (!error) {
+            std::filesystem::remove(path, error);
+        }
+        if (error) {
+            close(fd);
+            return DumpError("remove old dump file", path, error);
+        }
+    }
+    slot.directory_fd = fd;
+    return {};
+}
+
+std::expected<void, std::string> SessionDump::Begin(std::uint32_t slot_id) {
+    return BeginSlot(slot_id, slots_[slot_id]);
+}
+
+SessionDump::Slot& SessionDump::SlotFor(std::uint32_t slot_id) {
+    auto& slot = slots_[slot_id];
+    if (auto status = BeginSlot(slot_id, slot); !status) {
+        throw std::runtime_error(status.error());
+    }
+    return slot;
+}
+
 void SessionDump::NoteOptionSpreads(const SlotBooks& books, std::uint64_t now) {
-    auto& slot = slots_[books.slot_id];
+    auto& slot = SlotFor(books.slot_id);
     auto& out = slot.spread_log;
     if (!out.is_open()) {
-        std::filesystem::create_directories(Dir(books.slot_id));
         out.open(Dir(books.slot_id) + "/option_spread_estimates.tsv");
         if (!out) {
             throw std::runtime_error("cannot open option spread estimates");
@@ -89,9 +184,8 @@ void SessionDump::NoteExit(std::uint32_t slot_id, const Market& market, Position
         return;
     }
     const auto& d = *strategy.exit_decision;
-    auto& out = slots_[slot_id].exit_log;
+    auto& out = SlotFor(slot_id).exit_log;
     if (!out.is_open()) {
-        std::filesystem::create_directories(Dir(slot_id));
         out.open(Dir(slot_id) + "/gamma_exit.tsv");
         if (!out) {
             throw std::runtime_error("cannot open gamma exit decisions");
@@ -129,9 +223,8 @@ void SessionDump::NoteExit(std::uint32_t slot_id, const Market& market, Position
 
 void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows,
                             const VolMisprice& strategy) {
-    auto& out = slots_[slot_id].gamma_log;
+    auto& out = SlotFor(slot_id).gamma_log;
     if (!out.is_open()) {
-        std::filesystem::create_directories(Dir(slot_id));
         out.open(Dir(slot_id) + "/gamma_scores.tsv");
         if (!out) {
             throw std::runtime_error("cannot open gamma_scores.tsv");
@@ -178,10 +271,9 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
     }
 }
 void SessionDump::NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy) {
-    auto& out = slots_[slot_id].svi_log;
+    auto& out = SlotFor(slot_id).svi_log;
     if (!out.is_open()) {
         const auto dir = Dir(slot_id);
-        std::filesystem::create_directories(dir);
         out.open(dir + "/svi_fits.tsv");
         if (!out) {
             throw std::runtime_error("cannot open SVI diagnostics in " + dir);
@@ -247,7 +339,7 @@ void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::ui
                               : cfg_.future_multiplier * cfg_.future_fx_to_pnl;
     fill.decision_mid = order.decision_mid;
     fill.decision_time_ns = order.decision_time_ns;
-    Slot& slot = slots_[slot_id];
+    Slot& slot = SlotFor(slot_id);
     const double signed_qty = fill.sign * static_cast<double>(qty);
     auto [it, first_instrument_fill] = slot.positions.try_emplace(fill.instrument);
     auto& holding = it->second;
@@ -296,7 +388,9 @@ void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::ui
     slot.pending_fills.push_back(std::move(fill));
     const int batch = cfg_.dump_batch_trades > 0 ? cfg_.dump_batch_trades : 20;
     if (slot.pending_fills.size() >= static_cast<std::size_t>(batch)) {
-        WriteTrades(slot_id, slot, false);
+        if (auto status = WriteTrades(slot_id, slot, false); !status) {
+            LOG_ERROR("{}", status.error());
+        }
     }
 }
 
@@ -324,13 +418,12 @@ void SessionDump::NoteBooks(std::uint32_t slot_id, const std::vector<Book>& book
 }
 
 void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolMisprice& strategy,
-                           Position filled) {
-    auto& slot = slots_[books.slot_id];
+                           Position filled, const ChainQuote& quote) {
+    auto& slot = SlotFor(books.slot_id);
     NoteBooks(books.slot_id, books.books);
     auto& out = slot.risk_log;
     if (!out.is_open()) {
         const auto dir = Dir(books.slot_id);
-        std::filesystem::create_directories(dir);
         out.open(dir + "/hedge_risk.tsv");
         if (!out) {
             throw std::runtime_error("cannot open hedge risk diagnostics");
@@ -352,8 +445,6 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
         equity += pos.qty * *pos.mark * pos.scale;
     }
     const auto& g = strategy.hedge_greeks;
-    const auto quote =
-        FindQuote(books.chain, strategy.expiry_date, strategy.strike, strategy.right == OptionRight::Call);
     double forward = NAN;
     std::uint64_t quote_ns = 0;
     if (strategy.quoted() && quote.future && quote.option && !quote.future->asks.empty() &&
@@ -373,36 +464,31 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
     out << now << '\t' << strategy.dynamics.settings().greeks_mode << '\t' << g.mode << '\t' << g.fallback << '\t'
         << g.elapsed_us << '\t' << filled.option << '\t' << filled.future << '\t' << residual << '\t' << equity
         << '\t' << slot.hedge_cost << '\t' << slot.hedge_fills << '\t' << slot.hedge_volume << '\t' << forward
-        << '\t' << strategy.strike << '\t' << static_cast<int>(strategy.right) << '\t' << strategy.expiry_date
-        << '\t' << strategy.expiry << '\t' << strategy.filter.level << '\t' << quote_ns << '\n';
+        << '\t' << strategy.strike << '\t' << static_cast<int>(strategy.right) << '\t' << quote.option_expiry
+        << '\t' << (quote.option_expiry ? YearFraction(quote.option_expiry, now) : strategy.expiry)
+        << '\t' << strategy.filter.level << '\t' << quote_ns << '\n';
 }
 
-void SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass) {
+std::expected<void, std::string> SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass) {
     if (slot.pending_fills.empty() && (!final_pass || slot.trade_bytes != 0)) {
-        return;
+        return {};
     }
-    const std::string dir = Dir(slot_id);
-    std::error_code error;
-    std::filesystem::create_directories(dir, error);
-    if (error) {
-        LOG_ERROR("dump mkdir {} {}", dir, error.message());
-        return;
-    }
-    const std::string path = dir + "/trades_" + Mode(cfg_) + ".tsv";
+    const std::string path = Dir(slot_id) + "/trades_" + Mode(cfg_) + ".tsv";
     const bool append = slot.trade_bytes != 0;
     if (append && slot.retry_trades) {
         // A failed write may have left a partial batch on disk.
+        std::error_code error;
         std::filesystem::resize_file(path, slot.trade_bytes, error);
         if (error) {
-            LOG_ERROR("restore dump trades {} {}", path, error.message());
-            return;
+            return DumpError("restore dump trades", path, error);
         }
     }
+    errno = 0;
     std::ofstream out(path, append ? std::ios::app | std::ios::ate : std::ios::trunc);
     if (!out) {
-        LOG_ERROR("dump trades {}", path);
-        return;
+        return DumpError("open dump trades", path, FileError());
     }
+    errno = 0;
     out.precision(17);
     if (!append) {
         out << "mode\t" << Mode(cfg_) << "\n";
@@ -451,19 +537,21 @@ void SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass
     out.close();
     if (!out || end < 0) {
         slot.retry_trades = true;
-        LOG_ERROR("write dump trades {}", path);
-        return;
+        return DumpError("write dump trades", path, FileError());
     }
     slot.trade_bytes = static_cast<std::uintmax_t>(end);
     slot.retry_trades = false;
     slot.pending_fills.clear();
+    return {};
 }
 
-void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const VolMisprice& strategy) const {
-    const std::string dir = Dir(slot_id);
-    std::ofstream out(dir + "/summary.txt", std::ios::trunc);
+std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot,
+                                                           const VolMisprice& strategy) const {
+    const std::string path = Dir(slot_id) + "/summary.txt";
+    errno = 0;
+    std::ofstream out(path, std::ios::trunc);
     if (!out) {
-        return;
+        return DumpError("open dump file", path, FileError());
     }
     double cash = 0;
     double realized = 0;
@@ -558,20 +646,27 @@ void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const Vo
     if (slot.fill_count == 0) {
         out << "note no_fills\n";
     }
+    return CloseOutput(out, path);
 }
 
-void SessionDump::WriteConfig(std::uint32_t slot_id) const {
-    std::ofstream out(Dir(slot_id) + "/config.toml", std::ios::trunc);
+std::expected<void, std::string> SessionDump::WriteConfig(std::uint32_t slot_id) const {
+    const std::string path = Dir(slot_id) + "/config.toml";
+    errno = 0;
+    std::ofstream out(path, std::ios::trunc);
     if (!out) {
-        return;
+        return DumpError("open dump file", path, FileError());
     }
     te::WriteConfig(out, cfg_);
+    return CloseOutput(out, path);
 }
 
-void SessionDump::WriteModel(std::uint32_t slot_id, const VolMisprice& strategy) const {
-    std::ofstream out(Dir(slot_id) + "/model.toml", std::ios::trunc);
+std::expected<void, std::string> SessionDump::WriteModel(std::uint32_t slot_id,
+                                                         const VolMisprice& strategy) const {
+    const std::string path = Dir(slot_id) + "/model.toml";
+    errno = 0;
+    std::ofstream out(path, std::ios::trunc);
     if (!out) {
-        return;
+        return DumpError("open dump file", path, FileError());
     }
     out << "mode = \"" << Mode(cfg_) << "\"\n";
     out << "fair_vol = " << strategy.fair_vol << "\n";
@@ -587,26 +682,49 @@ void SessionDump::WriteModel(std::uint32_t slot_id, const VolMisprice& strategy)
     out << "edge_in = " << strategy.edge_in << "\n";
     out << "edge_out = " << strategy.edge_out << "\n";
     out << "hedge_band = " << strategy.live_hedge_band << "\n";
+    return CloseOutput(out, path);
 }
 
-void SessionDump::Finish(const VolMisprice& strategy) {
+std::expected<void, std::string> SessionDump::Finish(const VolMisprice& strategy) {
     if (slots_.empty()) {
         slots_.emplace(1, Slot{});
     }
+    std::expected<void, std::string> result;
     for (auto& [slot_id, slot] : slots_) {
         const std::string dir = Dir(slot_id);
-        std::error_code error;
-        std::filesystem::create_directories(dir, error);
-        if (error) {
-            LOG_ERROR("dump mkdir {} {}", dir, error.message());
+        auto status = BeginSlot(slot_id, slot);
+        if (status) {
+            status = WriteTrades(slot_id, slot, true);
+        }
+        for (const auto& [stream, name] : {
+                 std::pair{&slot.svi_log, "svi_fits.tsv"}, std::pair{&slot.risk_log, "hedge_risk.tsv"},
+                 std::pair{&slot.gamma_log, "gamma_scores.tsv"}, std::pair{&slot.spread_log, "option_spread_estimates.tsv"},
+                 std::pair{&slot.exit_log, "gamma_exit.tsv"}}) {
+            if (stream->is_open()) {
+                auto closed = CloseOutput(*stream, dir + "/" + name);
+                if (status && !closed) {
+                    status = std::move(closed);
+                }
+            }
+        }
+        if (status) {
+            status = WriteConfig(slot_id);
+        }
+        if (status) {
+            status = WriteModel(slot_id, strategy);
+        }
+        if (status) {
+            status = WriteSummary(slot_id, slot, strategy);
+        }
+        if (!status) {
+            if (result) {
+                result = std::move(status);
+            }
             continue;
         }
-        WriteTrades(slot_id, slot, true);
-        WriteSummary(slot_id, slot, strategy);
-        WriteConfig(slot_id);
-        WriteModel(slot_id, strategy);
         LOG_INFO("dump population={} slot={} fills={} dir={}", cfg_.population_id, slot_id, slot.fill_count, dir);
     }
+    return result;
 }
 
 }  // namespace te

@@ -23,6 +23,8 @@ struct Position {
 struct Target {
     int option = 0;
     double future = 0;
+    // Books are borrowed from Market::chain for this tick.
+    ChainQuote quote{};
 };
 
 // IOC quantity from a futures target. Shared with hypothetical hedge trades.
