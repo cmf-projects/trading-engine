@@ -1,4 +1,5 @@
 #include "strategy/gamma_scalping/hedge_forecast.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -103,14 +104,18 @@ te::HedgeForecast ReplayGrid(std::span<const ObservedDelta> observations, int st
 
 // Compare forecasts from identical entry snapshots supplied by the replay script.
 void ReplayForecasts() {
-    std::cout << "episode\tstep_seconds\tmethod\trebalance_lots\tinitial_lots\tclosing_lots\n";
+    std::cout << "episode\tstep_seconds\tmethod\trebalance_lots\tinitial_lots\tclosing_lots\tstatus\n";
     std::string episode;
     double strike, iv, tenor, scale, band;
     char side;
     te::HedgeForecastMarket market;
     size_t count;
-    while (std::cin >> episode >> side >> strike >> iv >> tenor >> scale >> band >> market.forward >> market.rv
-                    >> market.holding_seconds >> market.tick >> market.cost_ticks >> count) {
+    while (std::cin >> episode) {
+        if (!(std::cin >> side >> strike >> iv >> tenor >> scale >> band >> market.forward >> market.rv
+                       >> market.holding_seconds >> market.tick >> market.cost_ticks >> count) ||
+            (side != 'C' && side != 'P')) {
+            throw std::runtime_error("invalid replay snapshot");
+        }
         market.cost_per_contract = 1;
         std::vector<ObservedDelta> observations(count);
         for (auto& [elapsed, delta] : observations) {
@@ -123,16 +128,31 @@ void ReplayForecasts() {
         const te::HedgeContract contract{option, right, scale, g.delta, g.gamma, {}};
         te::HedgeBandPolicy policy;
         policy.hedge_band = band;
+        const bool after_expiry = market.holding_seconds > tenor * te::kSecondsPerYear;
         for (const int step : {600, 120, 60, 30, 10}) {
-            const auto write = [&](std::string_view method, const te::HedgeForecast& out) {
-                std::cout << episode << '\t' << step << '\t' << method << '\t' << out.volume << '\t'
-                          << out.initial << '\t' << out.closing << '\n';
+            const auto write = [&](std::string_view method, const te::HedgeForecast* out, std::string_view status) {
+                std::cout << episode << '\t' << step << '\t' << method << '\t';
+                if (out) {
+                    std::cout << out->volume << '\t' << out->initial << '\t' << out->closing;
+                } else {
+                    std::cout << "nan\tnan\tnan";
+                }
+                std::cout << '\t' << status << '\n';
             };
-            write("historical_grid", ReplayGrid(observations, step, market, policy));
+            if (after_expiry) {
+                write("historical_grid", nullptr, "after_expiry");
+            } else if (observations.empty()) {
+                write("historical_grid", nullptr, "missing_observations");
+            } else {
+                const auto historical = ReplayGrid(observations, step, market, policy);
+                write("historical_grid", &historical, "ok");
+            }
             for (const auto method : kMethods) {
-                const auto out = te::ForecastHedges(std::span(&contract, 1), market, policy,
-                                                    {true, method, 4096, step, 42}).front().value();
-                write(te::HedgeCostMethodName(method), out);
+                const auto priced = te::ForecastHedges(std::span(&contract, 1), market, policy,
+                                                      {true, method, 4096, step, 42});
+                const auto& out = priced.front();
+                const auto status = out ? "ok" : after_expiry ? "after_expiry" : "unpriceable_forecast";
+                write(te::HedgeCostMethodName(method), out ? &*out : nullptr, status);
             }
         }
     }
