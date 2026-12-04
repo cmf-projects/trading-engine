@@ -329,6 +329,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         Market market{slot.chain, time_ns};
         market.full_diagnostics = dump.FullDiagnostics();
         market.filled = orders.filled;
+        market.accounted_position = seen;
         market.option_order_pending = std::ranges::any_of(orders.live, [](const auto& item) {
             return item.second.option && item.second.leaves > 0;
         });
@@ -359,7 +360,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
                      strategy.right == OptionRight::Call ? "C" : "P");
         }
         const std::size_t from = intentions.size();
-        OrdersForTarget(target, orders.filled, market.option_order_pending ? nullptr : quote.option,
+        OrdersForTarget(target, seen, market.option_order_pending ? nullptr : quote.option,
                         market.future_order_pending ? nullptr : quote.future, intentions);
         for (std::size_t i = from; i < intentions.size(); ++i) {
             TouchOrder& order = intentions[i];

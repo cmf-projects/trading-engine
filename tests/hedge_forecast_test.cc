@@ -362,6 +362,14 @@ void ReachableLiquidation() {
     auto c = Contract(1);
     c.option.vol = .1;
     c.option.expiry = 2 * day / te::kSecondsPerYear;
+    // With a half-lot band, the last review alone determines the vanilla
+    // inventory: one lot precisely on the hedged side of delta = +/-0.5.
+    const double last_review = (day - mc.time_step_seconds) / te::kSecondsPerYear;
+    const double remaining = c.option.expiry - last_review;
+    const double sigma = market.rv * std::sqrt(last_review);
+    const double normal_threshold = (.5 * market.rv * market.rv * last_review -
+                                     .5 * c.option.vol * c.option.vol * remaining) / sigma;
+    const double call_liquidation = .5 * std::erfc(normal_threshold / std::sqrt(2.));
     for (auto right : {te::OptionRight::Call, te::OptionRight::Put}) {
         c.right = right;
         const auto greeks = te::PriceGreeks(right, c.option);
@@ -373,6 +381,9 @@ void ReachableLiquidation() {
             spec.expiry -= years;
             return te::PriceGreeks(right, spec).delta;
         });
+        const double exact = right == te::OptionRight::Call ? call_liquidation : 1 - call_liquidation;
+        CHECK(std::abs(ref.closing.Mean(reference_paths) - exact) <=
+              5 * std::sqrt(exact * (1 - exact) / reference_paths));
         for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
             auto cfg = mc;
             cfg.method = method;
@@ -382,10 +393,11 @@ void ReachableLiquidation() {
             CHECK(priced.initial == (right == te::OptionRight::Call ? 1 : 0));
             CHECK(priced.closing >= 0 && priced.closing <= 1);
             CHECK(std::abs(priced.closing - ref.closing.Mean(reference_paths)) <= tolerance);
+            CHECK(std::abs(priced.closing - exact) <= 5 * std::sqrt(exact * (1 - exact) / samples));
             std::cout << "liquidation " << static_cast<int>(right) << ' ' << te::HedgeCostMethodName(method)
                       << " adjustment=" << priced.initial << " rebalance=" << priced.rebalance
                       << " closing=" << priced.closing << " reference=" << ref.closing.Mean(reference_paths)
-                      << " tolerance=" << tolerance << '\n';
+                      << " exact=" << exact << " tolerance=" << tolerance << '\n';
 
             c.starting_position = right == te::OptionRight::Call ? -5 : 5;
             const auto outside = Forecast(c, market, 6, cfg);
