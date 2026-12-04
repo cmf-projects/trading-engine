@@ -27,4 +27,5 @@ testdata/population/noise/
 .tools/
 heaptrack*
 profiles/
-docs/
+docs/*
+!/docs/TODO_HEDGE_BAND.md

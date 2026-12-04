@@ -519,9 +519,18 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     strategy.position_limit = cfg.position_limit;
     strategy.allow_reduce_on_invalid_smile = cfg.allow_reduce_on_invalid_smile;
     strategy.hedge_band = cfg.hedge_band;
-    strategy.live_hedge_band = cfg.hedge_band;
     strategy.hedge_cost_ticks = cfg.hedge_cost_ticks;
     strategy.hedge_multiple = cfg.hedge_multiple;
+    strategy.hedge_max_residual_pct = cfg.hedge_max_residual_pct;
+    strategy.hedge_spread_window_days = cfg.hedge_spread_window_days;
+    if (cfg.hedge_spread_mode == "current") {
+        strategy.hedge_spread_mode = HedgeSpreadMode::Current;
+    } else if (cfg.hedge_spread_mode == "median") {
+        strategy.hedge_spread_mode = HedgeSpreadMode::Median;
+    } else if (cfg.hedge_spread_mode == "p90") {
+        strategy.hedge_spread_mode = HedgeSpreadMode::P90;
+    }
+    strategy.live_hedge_band = strategy.UsesFixedHedgeBand() ? strategy.hedge_band : 0.5;
     strategy.rv_bars = cfg.rv_bars;
     strategy.q = cfg.strategy_q;
     LOG_INFO("strategy mode={} edge_in={} edge_out={} qty={} hedge_band={} q={}", cfg.strategy_mode, strategy.edge_in,

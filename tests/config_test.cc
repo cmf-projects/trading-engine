@@ -47,6 +47,9 @@ void TestReadsBothKeys() {
     CHECK(cfg.uds_path == "/tmp/cmf-population.sock");
     CHECK(cfg.population_id == "te-1");
     CHECK(cfg.allow_reduce_on_invalid_smile);
+    CHECK(cfg.hedge_spread_mode == "fixed");
+    CHECK(cfg.hedge_spread_window_days == 7);
+    CHECK(!cfg.hedge_max_residual_pct);
     ::unlink(path.c_str());
 }
 
@@ -58,6 +61,26 @@ void TestSmileReductionPolicy() {
         ::unlink(path.c_str());
     }
     ExpectThrow(header + "allow_reduce_on_invalid_smile = 'false'", "must be a boolean");
+}
+
+void TestHedgeSpreadMode() {
+    const std::string base = "uds_path = \"/tmp/x.sock\"\npopulation_id = \"te-1\"\n[strategy]\n";
+    for (const char* mode : {"current", "median", "p90"}) {
+        const std::string path = WriteTemp(base + "hedge_spread_mode = \"" + mode + "\"\n"
+                                               "hedge_spread_window_days = 3\n"
+                                               "hedge_max_residual_pct = 1.5\n");
+        const te::Config cfg = te::LoadConfig(path);
+        CHECK(cfg.hedge_spread_mode == mode);
+        CHECK(cfg.hedge_spread_window_days == 3);
+        CHECK(cfg.hedge_max_residual_pct == 1.5);
+        ::unlink(path.c_str());
+    }
+    ExpectThrow(base + "hedge_spread_mode = \"typo\"\n", "hedge_spread_mode");
+    ExpectThrow(base + "hedge_spread_window_days = 0\n", "hedge_spread_window_days");
+    ExpectThrow(base + "hedge_spread_window_days = 1.5\n", "hedge_spread_window_days");
+    ExpectThrow(base + "hedge_max_residual_pct = -1\n", "hedge_max_residual_pct");
+    ExpectThrow(base + "hedge_max_residual_pct = 101\n", "hedge_max_residual_pct");
+    ExpectThrow(base + "hedge_max_residual_pct = nan\n", "hedge_max_residual_pct");
 }
 
 void TestMissingFile() {
@@ -76,6 +99,7 @@ void TestMissingFile() {
 int main() {
     TestReadsBothKeys();
     TestSmileReductionPolicy();
+    TestHedgeSpreadMode();
     TestMissingFile();
     ExpectThrow("uds_path = \"/tmp/x.sock\"\n", "population_id");
     ExpectThrow("population_id = \"te-1\"\n", "uds_path");

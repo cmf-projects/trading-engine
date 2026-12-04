@@ -1,0 +1,45 @@
+# HW_1, 20-lot orders, live futures spread.
+uds_path = "/tmp/cmf-hw1-current20.sock"
+# Идентификатор популяции. Папка дампа называется этим id.
+population_id = "hw1-current20"
+
+fut_dataset = "/Users/alexander/Projects/options-backtest/backtest-engine/data-xeur/hw1/fut"
+opt_dataset = "/Users/alexander/Projects/options-backtest/backtest-engine/data-xeur/hw1/opt"
+class_code = "XEUR"
+sec_code = "FCEU"
+# Шаг кодирования цен для обеих лент HW_1, 1 USD на контракт.
+tick_size = "0.00001"
+md_lag_ns = 60000000
+delta_ns = 30000000
+step_ns = 100000000
+impact_lambda = "1e-15"
+
+[strategy]
+mode = "train"
+edge_in = 0.01
+edge_out = 0.003
+qty = 20
+position_limit = 20
+# Режим определяет, как рассчитывается порог хеджа.
+# "fixed"   — используются hedge_band и hedge_cost_ticks.
+# "current" — динамический порог по текущему bid–ask спреду фьючерса.
+# "median"  — динамический порог по медиане спредов в том же часе UTC.
+# "p90"     — динамический порог по 90-му перцентилю той же выборки.
+hedge_spread_mode = "current"
+    # Только для "fixed". Положительное число задаёт порог в контрактах фьючерса.
+    # При 0 порог динамический, стоимость круга берётся из hedge_cost_ticks.
+    hedge_band = 0
+    # Для динамического порога в "fixed". Стоимость круга в тиках, число >= 0.
+    hedge_cost_ticks = 1
+    # Для "median" и "p90". Целое число от 1 до 4294967295, день = 24 часа.
+    # Если выборка предыдущих минут пуста, берётся текущий спред.
+    hedge_spread_window_days = 7
+# Множитель любого динамического порога. При 0 порог равен 0.5 контракта.
+hedge_multiple = 12
+hedge_max_residual_pct = 1.0
+rv_bars = 15
+q = 0.001
+
+[strategy.dump]
+dir = "dump"
+batch_trades = 20

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace te {
@@ -30,7 +31,10 @@ struct Config {
     bool allow_reduce_on_invalid_smile = true;
     double hedge_band = 0.2;
     double hedge_cost_ticks = 1;
+    std::string hedge_spread_mode = "fixed";
+    std::uint32_t hedge_spread_window_days = 7;
     double hedge_multiple = 12;
+    std::optional<double> hedge_max_residual_pct;
     int rv_bars = 15;
     double strategy_q = 0.001;
     std::string dump_dir = "dump";
