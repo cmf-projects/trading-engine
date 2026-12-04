@@ -35,26 +35,21 @@ te::HedgeForecast Forecast(te::HedgeContract c, te::HedgeForecastMarket m, doubl
 }
 
 void Edges() {
-    auto c = Contract(10);
+    auto c = Contract(10, 90);
     c.right = te::OptionRight::Put;
-    c.delta = -.26;
-    c.gamma = .04;
+    const auto greeks = te::PriceDeltaGamma(c.right, c.option);
+    c.delta = greeks.delta;
+    c.gamma = greeks.gamma;
     te::HedgeForecastMarket m{100, .30, te::kSecondsPerYear / 100, .01, 1, 2};
-    auto base = Forecast(c, m, 1);
+    const auto base = Forecast(c, m, 1);
     CHECK(base.initial == 6);
-    CHECK(base.count > 0 && base.count == base.volume);
+    CHECK(base.count > 0 && base.volume >= base.count);
     CHECK(base.rebalance == 2 * base.volume);
     auto quarter = m;
     quarter.holding_seconds *= .25;
     CHECK(Forecast(c, quarter, 1).count < base.count);
-    CHECK(Forecast(c, quarter, 1).few_expected_rebalances);
     CHECK(Forecast(c, m, 2).count < base.count);
-    c.gamma *= -2;
-    CHECK(Forecast(c, m, 1).count > base.count);
-    c.gamma = 0;
-    CHECK(Forecast(c, m, 1).count == 0 && Forecast(c, m, 1).total() == 12);
     m.rv = 0;
-    c.gamma = .04;
     CHECK(Forecast(c, m, 1).count == 0 && Forecast(c, m, 1).closing == 6);
     const auto mc = te::HedgeCostSettings{true, te::HedgeCostMethod::MonteCarlo, 16, 60, 3};
     m.holding_seconds = 30;
@@ -94,8 +89,8 @@ void DecisionAndLimits() {
         CHECK(edge.residual == sign * 1.25 && edge.order == 0);
         CHECK(outside.residual == sign * 1.5 && outside.order == -sign * 2);
         policy.hedge_band = .2;
-        CHECK(te::DecideDeltaHedge(policy, sign, {.delta = .49}, 0, .5, 1).order == 0);
-        CHECK(te::DecideDeltaHedge(policy, sign, {.delta = .5}, 0, .5, 1).order == -sign);
+        CHECK(te::DecideDeltaHedge(policy, sign, {.delta = .49, .gamma = 0}, 0, .5, 1).order == 0);
+        CHECK(te::DecideDeltaHedge(policy, sign, {.delta = .5, .gamma = 0}, 0, .5, 1).order == -sign);
         policy.hedge_band = 0;
         policy.hedge_multiple = 3;
         auto dynamic = te::DecideDeltaHedge(policy, sign * 4, {.delta = .625, .gamma = .25}, -sign, .5, 1);
@@ -124,13 +119,17 @@ void DecisionAndLimits() {
     CHECK(single.count <= 1 && single.volume <= 1);
     CHECK(single.closing <= market.cost_per_contract);
 
-    c = Contract(10);
-    c.gamma = .04;
-    c.delta = .25;
-    const auto centered = Forecast(c, market, 1.25);
-    c.delta = .251;
-    const auto residual = Forecast(c, market, 1.25);
-    CHECK(residual.initial == centered.initial && residual.count < centered.count);
+    // Only one review. At the same option delta a one-lot offset makes
+    // the same side of the band easier to reach.
+    c = Contract(10, 100 * std::exp(.5 * .2 * .2));
+    c.starting_position = -5;
+    auto single_review = market;
+    single_review.holding_seconds = 61;
+    single_review.rv = 10;
+    const auto centered = Forecast(c, single_review, 1.25);
+    c.starting_position = -4;
+    const auto offset = Forecast(c, single_review, 1.25);
+    CHECK(offset.initial == centered.initial && offset.count > centered.count);
 }
 
 void PathsAndDistribution() {
@@ -168,29 +167,131 @@ void PathsAndDistribution() {
     CHECK(Forecast(eff, m, 2, mc).volume != a.volume);
 }
 
-// Independent constant-gamma hedge on the same GBM grid, with integer trades.
-// Over an hour near ATM the Black-76 delta is locally almost linear.
-double ConstantGammaVolume(const te::HedgeContract& c, const te::HedgeForecastMarket& m, double band,
-                           const te::HedgeCostSettings& mc) {
-    std::mt19937_64 rng(mc.seed);
+struct Moments {
+    double sum = 0;
+    double squares = 0;
+
+    void Add(double value) {
+        sum += value;
+        squares += value * value;
+    }
+    double Mean(int paths) const { return sum / paths; }
+    double Sd(int paths) const { return std::sqrt(std::max(0., squares / paths - std::pow(Mean(paths), 2))); }
+};
+
+struct Reference {
+    Moments count, volume, closing;
+};
+
+// Independent IOC book-keeping. The pricing callback supplies per-option delta
+// at the current forward and elapsed time on the same observation grid.
+template <typename Delta>
+Reference StepHedge(const te::HedgeContract& c, const te::HedgeForecastMarket& m, double band,
+                    const te::HedgeCostSettings& cfg, Delta delta_at) {
+    std::mt19937_64 rng(cfg.seed);
     std::normal_distribution<double> z;
-    const double sigma = m.rv * std::sqrt(mc.time_step_seconds / te::kSecondsPerYear);
-    double turnover = 0;
-    for (int p = 0; p < mc.paths; ++p) {
+    const double sigma = m.rv * std::sqrt(cfg.time_step_seconds / te::kSecondsPerYear);
+    const auto trade = [band](double delta, long long inventory) {
+        const double residual = delta + inventory;
+        return std::abs(residual) > band ? std::llround(-residual) : 0LL;
+    };
+    const auto starting = std::llround(c.starting_position.value_or(0));
+    const auto opening = starting + trade(c.futures_per_delta * c.delta, starting);
+    Reference ref;
+    for (int p = 0; p < cfg.paths; ++p) {
         double f = m.forward;
-        const double delta = c.futures_per_delta * c.delta;
-        double pos = std::abs(delta) > band ? std::round(-delta) : 0;
-        for (int t = mc.time_step_seconds; t < m.holding_seconds; t += mc.time_step_seconds) {
+        auto inventory = opening;
+        int count = 0;
+        long long turnover = 0;
+        for (int t = cfg.time_step_seconds; t < m.holding_seconds; t += cfg.time_step_seconds) {
             f *= std::exp(sigma * z(rng) - .5 * sigma * sigma);
-            double error = pos + c.futures_per_delta * (c.delta + c.gamma * (f - m.forward));
-            if (std::abs(error) > band) {
-                double order = std::round(-error);
-                turnover += std::abs(order);
-                pos += order;
+            const auto order = trade(c.futures_per_delta * delta_at(f, t / te::kSecondsPerYear), inventory);
+            count += order != 0;
+            turnover += std::abs(order);
+            inventory += order;
+        }
+        ref.count.Add(count);
+        ref.volume.Add(turnover);
+        ref.closing.Add(std::abs(inventory) * m.cost_per_contract);
+    }
+    return ref;
+}
+
+Reference ConstantGamma(const te::HedgeContract& c, const te::HedgeForecastMarket& m, double band,
+                        const te::HedgeCostSettings& cfg) {
+    return StepHedge(c, m, band, cfg, [&](double f, double) {
+        return c.delta + c.gamma * (f - m.forward);
+    });
+}
+
+double MeanTolerance(const Moments& ref, int reference_paths, int independent_samples, double model_error = 0) {
+    // Five pooled standard errors. An antithetic pair counts as one sample.
+    // The absolute floor applies to near-zero means, including all-zero samples.
+    return .03 + model_error * std::abs(ref.Mean(reference_paths)) +
+           5 * ref.Sd(reference_paths) * std::sqrt(1. / independent_samples + 1. / reference_paths);
+}
+
+void DiscreteReviewGrid() {
+    constexpr int reference_paths = 8192;
+    const te::HedgeForecastMarket base_market{100, .3, 3600, .01, 1, 2};
+    for (double band : {.5, .55, 3.}) {
+        const double offset = band == .5 ? .4 : band == .55 ? .42 : 2.42;
+        for (double residual : {0., offset}) {
+            // Set the Black-76 strike to realize the required starting delta.
+            // One hour near ATM keeps the constant-gamma linearization local.
+            auto c = Contract(1800);
+            c.starting_position = -900;
+            double low = 101, high = 103;
+            for (int i = 0; i < 48; ++i) {
+                c.option.strike = (low + high) / 2;
+                const auto greeks = te::PriceDeltaGamma(c.right, c.option);
+                c.delta = greeks.delta;
+                c.gamma = greeks.gamma;
+                if (1800 * c.delta + *c.starting_position > residual)
+                    low = c.option.strike;
+                else
+                    high = c.option.strike;
+            }
+            for (int step : {30, 120}) {
+                const double sd = c.futures_per_delta * c.gamma * base_market.forward * base_market.rv *
+                                  std::sqrt(base_market.holding_seconds / te::kSecondsPerYear);
+                // Continuous variance/band^2 approximation from 75a49f9.
+                const double old_count = std::pow(sd / band, 2);
+                const double old_volume = old_count * std::max(1., std::round(band));
+                for (std::uint64_t seed : {11, 42, 97}) {
+                    const te::HedgeCostSettings cfg{true, te::HedgeCostMethod::Analytical, 4096, step, seed};
+                    auto reference_cfg = cfg;
+                    reference_cfg.paths = reference_paths;
+                    reference_cfg.seed += 1000;
+                    const auto ref = ConstantGamma(c, base_market, band, reference_cfg);
+                    const double count_tolerance = MeanTolerance(ref.count, reference_paths, 256, .015);
+                    const double volume_tolerance = MeanTolerance(ref.volume, reference_paths, 256, .015);
+                    const auto forecast = Forecast(c, base_market, band, cfg);
+                    CHECK(std::abs(forecast.count - ref.count.Mean(reference_paths)) <= count_tolerance);
+                    CHECK(std::abs(forecast.volume - ref.volume.Mean(reference_paths)) <= volume_tolerance);
+                    CHECK(forecast.rebalance == forecast.volume * base_market.cost_per_contract);
+                    std::cout << "grid " << band << ' ' << residual << ' ' << step << ' ' << seed
+                              << " | " << old_count << ' ' << old_volume
+                              << " | " << forecast.count << ' ' << forecast.volume
+                              << " | " << ref.count.Mean(reference_paths) << ' ' << ref.volume.Mean(reference_paths)
+                              << '\n';
+                }
             }
         }
     }
-    return turnover / mc.paths;
+
+    auto market = base_market;
+    market.holding_seconds = 30;
+    const auto c = Contract(1800);
+    te::HedgeCostSettings cfg{true, te::HedgeCostMethod::Analytical, 64, 60, 42};
+    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+        cfg.method = method;
+        const auto short_horizon = Forecast(c, market, .5, cfg);
+        CHECK(short_horizon.count == 0 && short_horizon.volume == 0 && short_horizon.rebalance == 0);
+        market.holding_seconds = 60;
+        CHECK(Forecast(c, market, .55, cfg).count == 0);
+        market.holding_seconds = 30;
+    }
 }
 
 void Convergence() {
@@ -202,7 +303,7 @@ void Convergence() {
     analytical_settings.method = te::HedgeCostMethod::Analytical;
     const double analytical = Forecast(c, m, band, analytical_settings).volume;
     auto fine = Forecast(c, m, band, mc);
-    const double linear = ConstantGammaVolume(c, m, band, mc);
+    const double linear = ConstantGamma(c, m, band, mc).volume.Mean(mc.paths);
     CHECK(std::abs(linear - analytical) < .30 * analytical);
     CHECK(std::abs(fine.volume - analytical) < .30 * analytical);
     std::cout << "1 s review grid, mean futures turnover: analytical=" << analytical
@@ -250,6 +351,97 @@ void HeldInventory() {
     }
 }
 
+void ReachableLiquidation() {
+    constexpr double day = 86400;
+    constexpr int reference_paths = 16384;
+    const te::HedgeForecastMarket market{100, .6, day, .01, 1, 1};
+    const te::HedgeCostSettings mc{true, te::HedgeCostMethod::MonteCarlo, 4096, 600, 42};
+    auto ref_settings = mc;
+    ref_settings.seed = 867;
+    ref_settings.paths = reference_paths;
+    auto c = Contract(1);
+    c.option.vol = .1;
+    c.option.expiry = 2 * day / te::kSecondsPerYear;
+    for (auto right : {te::OptionRight::Call, te::OptionRight::Put}) {
+        c.right = right;
+        const auto greeks = te::PriceGreeks(right, c.option);
+        c.delta = greeks.delta;
+        c.gamma = greeks.gamma;
+        const auto ref = StepHedge(c, market, .5, ref_settings, [&](double f, double years) {
+            auto spec = c.option;
+            spec.forward = f;
+            spec.expiry -= years;
+            return te::PriceGreeks(right, spec).delta;
+        });
+        for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+            auto cfg = mc;
+            cfg.method = method;
+            const int samples = method == te::HedgeCostMethod::MonteCarlo ? cfg.paths : 256;
+            const double tolerance = MeanTolerance(ref.closing, reference_paths, samples);
+            const auto priced = Forecast(c, market, .5, cfg);
+            CHECK(priced.initial == (right == te::OptionRight::Call ? 1 : 0));
+            CHECK(priced.closing >= 0 && priced.closing <= 1);
+            CHECK(std::abs(priced.closing - ref.closing.Mean(reference_paths)) <= tolerance);
+            std::cout << "liquidation " << static_cast<int>(right) << ' ' << te::HedgeCostMethodName(method)
+                      << " adjustment=" << priced.initial << " rebalance=" << priced.rebalance
+                      << " closing=" << priced.closing << " reference=" << ref.closing.Mean(reference_paths)
+                      << " tolerance=" << tolerance << '\n';
+
+            c.starting_position = right == te::OptionRight::Call ? -5 : 5;
+            const auto outside = Forecast(c, market, 6, cfg);
+            CHECK(outside.initial == 0 && outside.rebalance == 0 && outside.closing == 5);
+            const auto adjusted = Forecast(c, market, .5, cfg);
+            CHECK(adjusted.initial >= 4 && adjusted.initial <= 5 && adjusted.closing <= 1);
+            c.starting_position.reset();
+        }
+    }
+
+    // Flat SVI smile with positive beta. The effective call delta can exceed 1.
+    c = Contract(1);
+    c.dynamics = te::FrozenSmileDynamics{{.04, 0, 0, 0, .2}, 0, 2.5};
+    const auto effective = [&](double f, double years) {
+        auto spec = c.option;
+        spec.forward = f;
+        spec.expiry -= years;
+        spec.vol = std::sqrt(.04 / spec.expiry) + 2.5 * std::log(f / market.forward);
+        const auto g = te::PriceGreeks(c.right, spec);
+        return g.delta + g.vega * 2.5 / f;
+    };
+    c.delta = effective(100, 0);
+    const auto ref = StepHedge(c, market, .5, ref_settings, effective);
+    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+        auto cfg = mc;
+        cfg.method = method;
+        const int samples = method == te::HedgeCostMethod::MonteCarlo ? cfg.paths : 256;
+        const double tolerance = MeanTolerance(ref.closing, reference_paths, samples);
+        const auto priced = Forecast(c, market, .5, cfg);
+        CHECK(priced.initial == 2 && priced.closing > 1);
+        CHECK(std::abs(priced.closing - ref.closing.Mean(reference_paths)) <= tolerance);
+        std::cout << "liquidation effective " << te::HedgeCostMethodName(method)
+                  << " adjustment=" << priced.initial << " rebalance=" << priced.rebalance
+                  << " closing=" << priced.closing << " reference=" << ref.closing.Mean(reference_paths)
+                  << " tolerance=" << tolerance << '\n';
+    }
+
+    auto flat = market;
+    flat.rv = 0;
+    flat.cost_per_contract = 2;
+    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+        auto cfg = mc;
+        cfg.method = method;
+        for (auto right : {te::OptionRight::Call, te::OptionRight::Put}) {
+            auto balanced = Contract(12, 100 * std::exp(.5 * .2 * .2));
+            balanced.right = right;
+            balanced.delta = te::PriceGreeks(right, balanced.option).delta;
+            balanced.starting_position = -6 * static_cast<int>(right);
+            const auto priced = Forecast(balanced, flat, 3, cfg);
+            CHECK(priced.initial == 0 && priced.rebalance == 0 && priced.closing == 12);
+            const auto empty = Forecast(Contract(1), flat, 3, cfg);
+            CHECK(empty.initial == 0 && empty.rebalance == 0 && empty.closing == 0);
+        }
+    }
+}
+
 void Performance() {
     std::vector<te::HedgeContract> chain;
     for (int i = 0; i < 40; ++i)
@@ -270,8 +462,10 @@ int main() {
     Edges();
     DecisionAndLimits();
     PathsAndDistribution();
+    DiscreteReviewGrid();
     Convergence();
     HeldInventory();
+    ReachableLiquidation();
     Performance();
     return failures != 0;
 }

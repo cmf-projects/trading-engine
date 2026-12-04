@@ -651,7 +651,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
                                                 node->future_tick, cost_ticks, action);
         hedge_residual = decision.residual;
         live_hedge_band = decision.band;
-        if (!market.future_order_pending) {
+        // The close-now PnL pays for unwinding the current hedge after the option sale.
+        const bool closing_option = pnl_exit && position.option > 0 &&
+            (target.option == 0 || market.option_sell_pending);
+        if (!market.future_order_pending && !closing_option) {
             target.future = position.future + decision.order;
         }
     };
@@ -661,7 +664,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
                                                 node->future->component_id, market.time_ns);
         }
         // A fully closed option contributes zero delta even without an IV or RV estimate.
-        if (position.option == 0 && position.future != 0 && !market.option_order_pending) {
+        if (fresh_forward && position.option == 0 && position.future != 0 && !market.option_order_pending) {
             apply_hedge(0, {}, HedgeAction::Flatten);
         }
         NoteFuture(forward, market.time_ns);
