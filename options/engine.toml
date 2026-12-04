@@ -17,8 +17,6 @@ step_ns = 100000000
 impact_lambda = "1e-15"
 
 [strategy]
-# Модель улыбки одной экспирации: spline или svi.
-smile_model = "spline"
 # При нарушении улыбки true разрешает сокращение и закрытие опциона.
 # При false стратегия удерживает опцион и продолжает дельта-хедж фьючерсом.
 allow_reduce_on_invalid_smile = true
@@ -38,3 +36,10 @@ hedge_spread_mode = "fixed"
     hedge_spread_window_days = 7
 # Множитель любого динамического порога. При 0 порог равен 0.5 контракта.
 hedge_multiple = 12
+
+[smile]
+approximation = "spline"
+greeks_mode = "market"
+
+[smile.dynamics]
+mode = "disabled"

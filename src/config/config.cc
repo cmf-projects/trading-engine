@@ -78,6 +78,7 @@ Config LoadConfig(const std::string& path) {
     }
 
     Config cfg;
+    cfg.smile = ReadSmileSettings(table);
     cfg.uds_path = RequiredString(table, "uds_path");
     cfg.population_id = RequiredString(table, "population_id");
     if (!IsPopulationId(cfg.population_id)) {
@@ -125,29 +126,6 @@ Config LoadConfig(const std::string& path) {
             }
             cfg.allow_reduce_on_invalid_smile = enabled->get();
         }
-        cfg.smile_model = OptionalString(*strategy, "smile_model", cfg.smile_model);
-        if (cfg.smile_model != "spline" && cfg.smile_model != "svi") {
-            throw std::runtime_error("toml: smile_model must be spline or svi");
-        }
-        const auto points = OptionalI64(*strategy, "svi_grid_points", cfg.svi_grid_points);
-        if (points < 3 || points > 100000) {
-            throw std::runtime_error("toml: svi_grid_points must be in [3, 100000]");
-        }
-        cfg.svi_grid_points = static_cast<int>(points);
-        cfg.svi_max_quote_age_ns = OptionalU64(*strategy, "svi_max_quote_age_ns", cfg.svi_max_quote_age_ns);
-        const auto svi_number = [&](const char* key, double fallback, bool allow_zero) {
-            if (!strategy->contains(key)) {
-                return fallback;
-            }
-            const auto value = (*strategy)[key].value<double>();
-            if (!value || !std::isfinite(*value) || *value < 0 || (!allow_zero && *value == 0)) {
-                throw std::runtime_error(std::string("toml: invalid ") + key);
-            }
-            return *value;
-        };
-        cfg.svi_max_iv_error = svi_number("svi_max_iv_error", cfg.svi_max_iv_error, false);
-        cfg.svi_variance_floor = svi_number("svi_variance_floor", cfg.svi_variance_floor, false);
-        cfg.svi_epsilon = svi_number("svi_epsilon", cfg.svi_epsilon, true);
         number("edge_in", cfg.edge_in);
         number("edge_out", cfg.edge_out);
         number("hedge_band", cfg.hedge_band);

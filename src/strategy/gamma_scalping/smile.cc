@@ -135,8 +135,8 @@ std::optional<double> CubicSplineSmile::ivDerivative(double k) const {
     return at->first / (2.0 * expiry_ * s);
 }
 
-std::optional<Black76Greeks> GreeksOnSmile(OptionRight right, double forward, double strike,
-                                               double expiry, double discount, const VolSmile& smile) {
+std::optional<Black76Greeks> GreeksOnSmile(OptionRight right, double forward, double strike, double expiry,
+                                           double discount, const VolSmile& smile, double alpha, double beta) {
     if (!Pos(forward, strike, expiry, discount)) {
         return std::nullopt;
     }
@@ -149,7 +149,7 @@ std::optional<Black76Greeks> GreeksOnSmile(OptionRight right, double forward, do
     }
     Black76Greeks greeks = PriceGreeks(
         right, {.forward = forward, .strike = strike, .vol = *iv, .expiry = expiry, .discount = discount});
-    if (!ApplyStickyMoneyness(greeks, forward, *iv_dk, *iv_d2k)) {
+    if (!ApplySmileDynamics(greeks, forward, *iv_dk, *iv_d2k, alpha, beta)) {
         return std::nullopt;
     }
     return greeks;

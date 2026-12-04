@@ -1,4 +1,5 @@
 #pragma once
+#include "strategy/gamma_scalping/smile_dynamics.hpp"
 
 // Vol mispricing. One future and one option.
 //
@@ -115,6 +116,9 @@ public:
     int qty = 1;
     int position_limit = 1;
     bool use_svi = false;
+    void InitializeSmile(const SmileSettings&);
+    SmileDynamicsModel dynamics;
+    SelectedGreeks hedge_greeks;
     SviOptions svi_options;
     std::uint64_t svi_max_quote_age_ns = 60'000'000'000ULL;
     struct SviQuoteFilter {

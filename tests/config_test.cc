@@ -47,7 +47,8 @@ void TestReadsBothKeys() {
     CHECK(cfg.uds_path == "/tmp/cmf-population.sock");
     CHECK(cfg.population_id == "te-1");
     CHECK(cfg.allow_reduce_on_invalid_smile);
-    CHECK(cfg.smile_model == "spline" && cfg.svi_grid_points == 500);
+    CHECK(cfg.smile.approximation == "spline" && cfg.smile.svi_grid_points == 500);
+    CHECK(cfg.smile.greeks_mode == "market");
     CHECK(cfg.hedge_spread_mode == "fixed");
     CHECK(cfg.hedge_spread_window_days == 7);
     CHECK(!cfg.hedge_max_residual_pct);
@@ -86,12 +87,18 @@ void TestHedgeSpreadMode() {
 
 void TestSviConfig() {
     const std::string hdr = "uds_path = '/tmp/x.sock'\npopulation_id = 'test'\n[strategy]\n";
-    auto path = WriteTemp(hdr + "smile_model='svi'\nsvi_grid_points=800\nsvi_max_iv_error=0.02\n"
+    auto path = WriteTemp(hdr + "smile_model='svi'\nhedge_iv_source='svi'\nsvi_grid_points=800\nsvi_max_iv_error=0.02\n"
                                 "svi_max_quote_age_ns=500\nsvi_epsilon=0.0\nsvi_variance_floor=1e-10");
     const auto cfg = te::LoadConfig(path);
-    CHECK(cfg.smile_model == "svi" && cfg.svi_grid_points == 800 && cfg.svi_max_iv_error == 0.02);
-    CHECK(cfg.svi_max_quote_age_ns == 500 && cfg.svi_epsilon == 0 && cfg.svi_variance_floor == 1e-10);
+    CHECK(cfg.smile.approximation == "svi" && cfg.smile.svi_grid_points == 800 &&
+          cfg.smile.svi_max_iv_error == 0.02);
+    CHECK(cfg.smile.greeks_mode == "svi");
+    CHECK(cfg.smile.svi_max_quote_age_ns == 500 && cfg.smile.svi_epsilon == 0 &&
+          cfg.smile.svi_variance_floor == 1e-10);
     ::unlink(path.c_str());
+    ExpectThrow(hdr + "hedge_iv_source='svi'", "requires smile_model=svi");
+    ExpectThrow(hdr + "hedge_iv_source='unknown'", "hedge_iv_source");
+    ExpectThrow(hdr + "hedge_iv_source=false", "hedge_iv_source");
     ExpectThrow(hdr + "smile_model='unknown'", "smile_model");
     ExpectThrow(hdr + "svi_grid_points=1", "svi_grid_points");
     ExpectThrow(hdr + "svi_max_quote_age_ns=-1", "svi_max_quote_age_ns");
@@ -100,6 +107,30 @@ void TestSviConfig() {
     ExpectThrow(hdr + "svi_epsilon=-0.1", "svi_epsilon");
 }
 
+void TestSmileCombinations() {
+    const std::string header = "uds_path='/tmp/socket'\npopulation_id='test'\n[smile]\n";
+    for (std::string approximation : {"spline", "svi"}) {
+        for (std::string greeks : {"market", "svi", "effective"}) {
+            for (std::string mode : {"disabled", "train", "frozen", "adaptive"}) {
+                const auto cfg = header + "approximation='" + approximation + "'\ngreeks_mode='" + greeks +
+                                 "'\n[smile.dynamics]\nmode='" + mode + "'";
+                const bool valid = approximation == "spline" ? greeks == "market" && mode == "disabled"
+                                                             : greeks != "effective" || mode != "disabled";
+                if (!valid) {
+                    ExpectThrow(cfg, "require");
+                    continue;
+                }
+                const auto path = WriteTemp(cfg);
+                const auto settings = te::LoadConfig(path).smile;
+                ::unlink(path.c_str());
+                CHECK(settings.approximation == approximation && settings.greeks_mode == greeks &&
+                      settings.dynamics.mode == mode);
+            }
+        }
+    }
+    ExpectThrow(header + "[smile.dynamics]\nforgetting_factor=1.1", "forgetting_factor");
+    ExpectThrow(header + "[smile.dynamics]\nalpha_max=-1.0", "alpha");
+}
 void TestMissingFile() {
     bool threw = false;
     try {
@@ -118,6 +149,7 @@ int main() {
     TestSmileReductionPolicy();
     TestHedgeSpreadMode();
     TestSviConfig();
+    TestSmileCombinations();
     TestMissingFile();
     ExpectThrow("uds_path = \"/tmp/x.sock\"\n", "population_id");
     ExpectThrow("population_id = \"te-1\"\n", "uds_path");

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "config/smile_settings.hpp"
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -28,12 +29,7 @@ struct Config {
     double edge_out = 0.003;
     int qty = 1;
     int position_limit = 1;
-    std::string smile_model = "spline";
-    int svi_grid_points = 500;
-    double svi_variance_floor = 1e-12;
-    double svi_epsilon = 1e-9;
-    double svi_max_iv_error = 0.05;
-    std::uint64_t svi_max_quote_age_ns = 60'000'000'000ULL;
+    SmileSettings smile;
     bool allow_reduce_on_invalid_smile = true;
     double hedge_band = 0.2;
     double hedge_cost_ticks = 1;

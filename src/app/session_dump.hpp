@@ -22,10 +22,11 @@ public:
     SessionDump(const Config& cfg, double tick_size);
 
     void NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::uint64_t order_id, std::string instrument,
-                  int sign, std::uint64_t qty, transport::BusPrice price);
+                  int sign, std::uint64_t qty, transport::BusPrice price, double decision_mid);
     // Last two-sided mid of an instrument that already has a fill. Empty sides keep the previous mid.
     void NoteBooks(std::uint32_t slot_id, const std::vector<Book>& books);
     void NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy);
+    void NoteRisk(const SlotBooks&, std::uint64_t, const VolMisprice&, Position);
     void Finish(const VolMisprice& strategy);
 
 private:
@@ -43,7 +44,10 @@ private:
         double price = 0;
     };
     struct Slot {
-        std::ofstream svi_log;
+        std::ofstream svi_log, risk_log;
+        std::unordered_map<std::string, double> positions;
+        double cash = 0, hedge_cost = 0;
+        std::uint64_t hedge_fills = 0, hedge_volume = 0;
         std::vector<Fill> fills;
         std::unordered_set<std::string> traded;
         std::unordered_map<std::string, double> marks;

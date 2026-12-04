@@ -19,6 +19,7 @@ namespace te {
 struct TouchOrder {
     std::uint32_t slot_id = 0;
     bool option = false;
+    double decision_mid = NAN;
     std::string component_id;
     transport::BusSide side = transport::BusSide::Unspecified;
     transport::BusPrice price;
@@ -29,6 +30,7 @@ struct LiveOrder {
     bool option = false;
     int sign = 0;
     std::uint64_t leaves = 0;
+    double decision_mid = NAN;
 };
 
 void OrdersForTarget(const Target& want, const Position& have, const Book* option, const Book* future,

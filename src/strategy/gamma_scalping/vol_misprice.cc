@@ -319,7 +319,22 @@ double VolMisprice::EstimateHedgeCostTicks(double current_ticks, const std::stri
     return historical_spread_ticks_.value_or(current_ticks);
 }
 
+void VolMisprice::InitializeSmile(const SmileSettings& s) {
+    dynamics.Initialize(s);
+    svi_expiries.clear();
+    use_svi = s.approximation == "svi";
+    svi_options.grid_points = s.svi_grid_points;
+    svi_options.max_iterations = s.svi_max_iterations;
+    svi_options.epsilon = s.svi_epsilon;
+    svi_options.variance_floor = s.svi_variance_floor;
+    svi_options.max_iv_error = s.svi_max_iv_error;
+    svi_max_quote_age_ns = s.svi_max_quote_age_ns;
+}
+
 void VolMisprice::Reset() {
+    for (const auto& entry : svi_expiries) {
+        dynamics.ForgetSnapshot(entry.first);
+    }
     svi_expiries.clear();
     spread_history_ = {};
     spread_component_.clear();
@@ -431,21 +446,14 @@ double HedgeBand(VolMisprice& strategy, double gamma, Position position, double 
     return band;
 }
 
-void Hedge(VolMisprice& strategy, Target& target, Position position, double forward, double tick, double cost_ticks) {
-    if (!(strategy.filter.level > 0.0)) {
+void Hedge(VolMisprice& strategy, Target& target, Position position, double tick, double cost_ticks,
+           const SelectedGreeks& greeks) {
+    if (!greeks.value) {
         return;
     }
-    const Black76 spec{
-        .forward = forward,
-        .strike = strategy.strike,
-        .vol = strategy.filter.level,
-        .expiry = strategy.expiry,
-        .discount = strategy.discount,
-    };
-    const Black76Greeks greeks = PriceGreeks(strategy.right, spec);
-    const double option_delta = position.option * greeks.delta;
+    const double option_delta = position.option * greeks.delta();
     const double net = option_delta + position.future;
-    if (std::abs(net) > HedgeBand(strategy, greeks.gamma, position, tick, cost_ticks, option_delta)) {
+    if (std::abs(net) > HedgeBand(strategy, std::abs(greeks.gamma()), position, tick, cost_ticks, option_delta)) {
         target.future = -option_delta;
     }
 }
@@ -469,6 +477,7 @@ bool Observe(VolFilter& slot, OptionRight side, double strike_k, const Touch& op
 namespace {
 struct SviNodes {
     std::vector<double> strikes, iv, variances;
+    std::vector<OptionRight> rights;
     void Add(double strike, double forward, std::optional<VolFilter> call, std::optional<VolFilter> put) {
         // A single IV per strike. Prefer the OTM quote, then the other fresh side.
         const auto& preferred = strike < forward ? put : call;
@@ -478,16 +487,26 @@ struct SviNodes {
             return;
         }
         strikes.push_back(strike);
+        const bool chose_put = put && (strike < forward || !call);
+        rights.push_back(chose_put ? OptionRight::Put : OptionRight::Call);
         iv.push_back(chosen->level);
         variances.push_back(chosen->variance);
     }
-    void Fit(VolMisprice& strategy, int date, double forward, double t, double option_tick,
+    void Fit(VolMisprice& strategy, int date, std::uint64_t now, double forward, double t, double option_tick,
              const SmileGridReport* raw = nullptr) const {
         auto& smile = strategy.svi_expiries[date].smile;
         smile.options = strategy.svi_options;
         smile.discount = strategy.discount;
         const SmileFit data{forward, t, strikes, iv, {}, variances};
-        smile.fit(data, raw ? *raw : ValidateSmileNodes(data, strategy.discount), option_tick);
+        const bool valid = smile.fit(data, raw ? *raw : ValidateSmileNodes(data, strategy.discount), option_tick);
+        if (strategy.dynamics.settings().dynamics.mode != "disabled") {
+            std::vector<std::uint64_t> stamps;
+            for (std::size_t i = 0; i < strikes.size(); ++i) {
+                const auto& quote = strategy.svi_expiries.at(date).filters.at({strikes[i], rights[i]});
+                stamps.push_back(std::max(*quote.bid_time, *quote.ask_time));
+            }
+            strategy.dynamics.Observe(date, now, valid ? &*smile.diagnostics.candidate : nullptr, data, stamps);
+        }
     }
 };
 
@@ -542,12 +561,13 @@ void FitOtherExpiry(VolMisprice& strategy, const ExpiryNode& node, std::uint64_t
             nodes.Add(row.strike, forward, call, put);
         }
     }
-    nodes.Fit(strategy, node.expiry, forward, t, option_tick);
+    nodes.Fit(strategy, node.expiry, now, forward, t, option_tick);
 }
 } // namespace
 
 Target VolMisprice::OnTick(const Market& market, Position position) {
     quoted_ = false;
+    hedge_greeks = {};
     Target target;
     target.option = position.option;
     target.future = position.future;
@@ -568,8 +588,12 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     }
     if (use_svi) {
         std::erase_if(svi_expiries, [&](const auto& entry) {
-            return !std::ranges::any_of(market.chain.expiries,
-                                        [&](const auto& e) { return e.expiry == entry.first; });
+            const bool missing = !std::ranges::any_of(market.chain.expiries,
+                                                      [&](const auto& e) { return e.expiry == entry.first; });
+            if (missing) {
+                dynamics.ForgetSnapshot(entry.first);
+            }
+            return missing;
         });
         for (const auto& other : market.chain.expiries) {
             if (&other == node && future && fair_vol > 0) {
@@ -677,7 +701,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         validation.Merge(validate(put_iv));
     }
     if (use_svi) {
-        svi_nodes.Fit(*this, node->expiry, forward, expiry, option_tick, &validation.nodes);
+        svi_nodes.Fit(*this, node->expiry, market.time_ns, forward, expiry, option_tick, &validation.nodes);
         auto& d = svi_expiries.at(node->expiry).smile.diagnostics;
         validation.spline = d.prices;
         if (!d.valid()) {
@@ -702,11 +726,20 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         strike = best_strike;
         right = best_right;
     }
+    const auto hedge = [&] {
+        const Black76 spec{forward, strike, filter.level, expiry, discount};
+        hedge_greeks = dynamics.Greeks(node->expiry, right, spec, slice && !restricted ? &slice->smile : nullptr);
+        if (!touched_current && !any && hedge_greeks.mode == "market") {
+            hedge_greeks.mode = "emergency";
+            hedge_greeks.fallback = "last_known_market_iv";
+        }
+        Hedge(*this, target, position, node->future_tick, cost_ticks, hedge_greeks);
+    };
     if (!any && !touched_current) {
         // With a missing/stale option touch leave its target alone. The held
         // contract can still be delta-hedged against a fresh futures book.
         if (use_svi && (managing || position.future != 0) && fresh_forward) {
-            Hedge(*this, target, position, forward, node->future_tick, cost_ticks);
+            hedge();
         }
         return target;
     }
@@ -721,7 +754,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             blocked_option_targets += target.option != requested;
         }
     }
-    Hedge(*this, target, position, forward, node->future_tick, cost_ticks);
+    hedge();
     return target;
 }
 

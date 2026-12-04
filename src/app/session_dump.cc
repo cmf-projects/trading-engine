@@ -39,7 +39,9 @@ void SessionDump::NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMis
         out << std::setprecision(17)
             << "time_ns\texpiry\tstatus\toptimizer\twarm_start\titerations\tobservations\tfit_us"
                "\ta\tb\trho\tm\ts\trmse_iv\trmse_w\tmax_iv_error\tmax_w_error"
-               "\tmin_g\tmin_k\tg_violations\tcall_violations\tnode_violations\n";
+               "\tmin_g\tmin_k\tg_violations\tcall_violations\tnode_violations\talpha\tbeta\tse_alpha\tse_"
+               "beta\tobservations_rls\ttrained\tscored\trmse_prediction\trmse_sticky_strike\trmse_sticky_"
+               "moneyness\tskipped\tupdate_status\tupdate_us\n";
     }
     for (const auto& [date, slice] : strategy.svi_expiries) {
         const auto& d = slice.smile.diagnostics;
@@ -54,12 +56,24 @@ void SessionDump::NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMis
         out << '\t' << d.rmse_iv << '\t' << d.rmse_w << '\t' << d.max_iv_error << '\t' << d.max_w_error << '\t'
             << d.density.min_g << '\t' << d.density.min_k << '\t' << d.density.violations << '\t'
             << d.prices.bounds.count + d.prices.vertical.count + d.prices.butterfly.count + d.prices.invalid
-            << '\t' << d.node_violations << '\n';
+            << '\t' << d.node_violations;
+        const auto& slices = strategy.dynamics.slices();
+        if (auto it = slices.find(date); it != slices.end()) {
+            const auto& s = it->second.state;
+            const auto& l = it->second.last;
+            out << '\t' << s.coefficients[0] << '\t' << s.coefficients[1] << '\t' << std::sqrt(s.covariance(0, 0))
+                << '\t' << std::sqrt(s.covariance(1, 1)) << '\t' << s.observations << '\t' << s.trained << '\t'
+                << l.scored << '\t' << l.prediction_rmse << '\t' << l.strike_rmse << '\t' << l.moneyness_rmse
+                << '\t' << l.skipped << '\t' << l.status << '\t' << l.elapsed_us << '\n';
+        } else {
+            out << "\tnan\tnan\tnan\tnan\t0\t0\t0\tnan\tnan\tnan\t0\tdisabled\t0\n";
+        }
     }
 }
 
-void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::uint64_t order_id, std::string instrument,
-                           int sign, std::uint64_t qty, transport::BusPrice price) {
+void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::uint64_t order_id,
+                           std::string instrument, int sign, std::uint64_t qty, transport::BusPrice price,
+                           double decision_mid) {
     const std::optional<double> px = PriceToDouble(price, tick_size_);
     Fill fill;
     fill.time_ns = time_ns;
@@ -77,6 +91,14 @@ void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::ui
     fill.qty = qty;
     fill.price = px.value_or(0.0);
     Slot& slot = slots_[slot_id];
+    const double signed_qty = fill.sign * static_cast<double>(qty);
+    slot.cash -= signed_qty * fill.price;
+    slot.positions[fill.instrument] += signed_qty;
+    if (!fill.right) {
+        ++slot.hedge_fills;
+        slot.hedge_volume += qty;
+        slot.hedge_cost += signed_qty * (fill.price - decision_mid);
+    }
     slot.traded.insert(fill.instrument);
     slot.fills.push_back(std::move(fill));
     const int batch = cfg_.dump_batch_trades > 0 ? cfg_.dump_batch_trades : 20;
@@ -102,6 +124,59 @@ void SessionDump::NoteBooks(std::uint32_t slot_id, const std::vector<Book>& book
         }
         slot.marks[book.component_id] = 0.5 * (*bid + *ask);
     }
+}
+
+void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolMisprice& strategy,
+                           Position filled) {
+    auto& slot = slots_[books.slot_id];
+    NoteBooks(books.slot_id, books.books);
+    auto& out = slot.risk_log;
+    if (!out.is_open()) {
+        const auto dir = Dir(books.slot_id);
+        std::filesystem::create_directories(dir);
+        out.open(dir + "/hedge_risk.tsv");
+        if (!out) {
+            throw std::runtime_error("cannot open hedge risk diagnostics");
+        }
+        out << std::setprecision(17)
+            << "time_ns\trequested\tactual\tfallback\tgreeks_us\toption_qty\tfuture_qty\tresidual_"
+               "delta\tequity\thedge_cost\thedge_fills\thedge_"
+               "volume\tforward\tstrike\tright\texpiry\ttenor\tmarket_iv\tquote_ns\n";
+    }
+    double equity = slot.cash;
+    for (const auto& [id, pos] : slot.positions) {
+        if (pos == 0) {
+            continue;
+        }
+        auto it = slot.marks.find(id);
+        if (it == slot.marks.end()) {
+            equity = NAN;
+            break;
+        }
+        equity += pos * it->second;
+    }
+    const auto& g = strategy.hedge_greeks;
+    const auto quote =
+        FindQuote(books.chain, strategy.expiry_date, strategy.strike, strategy.right == OptionRight::Call);
+    double forward = NAN;
+    std::uint64_t quote_ns = 0;
+    if (strategy.quoted() && quote.future && quote.option && !quote.future->asks.empty() &&
+        !quote.future->bids.empty() && quote.future->fresh(now, strategy.svi_max_quote_age_ns) &&
+        quote.option->fresh(now, strategy.svi_max_quote_age_ns)) {
+        const auto bid = PriceToDouble(quote.future->bids.front().price, quote.future_tick);
+        const auto ask = PriceToDouble(quote.future->asks.front().price, quote.future_tick);
+        if (bid && ask) {
+            forward = (*bid + *ask) / 2;
+            quote_ns = std::max(*quote.option->bid_time_ns, *quote.option->ask_time_ns);
+        }
+    }
+    const double residual =
+        filled.option == 0 ? filled.future : (g.value ? filled.future + filled.option * g.delta() : NAN);
+    out << now << '\t' << strategy.dynamics.settings().greeks_mode << '\t' << g.mode << '\t' << g.fallback << '\t'
+        << g.elapsed_us << '\t' << filled.option << '\t' << filled.future << '\t' << residual << '\t' << equity
+        << '\t' << slot.hedge_cost << '\t' << slot.hedge_fills << '\t' << slot.hedge_volume << '\t' << forward
+        << '\t' << strategy.strike << '\t' << static_cast<int>(strategy.right) << '\t' << strategy.expiry_date
+        << '\t' << strategy.expiry << '\t' << strategy.filter.level << '\t' << quote_ns << '\n';
 }
 
 void SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass) {
@@ -327,12 +402,6 @@ void SessionDump::WriteConfig(std::uint32_t slot_id) const {
     out << "edge_out = " << cfg_.edge_out << "\n";
     out << "qty = " << cfg_.qty << "\n";
     out << "position_limit = " << cfg_.position_limit << "\n";
-    out << "smile_model = \"" << cfg_.smile_model << "\"\n";
-    out << "svi_variance_floor = " << cfg_.svi_variance_floor << "\n";
-    out << "svi_epsilon = " << cfg_.svi_epsilon << "\n";
-    out << "svi_grid_points = " << cfg_.svi_grid_points << "\n";
-    out << "svi_max_iv_error = " << cfg_.svi_max_iv_error << "\n";
-    out << "svi_max_quote_age_ns = " << cfg_.svi_max_quote_age_ns << "\n";
     out << "allow_reduce_on_invalid_smile = " << std::boolalpha << cfg_.allow_reduce_on_invalid_smile << "\n";
     out << "hedge_band = " << cfg_.hedge_band << "\n";
     out << "hedge_spread_mode = \"" << cfg_.hedge_spread_mode << "\"\n";
@@ -347,7 +416,7 @@ void SessionDump::WriteConfig(std::uint32_t slot_id) const {
     out << "\n[strategy.dump]\n";
     out << "dir = \"" << (cfg_.dump_dir.empty() ? "dump" : cfg_.dump_dir) << "\"\n";
     out << "batch_trades = " << cfg_.dump_batch_trades << "\n";
-
+    WriteSmileSettings(out, cfg_.smile);
 }
 
 void SessionDump::WriteModel(std::uint32_t slot_id, const VolMisprice& strategy) const {

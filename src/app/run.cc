@@ -150,8 +150,8 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
                          trade.client_order_id, trade.component_id,
                          it->second.sign > 0 ? "buy" : "sell", trade.qty, trade.leaves, trade.price.whole,
                          trade.price.frac);
-                dump.NoteFill(slot.slot_id, tick.pop_ts_ns, trade.client_order_id, trade.component_id, it->second.sign,
-                              trade.qty, trade.price);
+                dump.NoteFill(slot.slot_id, tick.pop_ts_ns, trade.client_order_id, trade.component_id,
+                              it->second.sign, trade.qty, trade.price, it->second.decision_mid);
             }
             ApplyOwnTrade(trade, it->second, filled);
             if (it->second.leaves == 0) {
@@ -179,8 +179,10 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
         order.qty = intention.qty;
         order.tif = transport::BusTimeInForce::Ioc;
         const int sign = intention.side == transport::BusSide::Buy ? 1 : -1;
-        live.emplace(order.client_order_id,
-                     LiveOrder{.option = intention.option, .sign = sign, .leaves = order.qty});
+        live.emplace(order.client_order_id, LiveOrder{.option = intention.option,
+                                                      .sign = sign,
+                                                      .leaves = order.qty,
+                                                      .decision_mid = intention.decision_mid});
         LOG_INFO("order id={} {} {} qty={} px={}+{}", order.client_order_id, order.component_id,
                  sign > 0 ? "buy" : "sell", order.qty, order.price.whole, order.price.frac);
         batch.orders.push_back(std::move(order));
@@ -295,6 +297,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
         const double strike_before = strategy.strike;
         const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, held);
+        dump.NoteRisk(slot, time_ns, strategy, filled);
         if (strategy.use_svi) {
             dump.NoteSvi(slot.slot_id, time_ns, strategy);
         }
@@ -311,6 +314,13 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
             TouchOrder& order = intentions[i];
             order.slot_id = slot.slot_id;
             order.option = quote.option != nullptr && quote.option->component_id == order.component_id;
+            if (!order.option && quote.future && !quote.future->bids.empty() && !quote.future->asks.empty()) {
+                const auto bid = PriceToDouble(quote.future->bids.front().price, quote.future_tick);
+                const auto ask = PriceToDouble(quote.future->asks.front().price, quote.future_tick);
+                if (bid && ask) {
+                    order.decision_mid = 0.5 * (*bid + *ask);
+                }
+            }
             const int sign = order.side == transport::BusSide::Buy ? 1 : -1;
             if (order.option) {
                 held.option += sign * static_cast<int>(order.qty);
@@ -352,9 +362,6 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
     ++result.ticks;
     if (result.ticks <= 1 || result.ticks % 5000 == 0) {
         LogBooks(tick.pop_ts_ns, result.books, trades);
-        for (const SlotBooks& slot : result.books.slots()) {
-            dump.NoteBooks(slot.slot_id, slot.books);
-        }
     }
 #if CMF_HOT_LOG
     const auto t2 = std::chrono::steady_clock::now();
@@ -493,12 +500,7 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
 
     VolMisprice strategy;
     strategy.Reset();
-    strategy.use_svi = cfg.smile_model == "svi";
-    strategy.svi_options.grid_points = cfg.svi_grid_points;
-    strategy.svi_options.epsilon = cfg.svi_epsilon;
-    strategy.svi_options.variance_floor = cfg.svi_variance_floor;
-    strategy.svi_options.max_iv_error = cfg.svi_max_iv_error;
-    strategy.svi_max_quote_age_ns = cfg.svi_max_quote_age_ns;
+    strategy.InitializeSmile(cfg.smile);
     strategy.edge_in = cfg.edge_in;
     strategy.edge_out = cfg.edge_out;
     strategy.qty = cfg.qty;
@@ -532,6 +534,7 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     if (Status status = FinishSession(conn, *link, result); !status) {
         return fail(std::move(status.error()));
     }
+    strategy.dynamics.Save();
     return result;
 }
 

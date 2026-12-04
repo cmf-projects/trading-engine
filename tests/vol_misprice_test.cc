@@ -903,6 +903,11 @@ void TestSviStream() {
             legs.push_back({&book, kTick, te::LegKind::Call, date, strike});
         }
     }
+    // SVI uses the call at ATM. Give the held put a distinct, observable Kalman IV.
+    const double put_price = te::PriceGreeks(te::OptionRight::Put, {100, 100, 0.19, strategy.expiry, 1}).price;
+    auto atm_put = MakeBook(put_price, put_price);
+    stamp(atm_put);
+    legs.push_back({&atm_put, kTick, te::LegKind::Put, 20260612, 100});
     market.chain = te::BuildChain(legs, true);
     CHECK(market.chain.expiries.size() == 2);
     CHECK(strategy.OnTick(market, {}).option == -1);
@@ -913,7 +918,32 @@ void TestSviStream() {
     (void)strategy.OnTick(market, {});
     CHECK(first.diagnostics.warm_start && second.diagnostics.warm_start);
 
+    strategy.strike = 100;
+    strategy.right = te::OptionRight::Put;
+    strategy.hedge_band = 0;
+    strategy.hedge_multiple = 1e6;
+    strategy.hedge_cost_ticks = 1;
+    const te::Position held{.option = 2, .future = 1000};
+    const auto check_hedge = [&](bool use_fit) {
+        const auto target = strategy.OnTick(market, held);
+        const double iv = use_fit ? first.iv(0).value_or(0) : strategy.filter.level;
+        const auto greeks = te::PriceGreeks(te::OptionRight::Put, {100, 100, iv, strategy.expiry, 1});
+        CHECK(Near(target.future, -2 * greeks.delta, 1e-12));
+        CHECK(Near(strategy.live_hedge_band, strategy.hedge_multiple * 2 * greeks.gamma * kTick, 1e-9));
+        return target;
+    };
+    const auto kalman = check_hedge(false);
+    te::SmileSettings settings;
+    settings.approximation = "svi";
+    settings.greeks_mode = "svi";
+    strategy.dynamics.Initialize(settings);
+    const auto svi = check_hedge(true);
+    CHECK(std::abs(svi.future - kalman.future) > 1e-6);
+    CHECK(svi.option == kalman.option);
+
     strategy.svi_options.max_iterations = 0;
+    check_hedge(false);  // Invalid SVI falls back to the held put's Kalman IV.
+    strategy.hedge_band = 0.2;
     CHECK(strategy.OnTick(market, {}).option == 0);
     CHECK(first.diagnostics.reason == "optimizer_failed" && !first.iv(0));
     auto exit = strategy.OnTick(market, {.option = 2, .future = 4});

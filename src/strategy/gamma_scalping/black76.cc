@@ -118,11 +118,15 @@ Black76Greeks PriceGreeks(OptionRight right, const Black76& spec) {
 }
 
 bool ApplyStickyMoneyness(Black76Greeks& g, double forward, double iv_dk, double iv_d2k) {
+    return ApplySmileDynamics(g, forward, iv_dk, iv_d2k, 1, 0);
+}
+
+bool ApplySmileDynamics(Black76Greeks& g, double forward, double iv_dk, double iv_d2k, double alpha, double beta) {
     if (!Pos(forward) || !Finite(iv_dk, iv_d2k, g.delta, g.gamma, g.vega, g.vanna, g.volga)) {
         return false;
     }
-    const double div_df = -iv_dk / forward;
-    const double d2iv_df2 = (iv_d2k + iv_dk) / (forward * forward);
+    const double div_df = (beta - alpha * iv_dk) / forward;
+    const double d2iv_df2 = (alpha * alpha * iv_d2k + alpha * iv_dk - beta) / (forward * forward);
     const double delta_effective = g.delta + g.vega * div_df;
     const double gamma_effective =
         g.gamma + 2.0 * g.vanna * div_df + g.volga * div_df * div_df + g.vega * d2iv_df2;

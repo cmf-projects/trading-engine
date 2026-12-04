@@ -41,12 +41,12 @@ public:
     [[nodiscard]] virtual std::optional<double> ivSecondDerivative(double k) const = 0;
 };
 
-// Black-76 greeks at the smile IV, plus sticky-moneyness effective delta and
+// Black-76 greeks at the smile IV, plus effective delta and
 // gamma. Empty when the smile has no quote at ln(K/F) or the inputs are not
-// usable. Standard delta and gamma are left beside the effective ones.
-[[nodiscard]] std::optional<Black76Greeks> GreeksOnSmile(OptionRight right, double forward,
-                                                         double strike, double expiry, double discount,
-                                                         const VolSmile& smile);
+// usable. The default alpha=1 and beta=0 give sticky moneyness.
+[[nodiscard]] std::optional<Black76Greeks> GreeksOnSmile(OptionRight right, double forward, double strike,
+                                                         double expiry, double discount, const VolSmile& smile,
+                                                         double alpha = 1, double beta = 0);
 
 // Natural cubic spline. No extrapolation past the outer strikes. IV is empty
 // when total variance is not strictly positive.

@@ -61,6 +61,7 @@ target_compile_options(te_control PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_control PUBLIC cmf_wire Threads::Threads)
 
 add_library(te_config
+  src/config/smile_settings.cc
   src/config/config.cc)
 target_include_directories(te_config PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_config PRIVATE -Wall -Wextra -Wpedantic)
@@ -77,6 +78,8 @@ add_library(te_strategy
   src/strategy/gamma_scalping/black76.cc
   src/strategy/gamma_scalping/filter.cc
   src/strategy/gamma_scalping/vol_misprice.cc
+  src/strategy/gamma_scalping/smile_dynamics.cc
+  src/strategy/gamma_scalping/dynamics_checkpoint.cc
   src/strategy/gamma_scalping/svi.cc
   src/strategy/gamma_scalping/smile.cc
   src/strategy/gamma_scalping/smile_validator.cc
@@ -104,7 +107,9 @@ if(NOT Eigen3_FOUND)
   set(EIGEN_BUILD_PKGCONFIG OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(eigen)
 endif()
-target_link_libraries(te_strategy PUBLIC te_book Eigen3::Eigen tomlplusplus::tomlplusplus)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(JSON_C REQUIRED IMPORTED_TARGET json-c)
+target_link_libraries(te_strategy PRIVATE PkgConfig::JSON_C PUBLIC te_config te_book Eigen3::Eigen tomlplusplus::tomlplusplus)
 
 # IOC sizing from strategy targets and fill/cancel accounting.
 add_library(te_consumer
@@ -307,3 +312,7 @@ add_test(NAME open_book COMMAND open_book_test)
 add_test(NAME strategy_state COMMAND strategy_state_test)
 add_test(NAME book COMMAND book_test)
 add_test(NAME bus COMMAND bus_test)
+
+add_executable(smile_dynamics_test tests/smile_dynamics_test.cc)
+target_link_libraries(smile_dynamics_test PRIVATE te_strategy)
+add_test(NAME smile_dynamics COMMAND smile_dynamics_test)
