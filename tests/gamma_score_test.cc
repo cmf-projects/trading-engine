@@ -219,6 +219,7 @@ void TestTradeCost() {
     CHECK(cost.round_trip && Near(*cost.round_trip, 0.22, 1e-15));
     CHECK(!te::MakeTradeCost(2.90, 3.10, 0.01, false).round_trip);
     CHECK(!te::MakeTradeCost(3.10, 2.90, 0.01, true).round_trip);
+    CHECK(!te::MakeTradeCost(0, 2.90, 0.01, true).round_trip);
     CHECK(!te::MakeTradeCost(2.90, 3.10, -0.01, true).round_trip);
     CHECK(!te::MakeTradeCost(std::numeric_limits<double>::quiet_NaN(), 3.10, 0.01, true).round_trip);
 

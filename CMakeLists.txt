@@ -83,6 +83,7 @@ add_library(te_strategy
   src/strategy/gamma_scalping/svi.cc
   src/strategy/gamma_scalping/smile.cc
   src/strategy/gamma_scalping/smile_validator.cc
+  src/strategy/gamma_scalping/option_spread.cc
   src/strategy/gamma_scalping/gamma_score.cc
   src/strategy/gamma_scalping/hedge_cost.cc
   src/strategy/gamma_scalping/break_even.cc
@@ -316,3 +317,7 @@ add_test(NAME bus COMMAND bus_test)
 add_executable(smile_dynamics_test tests/smile_dynamics_test.cc)
 target_link_libraries(smile_dynamics_test PRIVATE te_strategy)
 add_test(NAME smile_dynamics COMMAND smile_dynamics_test)
+
+add_executable(option_spread_test tests/option_spread_test.cc)
+target_link_libraries(option_spread_test PRIVATE te_app)
+add_test(NAME option_spread COMMAND option_spread_test)

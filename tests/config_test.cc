@@ -137,6 +137,10 @@ void TestGammaMultipliers() {
     const auto cfg = te::LoadConfig(path);
     ::unlink(path.c_str());
     CHECK(cfg.option_multiplier == 25 && cfg.option_multipliers.at("call") == 100.5);
+    ExpectThrow(hdr + "option_entry_commission=-0.5", "option_entry_commission");
+    ExpectThrow(hdr + "option_exit_commission=inf", "option_exit_commission");
+    ExpectThrow(hdr + "option_fx_to_pnl=0", "option_fx_to_pnl");
+    ExpectThrow(hdr + "future_multiplier=0", "future_multiplier");
     ExpectThrow(hdr + "option_multiplier=0", "multiplier");
     ExpectThrow(hdr + "option_multipliers={put=nan}", "multiplier");
     ExpectThrow(hdr + "option_multiplier='50'", "multiplier");

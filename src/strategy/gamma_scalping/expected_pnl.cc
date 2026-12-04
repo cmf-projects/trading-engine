@@ -15,6 +15,10 @@ constexpr double kScenarios[] = {0.50, 0.75, 0.90, 1.00, 1.10, 1.25, 1.50};
     return Finite(left, right) && std::abs(left - right) <= 1e-9 * scale;
 }
 
+double GammaCoefficient(double gamma, double forward) {
+    return 0.5 * gamma * forward * forward;
+}
+
 void CopyIdentity(const ExpectedPnLInput& in, ExpectedPnLResult& out) noexcept {
     out.instrument_id = in.instrument_id;
     out.expiration = in.expiration;
@@ -86,22 +90,16 @@ void WriteRatios(const PnLFactors& factors, double forecast_rv, ExpectedPnLResul
 
 }  // namespace
 
-std::optional<OptionRoundTrip> MakeOptionRoundTrip(double quantity, double multiplier, double bid, double ask,
-                                                   double fees) {
-    if (!Pos(quantity, multiplier, bid) || !Finite(ask) || !(ask >= bid) || !NonNeg(fees)) {
-        return std::nullopt;
+std::optional<OptionPnL> PriceLongOption(double forward, double standard_position_gamma, double standard_position_theta,
+                                         double annual_rv, double holding_years, double round_trip_cost) {
+    if (!Pos(forward, holding_years) || !NonNeg(standard_position_gamma, annual_rv, round_trip_cost) ||
+        !Finite(standard_position_theta)) {
+        return {};
     }
-    const double mid = 0.5 * (bid + ask);
-    const double scale = quantity * multiplier;
-    OptionRoundTrip cost;
-    cost.entry = scale * (ask - mid);
-    cost.exit_estimate = scale * (mid - bid);
-    cost.fees = fees;
-    cost.round_trip = cost.entry + cost.exit_estimate + fees;
-    if (!NonNeg(cost.round_trip)) {
-        return std::nullopt;
-    }
-    return cost;
+    const double variance = annual_rv * annual_rv * holding_years;
+    OptionPnL pnl{GammaCoefficient(standard_position_gamma, forward) * variance,
+                  -std::abs(standard_position_theta) * holding_years, round_trip_cost};
+    return Finite(pnl.net()) ? std::optional{pnl} : std::nullopt;
 }
 
 std::span<const double> DefaultPnLScenarioMultipliers() { return kScenarios; }
@@ -128,7 +126,7 @@ PnLFactors PrepareExpectedPnL(const ExpectedPnLInput& in, PnLStatus& status) {
     factors.boundary = in.initial_hedge_cost + in.estimated_final_hedge_cost;
     factors.theta_pnl = in.position_theta * factors.holding_years;
     factors.fixed = factors.theta_pnl - factors.option_round_trip - factors.boundary;
-    factors.gamma_coefficient = 0.5 * in.position_gamma * factors.forward_sq;
+    factors.gamma_coefficient = GammaCoefficient(in.position_gamma, in.forward);
     factors.gamma_futures_sq_forward_sq = in.gamma_in_futures * in.gamma_in_futures * factors.forward_sq;
     factors.hedge_coefficient =
         in.hedge_cost_per_contract * factors.gamma_futures_sq_forward_sq / in.delta_threshold;
@@ -165,16 +163,17 @@ void EvaluateExpectedPnL(const PnLFactors& factors, double integrated_variance, 
     out.forecast_integrated_variance = integrated_variance;
     out.forecast_annualized_variance =
         factors.holding_years > 0.0 ? integrated_variance / factors.holding_years : 0.0;
+    const OptionPnL option{gamma, factors.theta_pnl, factors.option_round_trip};
     out.expected_gamma_pnl = gamma;
     out.expected_theta_pnl = factors.theta_pnl;
-    out.expected_gross_pnl = gamma + factors.theta_pnl;
+    out.expected_gross_pnl = option.gross();
     out.option_round_trip_cost = factors.option_round_trip;
     out.expected_dynamic_hedge_cost = hedge;
     out.initial_hedge_cost = factors.initial_hedge_cost;
     out.estimated_final_hedge_cost = factors.estimated_final_hedge_cost;
     out.expected_total_trading_cost = factors.option_round_trip + hedge + factors.boundary;
     out.expected_net_pnl_without_costs = out.expected_gross_pnl;
-    out.expected_net_pnl_with_option_costs = out.expected_gross_pnl - factors.option_round_trip;
+    out.expected_net_pnl_with_option_costs = option.net();
     out.expected_net_pnl_with_dynamic_hedge_costs = out.expected_net_pnl_with_option_costs - hedge;
     out.expected_net_pnl = factors.variance_coefficient * integrated_variance + factors.fixed;
     out.expected_hedge_count = count;

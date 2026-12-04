@@ -1,4 +1,5 @@
 #include "app/run.hpp"
+#include "strategy/gamma_scalping/option_spread.hpp"
 
 #include "app/open.hpp"
 #include "app/session_dump.hpp"
@@ -150,8 +151,8 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
                          trade.client_order_id, trade.component_id,
                          it->second.sign > 0 ? "buy" : "sell", trade.qty, trade.leaves, trade.price.whole,
                          trade.price.frac);
-                dump.NoteFill(slot.slot_id, tick.pop_ts_ns, trade.client_order_id, trade.component_id,
-                              it->second.sign, trade.qty, trade.price, it->second.decision_mid);
+                dump.NoteFill(slot.slot_id, tick.pop_ts_ns, trade.client_order_id, trade.component_id, trade.qty,
+                              trade.price, it->second);
             }
             ApplyOwnTrade(trade, it->second, filled);
             if (it->second.leaves == 0) {
@@ -163,7 +164,7 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
 
 [[nodiscard]] Status SendOrders(FeedLink& link, const std::vector<TouchOrder>& intentions,
                                 std::unordered_map<std::uint64_t, LiveOrder>& live, std::uint64_t& next_id,
-                                FeedResult& result) {
+                                FeedResult& result, std::uint64_t time_ns) {
     if (intentions.empty()) {
         return {};
     }
@@ -182,7 +183,8 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
         live.emplace(order.client_order_id, LiveOrder{.option = intention.option,
                                                       .sign = sign,
                                                       .leaves = order.qty,
-                                                      .decision_mid = intention.decision_mid});
+                                                      .decision_mid = intention.decision_mid,
+                                                      .decision_time_ns = time_ns});
         LOG_INFO("order id={} {} {} qty={} px={}+{}", order.client_order_id, order.component_id,
                  sign > 0 ? "buy" : "sell", order.qty, order.price.whole, order.price.frac);
         batch.orders.push_back(std::move(order));
@@ -297,6 +299,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
         const double strike_before = strategy.strike;
         const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, held);
+        dump.NoteOptionSpreads(slot, time_ns);
         dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market));
         dump.NoteRisk(slot, time_ns, strategy, filled);
         if (strategy.use_svi) {
@@ -315,7 +318,11 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
             TouchOrder& order = intentions[i];
             order.slot_id = slot.slot_id;
             order.option = quote.option != nullptr && quote.option->component_id == order.component_id;
-            if (!order.option && quote.future && !quote.future->bids.empty() && !quote.future->asks.empty()) {
+            if (order.option) {
+                order.decision_mid =
+                    OptionSpreadAt(*quote.option, quote.option_tick, time_ns, strategy.svi_max_quote_age_ns)
+                        .mid.value_or(NAN);
+            } else if (quote.future && !quote.future->bids.empty() && !quote.future->asks.empty()) {
                 const auto bid = PriceToDouble(quote.future->bids.front().price, quote.future_tick);
                 const auto ask = PriceToDouble(quote.future->asks.front().price, quote.future_tick);
                 if (bid && ask) {
@@ -372,7 +379,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
 #if CMF_HOT_LOG
     const auto t4 = std::chrono::steady_clock::now();
 #endif
-    if (Status status = SendOrders(link, intentions, live, next_id, result); !status) {
+    if (Status status = SendOrders(link, intentions, live, next_id, result, tick.pop_ts_ns); !status) {
         return status;
     }
     transport::EncodeBusAdvanceInto(link.encode_buf);

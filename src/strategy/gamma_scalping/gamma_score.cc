@@ -1,6 +1,7 @@
 #include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include "strategy/gamma_scalping/numeric.hpp"
+#include "strategy/gamma_scalping/option_spread.hpp"
 
 #include <cmath>
 
@@ -25,35 +26,27 @@ namespace {
     return IfPos(std::sqrt(2.0 / *score));
 }
 
-[[nodiscard]] std::optional<double> BreakEvenWithCost(const std::optional<double>& bare, double gamma,
-                                                      double forward, double theta, double round_trip,
-                                                      double inv_year) {
-    if (!Pos(gamma, forward, inv_year) || !NonNeg(round_trip) || !Finite(theta) || !(theta < 0.0)) {
-        return std::nullopt;
-    }
-    const double extra = 2.0 * round_trip * inv_year / (gamma * forward * forward);
-    const double inside = bare && Pos(*bare)
-                              ? *bare * *bare + extra
-                              : 2.0 * (std::abs(theta) + round_trip * inv_year) / (gamma * forward * forward);
-    if (!Pos(inside)) {
-        return std::nullopt;
-    }
-    return IfFinite(std::sqrt(inside));
-}
-
 }  // namespace
 
-TradeCost MakeTradeCost(double bid, double ask, double fee, bool quotes_live) {
-    TradeCost cost;
-    if (!quotes_live || !NonNeg(bid, fee) || !Finite(ask) || !(ask >= bid)) {
-        return cost;
-    }
-    cost.spread = ask - bid;
-    cost.round_trip = *cost.spread + 2.0 * fee;
-    if (!Finite(*cost.spread, *cost.round_trip)) {
+std::optional<double> BreakEvenWithCost(double gamma, double forward, double theta, double round_trip,
+                                        double holding_years) {
+    if (!Pos(gamma, forward, holding_years) || !NonNeg(round_trip) || !Finite(theta)) {
         return {};
     }
-    return cost;
+    const long double exposure = static_cast<long double>(gamma) * forward * forward * holding_years;
+    const long double carry = static_cast<long double>(std::abs(theta)) * holding_years + round_trip;
+    return IfFinite(static_cast<double>(std::sqrt(2 * carry / exposure)));
+}
+
+TradeCost MakeTradeCost(double bid, double ask, double fee, bool quotes_live) {
+    if (!quotes_live) {
+        return {};
+    }
+    const auto ticket = MakeOptionRoundTrip(1, 1, bid, ask, 2 * fee);
+    if (!ticket) {
+        return {};
+    }
+    return {ask - bid, ticket->round_trip};
 }
 
 std::optional<HoldingHorizon> MakeHoldingHorizon(double seconds) {
@@ -122,11 +115,9 @@ void FillCostBreakEven(const StrikeAnalytics& row, double forward, double theta,
         horizon.year_fraction > expiry_years) {
         return;
     }
-    out.break_even_rv_with_costs = BreakEvenWithCost(row.break_even_rv, row.gamma, forward, theta,
-                                                     *cost.round_trip, horizon.inv_year_fraction);
+    out.break_even_rv_with_costs = BreakEvenWithCost(row.gamma, forward, theta, *cost.round_trip, horizon.year_fraction);
     out.break_even_rv_effective_with_costs =
-        BreakEvenWithCost(row.break_even_rv_effective, row.gamma_effective, forward, theta, *cost.round_trip,
-                          horizon.inv_year_fraction);
+        BreakEvenWithCost(row.gamma_effective, forward, theta, *cost.round_trip, horizon.year_fraction);
     if (out.break_even_rv_with_costs && row.break_even_rv) {
         out.break_even_rv_cost_premium = *out.break_even_rv_with_costs - *row.break_even_rv;
     }

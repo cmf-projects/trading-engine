@@ -159,24 +159,40 @@ Config LoadConfig(const std::string& path) {
         integer("position_limit", cfg.position_limit);
         integer("rv_bars", cfg.rv_bars);
         if (const toml::table* dump = (*strategy)["dump"].as_table()) {
-            const auto multiplier = [](const toml::node& n) {
-                auto v = n.value<double>();
-                if (!n.is_number() || !v || !std::isfinite(*v) || *v <= 0) {
-                    throw std::runtime_error("option multiplier must be finite and positive");
+            cfg.pnl_currency = OptionalString(*dump, "pnl_currency", cfg.pnl_currency);
+            if (!IsPopulationId(cfg.pnl_currency)) {
+                throw std::runtime_error("invalid pnl_currency identifier");
+            }
+            const auto amount = [](const toml::node& node, const char* key, bool allow_zero) {
+                const auto v = node.value<double>();
+                if (!node.is_number() || !v || !std::isfinite(*v) || *v < 0 || (!allow_zero && *v == 0)) {
+                    throw std::runtime_error(std::string("invalid strategy.dump.") + key);
                 }
                 return *v;
             };
-            if (auto* n = dump->get("option_multiplier")) {
-                cfg.option_multiplier = multiplier(*n);
-            }
-            if (auto* n = dump->get("option_multipliers")) {
-                if (!n->is_table()) {
-                    throw std::runtime_error("option_multipliers must be a table of component IDs");
+            const auto scalar = [&](const char* key, double& dest, bool allow_zero = false) {
+                if (const auto* node = dump->get(key)) {
+                    dest = amount(*node, key, allow_zero);
                 }
-                for (auto& [id, value] : *n->as_table()) {
-                    cfg.option_multipliers.emplace(id.str(), multiplier(value));
+            };
+            const auto overrides = [&](const char* key, auto& dest) {
+                if (const auto* node = dump->get(key)) {
+                    if (!node->is_table()) {
+                        throw std::runtime_error(std::string(key) + " must be a table of component IDs");
+                    }
+                    for (const auto& [id, value] : *node->as_table()) {
+                        dest.emplace(id.str(), amount(value, key, false));
+                    }
                 }
-            }
+            };
+            scalar("option_multiplier", cfg.option_multiplier);
+            overrides("option_multipliers", cfg.option_multipliers);
+            scalar("option_fx_to_pnl", cfg.option_fx_to_pnl);
+            overrides("option_fx_overrides", cfg.option_fx_overrides);
+            scalar("future_fx_to_pnl", cfg.future_fx_to_pnl);
+            scalar("future_multiplier", cfg.future_multiplier);
+            scalar("option_entry_commission", cfg.option_entry_commission, true);
+            scalar("option_exit_commission", cfg.option_exit_commission, true);
             if (const auto* dir = (*dump)["dir"].as_string()) {
                 cfg.dump_dir = dir->get();
             }

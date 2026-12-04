@@ -84,8 +84,20 @@ hedge_multiple = 12
 # hedge_max_residual_pct = 1.0
 
 [strategy.dump]
-# Стоимость единицы премии на один опционный контракт в gamma_scores.tsv.
+# Стоимость единицы премии одного контракта в валюте котировки.
 option_multiplier = 1.0
+# Валюта PnL и курсы за прогон: сколько единиц pnl_currency в одной единице валюты котировки.
+pnl_currency = "QUOTE"
+option_fx_to_pnl = 1.0
+future_fx_to_pnl = 1.0
+future_multiplier = 1.0
+# При разных валютах опционов можно указать курс по component_id.
+# option_fx_overrides = { "EUCO_SI_20260612_PS_EU_P_1p1575_0" = 0.92 }
+# Комиссии в pnl_currency за ОДИН открытый или закрытый контракт.
+# Нулевые комиссии по умолчанию занижают издержки бэктеста. Для EUCO стандартный сбор Eurex
+# за сделку в стакане — 0,30 USD за контракт при входе и столько же при выходе, до комиссии брокера.
+option_entry_commission = 0.0
+option_exit_commission = 0.0
 # Для контрактов с другим множителем укажи точный component_id.
 # option_multipliers = { "EUCO_SI_20260612_PS_EU_P_1p1575_0" = 125.0 }
 # Каталог дампа. Относительный путь отсчитывается от рабочего каталога listen.

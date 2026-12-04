@@ -43,7 +43,19 @@ struct Config {
     std::string dump_dir = "dump";
     int dump_batch_trades = 20;
     double option_multiplier = 1;
-    std::map<std::string, double> option_multipliers; // component_id overrides for gamma diagnostics
+    std::map<std::string, double> option_multipliers; // component_id overrides
+    std::string pnl_currency = "QUOTE";
+    std::map<std::string, double> option_fx_overrides;
+    [[nodiscard]] double OptionFx(const std::string& id) const {
+        const auto it = option_fx_overrides.find(id);
+        return it == option_fx_overrides.end() ? option_fx_to_pnl : it->second;
+    }
+    double option_fx_to_pnl = 1, future_fx_to_pnl = 1, future_multiplier = 1;
+    double option_entry_commission = 0, option_exit_commission = 0;
+    [[nodiscard]] double OptionMultiplier(const std::string& id) const {
+        auto it = option_multipliers.find(id);
+        return it == option_multipliers.end() ? option_multiplier : it->second;
+    }
 };
 
 // Reads uds_path and population_id. The feed keys are optional and keep the

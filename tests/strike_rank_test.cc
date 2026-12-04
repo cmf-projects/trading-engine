@@ -124,6 +124,127 @@ te::RankPolicy Policy() {
     return policy;
 }
 
+void TestOptionSpreadStrikeChoice() {
+    auto policy = Policy();
+    policy.holding_seconds = 86400;
+    policy.option_quantity = 1;
+
+    const double gamma[] = {.015, .020, .017};
+    const double daily_theta[] = {-.80, -1., -.85};
+    const double gross[] = {1.049, 1.466, 1.246};
+    const double net[] = {.749, -.534, .846};
+    const double break_even[] = {.2314, .3309, .2317};
+    for (auto model : {te::DeltaHedgeModel::Standard, te::DeltaHedgeModel::StickyMoneyness}) {
+        for (int right : {1, -1}) {
+            te::StrikeOffer chain[] = {Option(950, 60, 60.3), Option(1000, 29, 31), Option(1050, 11.8, 12.2)};
+            for (int i = 0; i < 3; ++i) {
+                auto& offer = chain[i];
+                offer.option_type = right;
+                offer.greeks_model = model;
+                offer.forward = offer.futures.forward = 1000;
+                offer.option_multiplier = 1;
+                offer.forecast_rv = .30;
+                offer.forecast_horizon_seconds = policy.holding_seconds;
+                offer.gamma = gamma[i];
+                offer.theta = 365 * daily_theta[i];
+            }
+            te::RankResult result;
+            te::RankOffers(chain, policy, result);
+            CHECK(result.candidates.size() == 3);
+            if (result.candidates.size() != 3) return;
+            const te::StrikeCandidate* best_gross = nullptr;
+            const te::StrikeCandidate* best_net = nullptr;
+            for (int i = 0; i < 3; ++i) {
+                const auto& row = result.candidates[i];
+                CHECK(row.option_pnl && row.option_break_even_rv);
+                if (!row.option_pnl || !row.option_break_even_rv) return;
+                const auto& pnl = *row.option_pnl;
+                CHECK(Near(pnl.gamma_pnl, gross[i] - daily_theta[i], .0005));
+                CHECK(Near(pnl.theta_pnl, daily_theta[i], 1e-12));
+                CHECK(Near(pnl.round_trip_cost, chain[i].ask - chain[i].bid, 1e-12));
+                CHECK(Near(pnl.gross(), gross[i], .0005));
+                CHECK(Near(pnl.net(), net[i], .0005));
+                CHECK(Near(*row.option_break_even_rv, break_even[i], .00005));
+                if (!best_gross || pnl.gross() > best_gross->option_pnl->gross()) best_gross = &row;
+                if (!best_net || pnl.net() > best_net->option_pnl->net()) best_net = &row;
+            }
+            CHECK(best_gross->strike == 1000 && best_net->strike == 1050);
+        }
+    }
+}
+
+void TestOptionSpreadInputs() {
+    auto policy = Policy();
+    policy.option_quantity = 3;
+    policy.holding_seconds = 86400;
+    auto offer = Option(1000, 30, 30);
+    offer.forward = 1000;
+    offer.option_multiplier = 5 * 2;  // five units per contract, FX of two
+    offer.forecast_rv = .30;
+    offer.forecast_horizon_seconds = policy.holding_seconds;
+    offer.theta = 365;  // the diagnostic treats either sign as a cost
+    offer.quote_timestamp = policy.snapshot_timestamp;
+    const auto price = [&] {
+        te::RankResult result;
+        te::RankOffers(std::span(&offer, 1), policy, result);
+        return result.candidates.at(0);
+    };
+    auto free = price();
+    CHECK(free.option_pnl && free.option_break_even_rv);
+    if (!free.option_pnl || !free.option_break_even_rv) return;
+    CHECK(free.option_pnl->round_trip_cost == 0);
+    CHECK(Near(free.option_pnl->net(), 30 * (900. / 365 - 1), 1e-10));
+
+    offer.bid = 1;
+    offer.ask = 101;
+    offer.round_trip_fee_per_contract = .5 + 1.;
+    auto wide = price();
+    CHECK(wide.option_pnl && wide.option_break_even_rv);
+    if (!wide.option_pnl || !wide.option_break_even_rv) return;
+    CHECK(wide.option_pnl->round_trip_cost == 3004.5);
+    CHECK(Near(free.option_pnl->net() - wide.option_pnl->net(), 3004.5, 1e-10));
+    CHECK(*wide.option_break_even_rv > *free.option_break_even_rv);
+    offer.forecast_rv = *wide.option_break_even_rv;
+    auto at_root = price();
+    CHECK(at_root.option_pnl && Near(at_root.option_pnl->net(), 0, 1e-9));
+    offer.forecast_rv = .30;
+    policy.holding_seconds *= 2;
+    offer.forecast_horizon_seconds = policy.holding_seconds;
+    auto longer = price();
+    CHECK(longer.option_pnl && longer.option_break_even_rv);
+    if (!longer.option_pnl || !longer.option_break_even_rv) return;
+    CHECK(Near(longer.option_pnl->gross(), 2 * wide.option_pnl->gross(), 1e-10));
+    CHECK(longer.option_pnl->round_trip_cost == wide.option_pnl->round_trip_cost);
+    CHECK(*longer.option_break_even_rv < *wide.option_break_even_rv);
+
+    offer.gamma = 0;
+    const auto zero = price();
+    CHECK(zero.option_pnl && Near(zero.option_pnl->net(), -3064.5, 1e-10));
+    CHECK(!zero.option_break_even_rv);
+    offer.gamma = .02;
+    const auto valid = offer;
+    const auto invalid = [&] {
+        auto row = price();
+        CHECK(!row.option_pnl && !row.option_break_even_rv);
+        offer = valid;
+    };
+    offer.quotes_fresh = false;
+    invalid();
+    policy.filter.max_quote_age = 10;
+    offer.quote_timestamp -= 11;
+    invalid();
+    offer.quote_timestamp += 1;
+    invalid();
+    offer.bid = std::numeric_limits<double>::quiet_NaN();
+    invalid();
+    offer.ask = 0;
+    invalid();
+    offer.bid = offer.ask + 1;
+    invalid();
+    offer.bid_quantity = 0;
+    invalid();
+}
+
 struct Oracle {
     te::ExpectedPnLResult pnl;
     te::ExpectedPnLResult conservative;
@@ -789,6 +910,8 @@ void TestHaircutScore() {
 }  // namespace
 
 int main() {
+    TestOptionSpreadStrikeChoice();
+    TestOptionSpreadInputs();
     TestAbsoluteAndReturn();
     TestVolMargin();
     TestConservativeForecast();

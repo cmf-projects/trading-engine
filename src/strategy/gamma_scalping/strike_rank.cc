@@ -50,10 +50,12 @@ void AssessGates(const StrikeOffer& offer, const RankPolicy& policy, StrikeCandi
     const bool bid_finite = Finite(offer.bid);
     const bool ask_finite = Finite(offer.ask);
     row.quotes_present = bid_finite && ask_finite;
-    row.bid_valid = bid_finite && offer.bid > 0.0;
-    row.ask_valid = ask_finite && offer.ask > 0.0;
+    row.bid_valid = bid_finite && offer.bid > 0.0 && (!offer.bid_quantity || Pos(*offer.bid_quantity));
+    row.ask_valid = ask_finite && offer.ask > 0.0 && (!offer.ask_quantity || Pos(*offer.ask_quantity));
     row.book_crossed = row.bid_valid && row.ask_valid && offer.ask < offer.bid;
-    row.quotes_fresh = offer.quotes_fresh && offer.futures.quotes_fresh;
+    row.quotes_fresh = offer.quotes_fresh && offer.futures.quotes_fresh &&
+                       Finite(policy.snapshot_timestamp, offer.quote_timestamp) &&
+                       offer.quote_timestamp <= policy.snapshot_timestamp;
     row.iv_ok = offer.iv_ok;
     row.greeks_ok = offer.greeks_ok &&
                     Finite(offer.delta, offer.gamma, offer.theta, offer.vega, offer.vanna, offer.volga);
@@ -223,6 +225,20 @@ void PriceQuantity(const StrikeOffer& offer, const RankPolicy& policy, double qu
     row.option_quantity = quantity;
     row.quantity_ok = OnStep(quantity, policy.quantity_step);
     ApplyLiquidity(offer, quantity, row);
+    const double scale = quantity * offer.option_multiplier;
+    const auto round_trip = MakeOptionRoundTrip(quantity, offer.option_multiplier, offer.bid, offer.ask,
+                                                quantity * offer.round_trip_fee_per_contract);
+    const bool timely = !policy.filter.max_quote_age || row.quote_age <= *policy.filter.max_quote_age;
+    if (round_trip && row.quantity_ok && QuotesUsable(row) && timely && row.iv_ok && row.greeks_ok &&
+        row.horizon_ok && row.forecast_ok) {
+        const double years = policy.holding_seconds / kSecondsPerYear;
+        const double gamma = scale * offer.gamma;
+        const double theta = scale * offer.theta;
+        row.option_pnl = PriceLongOption(offer.forward, gamma, theta, offer.forecast_rv, years, round_trip->round_trip);
+        if (row.option_pnl) {
+            row.option_break_even_rv = BreakEvenWithCost(gamma, offer.forward, theta, round_trip->round_trip, years);
+        }
+    }
     if (!row.quantity_ok || !QuotesUsable(row) || !row.greeks_ok || !row.gamma_positive || !row.effective_model_ok ||
         !row.forecast_ok || !row.horizon_ok || !row.haircut_ok) {
         return;
@@ -230,7 +246,7 @@ void PriceQuantity(const StrikeOffer& offer, const RankPolicy& policy, double qu
     const auto fail = [&row] { row.setup_ok = false; };
     const std::optional<HedgeMultiplier> multiplier = MakeHedgeMultiplier(policy.threshold_multiplier);
     const std::optional<FuturesTradeCost> trade = MakeFuturesTradeCost(offer.futures);
-    if (!Pos(offer.option_multiplier, offer.forward) || !NonNeg(offer.round_trip_fee_per_contract) || !multiplier ||
+    if (!Pos(offer.option_multiplier, offer.forward) || !round_trip || !multiplier ||
         !trade || !(policy.lot.step > 0.0) || policy.lot.min_ticks < 1 || !(policy.band.min_delta_threshold > 0.0) ||
         !(policy.band.max_delta_threshold >= policy.band.min_delta_threshold)) {
         return fail();
@@ -282,18 +298,11 @@ void PriceQuantity(const StrikeOffer& offer, const RankPolicy& policy, double qu
     row.initial_residual_delta = initial.residual_delta;
     row.initial_hedge_within_risk = true;
 
-    const double scale = quantity * offer.option_multiplier;
     row.position_vega = position.vega;
     row.position_vanna = scale * offer.vanna;
     row.position_volga = scale * offer.volga;
     row.vega_pnl_per_vol_point = VegaPnlPerVolPoint(row.position_vega, offer.vega_is_per_vol_point);
 
-    const double fees = quantity * offer.round_trip_fee_per_contract;
-    const std::optional<OptionRoundTrip> round_trip =
-        MakeOptionRoundTrip(quantity, offer.option_multiplier, offer.bid, offer.ask, fees);
-    if (!round_trip) {
-        return fail();
-    }
     const double premium = scale * offer.ask;
     const double delta_fut = sticky ? futures->delta_effective : futures->delta;
     const double gamma_fut = sticky ? futures->gamma_effective : futures->gamma;
@@ -329,7 +338,7 @@ void PriceQuantity(const StrikeOffer& offer, const RankPolicy& policy, double qu
     input.threshold_kind = ThresholdKind::Dynamic;
     input.forward = offer.forward;
     input.position_gamma = sticky ? position.gamma_effective : position.gamma;
-    input.position_theta = position.theta;
+    input.position_theta = -std::abs(position.theta);
     input.gamma_in_futures = sticky ? futures->gamma_effective : futures->gamma;
     input.option_round_trip = round_trip->round_trip;
     input.hedge_cost_per_contract = trade->cost_per_contract;

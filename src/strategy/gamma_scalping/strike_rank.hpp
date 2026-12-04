@@ -177,6 +177,9 @@ struct StrikeCandidate {
     double time_to_expiration = 0;
     double quote_age = 0;
 
+    // Standard long-option forecast before any futures hedge. Diagnostic only.
+    std::optional<OptionPnL> option_pnl;
+    std::optional<double> option_break_even_rv;
     double option_premium_paid = 0;
     double expected_net_pnl = 0;
     std::optional<double> expected_return_on_premium;
@@ -345,6 +348,8 @@ struct StrikeOffer {
     VolModel forecast_model = VolModel::Rolling;
     DeltaHedgeModel greeks_model = DeltaHedgeModel::Standard;
 
+    // PnL currency per quoted point per contract (contract multiplier times FX).
+    // Fees below are already in PnL currency per contract.
     double option_multiplier = 0;
     double round_trip_fee_per_contract = 0;
     double entry_fee_per_contract = 0;

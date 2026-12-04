@@ -12,6 +12,7 @@
 
 #include "strategy/gamma_scalping/discrete_hedge.hpp"
 #include "strategy/gamma_scalping/realized_vol.hpp"
+#include "strategy/gamma_scalping/option_spread.hpp"
 
 #include <optional>
 #include <span>
@@ -93,6 +94,19 @@ struct PnLFactors {
     bool ready = false;
 };
 
+// Option leg in PnL currency. The hedge model can price its own turnover separately.
+struct OptionPnL {
+    double gamma_pnl;
+    double theta_pnl;
+    double round_trip_cost;
+    [[nodiscard]] double gross() const { return gamma_pnl + theta_pnl; }
+    [[nodiscard]] double net() const { return gross() - round_trip_cost; }
+};
+
+// Position gamma and annual theta include quantity and the monetary multiplier.
+[[nodiscard]] std::optional<OptionPnL> PriceLongOption(double forward, double standard_position_gamma,
+    double standard_position_theta, double annual_rv, double holding_years, double round_trip_cost);
+
 struct ExpectedPnLResult {
     int instrument_id = 0;
     double expiration = 0;
@@ -151,17 +165,6 @@ struct ExpectedPnLResult {
     bool is_final_hedge_cost_estimated = true;
     PnLStatus status = PnLStatus::InvalidInput;
 };
-
-struct OptionRoundTrip {
-    double entry = 0;
-    double exit_estimate = 0;
-    double fees = 0;
-    double round_trip = 0;
-};
-
-// Fees are already money. The spread is in premium points.
-[[nodiscard]] std::optional<OptionRoundTrip> MakeOptionRoundTrip(double quantity, double multiplier, double bid,
-                                                                 double ask, double fees);
 
 [[nodiscard]] std::span<const double> DefaultPnLScenarioMultipliers();
 

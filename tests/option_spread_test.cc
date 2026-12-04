@@ -1,0 +1,141 @@
+#include "app/session_dump.hpp"
+#include "strategy/gamma_scalping/option_spread.hpp"
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <unistd.h>
+
+namespace {
+int failures = 0;
+#define CHECK(x)                                                                                                  \
+    do {                                                                                                          \
+        if (!(x)) {                                                                                               \
+            std::cerr << "line " << __LINE__ << ": " << #x << "\n";                                               \
+            ++failures;                                                                                           \
+        }                                                                                                         \
+    } while (false)
+
+te::Book MakeBook(int bid, int ask) {
+    te::Book b;
+    b.bids.push_back({{bid, 0}, 10});
+    b.asks.push_back({{ask, 0}, 10});
+    b.bid_time_ns = b.ask_time_ns = 100;
+    return b;
+}
+void TestExpected() {
+    auto b = MakeBook(8, 12);
+    auto quote = [&] { return te::OptionSpreadAt(b, 1, 110, 10); };
+    for (double multiplier : {1., 5., 100.}) {
+        for (std::uint64_t qty : {1, 3, 12}) {
+            auto q = quote();
+            auto c = te::EstimateOptionCost(q, qty, multiplier * 2, .5, 1);
+            CHECK(q.mid == 10 && c);
+            if (c) {
+                CHECK(c->entry_spread == 4 * multiplier * qty && c->exit_spread == 4 * multiplier * qty);
+                CHECK(c->entry_commission == .5 * qty && c->exit_commission == qty);
+                CHECK(c->total == qty * (8 * multiplier + 1.5));
+            }
+        }
+    }
+    CHECK(te::EstimateOptionCost(quote(), 0, 10, .5, 1)->total == 0);
+    b = MakeBook(10, 10);
+    CHECK(te::EstimateOptionCost(quote(), 3, 10, 0, 0)->total == 0);
+    CHECK(te::EstimateOptionCost(quote(), 3, 10, 1, 2)->total == 9);
+    b = MakeBook(1, 101);
+    CHECK(te::EstimateOptionCost(quote(), 2, 10, 0, 0)->total == 2000);
+    auto invalid = [&](std::string_view reason) {
+        auto q = quote();
+        CHECK(q.status == reason && !q.mid);
+        CHECK(!te::EstimateOptionCost(q, 1, 1, 0, 0));
+    };
+    b.asks.clear();
+    invalid("missing_ask");
+    b = MakeBook(8, 12);
+    b.bids.clear();
+    invalid("missing_bid");
+    b = MakeBook(20, 10);
+    invalid("invalid_quote");
+    b = MakeBook(-1, 10);
+    invalid("invalid_quote");
+    b = MakeBook(8, 12);
+    b.bid_time_ns = 99;
+    invalid("stale");
+    b.bid_time_ns = 111;
+    invalid("stale");
+    b.bid_time_ns.reset();
+    invalid("stale");
+}
+void TestFill() {
+    const auto rev = te::MeasureOptionFill(-2, 1, 5, 10, 11, 10, .5, 2);
+    CHECK(rev.opening_qty == 3 && rev.closing_qty == 2 && rev.commission == 5.5 && rev.spread == -50);
+    const auto missing = te::MeasureOptionFill(3, -1, 2, 8, NAN, 10, .5, 2);
+    CHECK(missing.opening_qty == 0 && missing.closing_qty == 2 && missing.commission == 4 && !missing.spread);
+}
+std::string Read(const std::filesystem::path& p) {
+    std::ifstream file(p);
+    std::ostringstream content;
+    content << file.rdbuf();
+    return content.str();
+}
+void TestLedger() {
+    char dir[] = "/tmp/option-spread-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    te::Config cfg;
+    cfg.dump_dir = dir;
+    cfg.population_id = "sample";
+    cfg.qty = 3;
+    cfg.smile.svi_max_quote_age_ns = 10;
+    cfg.pnl_currency = "EUR";
+    cfg.option_multiplier = 1;
+    cfg.option_fx_to_pnl = 7;
+    cfg.option_entry_commission = .5;
+    cfg.option_exit_commission = 1;
+    const std::string id = "EUCO_SI_20260612_PS_EU_C_1p1700_0";
+    cfg.option_multipliers[id] = 5;
+    cfg.option_fx_overrides[id] = 2;
+    const auto path = std::filesystem::path(dir) / "sample" / "1";
+    {
+        te::SessionDump dump(cfg, 1);
+        auto book = MakeBook(8, 12);
+        book.component_id = id;
+        te::SlotBooks slot;
+        slot.slot_id = 1;
+        slot.books.push_back(book);
+        te::Leg leg{&slot.books[0], 1, te::LegKind::Call, 20260612, 1.170};
+        slot.chain = te::BuildChain(std::span(&leg, 1));
+        dump.NoteOptionSpreads(slot, 100);
+        dump.NoteFill(1, 101, 1, id, 1, {12, 0},
+                      {.option = true, .sign = 1, .decision_mid = 10, .decision_time_ns = 100});
+        dump.NoteFill(1, 102, 1, id, 2, {12, 0},
+                      {.option = true, .sign = 1, .decision_mid = 10, .decision_time_ns = 100});
+        te::VolMisprice strategy;
+        dump.NoteRisk(slot, 102, strategy, te::Position{.option = 3});
+        dump.NoteFill(1, 110, 2, id, 3, {8, 0},
+                      {.option = true, .sign = -1, .decision_mid = 10, .decision_time_ns = 100});
+        dump.NoteRisk(slot, 110, strategy, {});
+        dump.NoteOptionSpreads(slot, 111);
+        dump.Finish(strategy);
+    }
+    const auto summary = Read(path / "summary.txt");
+    CHECK(summary.find("actual_option_spread_cost 120\n") != summary.npos);
+    CHECK(summary.find("option_commission 4.5\n") != summary.npos);
+    for (auto key : {"cash", "realized_pnl", "pnl"}) {
+        CHECK(summary.find(std::string("\n") + key + " -124.5\n") != summary.npos);
+    }
+    auto risk = Read(path / "hedge_risk.tsv");
+    CHECK(risk.find("\t-61.5\t") != risk.npos && risk.find("\t-124.5\t") != risk.npos);
+    auto expected = Read(path / "option_spread_estimates.tsv");
+    CHECK(expected.find("\t8\t12\t10\t3\t5\t2\tEUR\t60\t60\t1.5\t3\t124.5\n") != expected.npos);
+    CHECK(expected.find("\tstale\t8\t12\tnan\t") != expected.npos);
+    auto actual = Read(path / "trades_train.tsv");
+    CHECK(actual.find("\t10\t0\t3\t60\t3\t63\tEUR\n") != actual.npos);
+    std::filesystem::remove_all(path.parent_path().parent_path());
+}
+} // namespace
+int main() {
+    TestExpected();
+    TestFill();
+    TestLedger();
+    return failures ? 1 : 0;
+}

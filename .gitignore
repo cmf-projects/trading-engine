@@ -29,3 +29,8 @@ heaptrack*
 profiles/
 docs/*
 !/docs/TODO_HEDGE_BAND.md
+!/docs/STRATEGY_FLOW.md
+!/docs/validation/
+/docs/validation/*
+!/docs/validation/smile-dynamics-20260313.json
+!/docs/validation/smile-dynamics-20260316.md

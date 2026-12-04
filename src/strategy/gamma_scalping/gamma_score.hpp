@@ -86,6 +86,10 @@ enum class GammaRankKind { Classic, Effective };
 void FillCostBreakEven(const StrikeAnalytics& row, double forward, double theta, double expiry_years,
                        const TradeCost& cost, const HoldingHorizon& horizon, HorizonCost& out);
 
+// Gamma, annual theta and round trip must use the same monetary scale.
+[[nodiscard]] std::optional<double> BreakEvenWithCost(double gamma, double forward, double theta,
+                                                      double round_trip, double holding_years);
+
 // One horizon, same order as rows. Missing break-evens are left out.
 [[nodiscard]] std::vector<double> RankCostBreakEven(std::span<const StrikeAnalytics> rows,
                                                     std::span<const HorizonCost> costs, GammaRankKind kind);
