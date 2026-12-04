@@ -18,6 +18,8 @@ struct Position {
     int option = 0;
     double future = 0;
     std::optional<std::uint64_t> first_long_fill_ns{};
+    // A reduction has left some of this option position open.
+    bool option_partially_closed = false;
 };
 
 struct Target {
@@ -27,9 +29,11 @@ struct Target {
     ChainQuote quote{};
 };
 
+inline constexpr int kMaxFuturesOrderQuantity = 1'000'000'000;
+
 // IOC quantity from a futures target. Shared with hypothetical hedge trades.
 inline int FuturesOrderQuantity(double difference) {
-    if (!std::isfinite(difference) || std::abs(difference) >= 1000000000.5) return 0;
+    if (!std::isfinite(difference) || std::abs(difference) >= kMaxFuturesOrderQuantity + .5) return 0;
     return static_cast<int>(std::llround(difference));
 }
 

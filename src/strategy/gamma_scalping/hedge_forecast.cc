@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <limits>
 #include <numbers>
 #include <random>
 
@@ -31,7 +32,10 @@ HedgeDecision DecideDeltaHedge(const HedgeBandPolicy& policy, double futures_per
     const double band = policy.Band(gamma, delta, tick, cost_ticks);
     int order = 0;
     if (action == HedgeAction::Flatten) {
-        order = FuturesOrderQuantity(-filled_futures);
+        if (Finite(filled_futures)) {
+            constexpr double cap = kMaxFuturesOrderQuantity;
+            order = FuturesOrderQuantity(std::clamp(-filled_futures, -cap, cap));
+        }
     } else if (Finite(residual, gamma) && std::abs(residual) > band) {
         order = FuturesOrderQuantity(-residual);
     }
@@ -50,11 +54,13 @@ bool NoFutureTrade(const HedgeContract& c, double position, const HedgeBandPolic
     // Black-76 delta stays between zero and the signed discount factor.
     // Over the remaining tenor the discount moves from its current value toward 1.
     const double limit = c.futures_per_delta * std::max(1., c.option.discount) * static_cast<int>(c.right);
-    const double band = policy.UsesFixedHedgeBand() ? policy.hedge_band : .5;
-    const auto can_trade = [band](double residual) {
-        return std::abs(residual) > band && std::abs(residual) >= .5;
-    };
-    return Finite(limit, position + limit) && !can_trade(position) && !can_trade(position + limit);
+    if (!Finite(limit, position + limit) || std::abs(position) > kMaxFuturesOrderQuantity ||
+        std::abs(position + limit) > kMaxFuturesOrderQuantity)
+        return false;
+    HedgeBandPolicy minimum;
+    minimum.hedge_band = policy.UsesFixedHedgeBand() ? policy.hedge_band : .5;
+    return DecideDeltaHedge(minimum, 1, {}, position, 0, 0).order == 0 &&
+           DecideDeltaHedge(minimum, 1, {limit, 0}, position, 0, 0).order == 0;
 }
 
 // With a half-lot band and a unit-delta vanilla, each review sets the
@@ -157,7 +163,7 @@ void PriceOneLot(const HedgeContract& c, const HedgeForecastMarket& m, double op
     out.few_expected_rebalances = trades < 1;
 }
 
-struct PathPoint {
+struct ReviewPoint {
     double forward, log_return, years;
 };
 
@@ -213,24 +219,25 @@ DeltaGamma PathGreeks(const HedgeContract& c, Black76 spec, double log_strike, d
     return {g.delta_effective, g.gamma_effective};
 }
 
+DeltaGamma ReviewGreeks(const HedgeContract& c, double log_strike, const ReviewPoint& point) {
+    Black76 spec = c.option;
+    spec.forward = point.forward;
+    spec.expiry -= point.years;
+    if (!Pos(spec.expiry, spec.forward))
+        return {NAN, NAN};
+    if (spec.discount != 1)
+        spec.discount = std::pow(spec.discount, spec.expiry / c.option.expiry);
+    return PathGreeks(c, spec, log_strike, point.log_return);
+}
+
 std::optional<HedgePath> PricePath(const HedgeContract& c, const HedgeForecastMarket& m,
-                                   const HedgeBandPolicy& policy, std::span<const PathPoint> path,
+                                   const HedgeBandPolicy& policy, std::span<const ReviewPoint> path,
                                    const Simulation& sim) {
     double position = sim.opening;
     HedgePath result;
     for (const auto& point : path) {
-        Black76 spec = c.option;
-        spec.forward = point.forward;
-        spec.expiry -= point.years;
-        if (!(spec.expiry > 0) || !Pos(spec.forward))
-            return std::nullopt;
-        if (spec.discount != 1)
-            spec.discount = std::pow(spec.discount, spec.expiry / c.option.expiry);
-
-        const auto hedge = PathGreeks(c, spec, sim.log_strike, point.log_return);
-        const double delta = hedge.delta * c.futures_per_delta;
-        const double gamma = hedge.gamma * c.futures_per_delta;
-        if (!Finite(delta, gamma))
+        const auto hedge = ReviewGreeks(c, sim.log_strike, point);
+        if (!Finite(hedge.delta * c.futures_per_delta, hedge.gamma * c.futures_per_delta))
             return std::nullopt;
         const int order = DecideDeltaHedge(policy, c.futures_per_delta, hedge, position,
                                           m.tick, m.cost_ticks).order;
@@ -240,6 +247,116 @@ std::optional<HedgePath> PricePath(const HedgeContract& c, const HedgeForecastMa
     }
     result.closing_lots = std::abs(position);
     return result;
+}
+
+// Each cell stores the joint mass of its log-forward and filled futures inventory.
+struct InventoryMass {
+    double position;
+    double probability;
+};
+
+using PriceCell = std::vector<InventoryMass>;
+
+void AddMass(PriceCell& cell, double position, double probability) {
+    for (auto& state : cell) {
+        if (state.position == position) {
+            state.probability += probability;
+            return;
+        }
+    }
+    cell.push_back({position, probability});
+}
+
+// Integrate the normal increment over the destination cells. Fold the two
+// extreme tails into the end cells. Correct for the variance added by binning.
+constexpr int kStepRadius = 8;
+constexpr double kCellWidth = .5;
+constexpr double kTailStddev = 7;
+const auto kGaussianCdf = [] {
+    std::array<double, 2 * kStepRadius + 2> boundaries{};
+    const double denominator = std::sqrt(2 * (1 - kCellWidth * kCellWidth / 12));
+    for (int j = -kStepRadius; j < kStepRadius; ++j)
+        boundaries[j + kStepRadius + 1] = .5 * std::erfc(-(j + .5) * kCellWidth / denominator);
+    boundaries.back() = 1;
+    return boundaries;
+}();
+
+bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, const HedgeBandPolicy& policy,
+                     int step, double opening, double log_strike, HedgeForecast& out) {
+    const double diffusion = market.rv * std::sqrt(step / kSecondsPerYear);
+    const double drift = -.5 * diffusion * diffusion;
+    const double width = kCellWidth * diffusion;
+    if (!Finite(drift))
+        return false;
+    const int jump = width > 0 ? kStepRadius : 0;
+    const double reviews = std::ceil(market.holding_seconds / step) - 1;
+    const double cells_per_side = jump == 0 ? 0 : std::ceil(kTailStddev * std::sqrt(reviews) / kCellWidth);
+    if (cells_per_side >= std::numeric_limits<int>::max() / 2)
+        return false;
+    const int extent = static_cast<int>(cells_per_side);
+    std::vector<PriceCell> current(2 * extent + 1), next(current.size());
+    current[extent].push_back({opening, 1});
+    int previous_radius = 0;
+    double log_mean = 0;
+    for (double t = step; t < market.holding_seconds; t += step) {
+        log_mean += drift;
+        const int radius = jump == 0 ? 0 : std::min(previous_radius + jump,
+            static_cast<int>(std::ceil(kTailStddev * std::sqrt(t / step) / kCellWidth)));
+        // Propagate the distribution of inventory from the previous review to
+        // this review, then apply the same order rule as the live engine.
+        for (int i = -radius; i <= radius; ++i) {
+            const double log_return = log_mean + i * width;
+            const auto greeks = ReviewGreeks(c, log_strike,
+                                            {market.forward * std::exp(log_return), log_return, t / kSecondsPerYear});
+            if (!Finite(greeks.delta * c.futures_per_delta, greeks.gamma * c.futures_per_delta))
+                return false;
+
+            auto& incoming = next[i + extent];
+            for (int j = std::max(-previous_radius, i - jump); j <= std::min(previous_radius, i + jump); ++j) {
+                // Fold forward levels outside the retained range into its edge cells.
+                const int low = i == -radius ? -jump : i - j;
+                const int high = i == radius ? jump : i - j;
+                const double weight = jump == 0 ? 1 : kGaussianCdf[high + jump + 1] - kGaussianCdf[low + jump];
+                for (const auto& state : current[j + extent]) {
+                    const double mass = weight * state.probability;
+                    if (mass > 0)
+                        AddMass(incoming, state.position, mass);
+                }
+            }
+            // Different starting inventories can land at the same target.
+            // Merge them after charging the corresponding turnover.
+            size_t distinct = 0;
+            for (const auto state : incoming) {
+                const int order = DecideDeltaHedge(policy, c.futures_per_delta, greeks, state.position,
+                                                  market.tick, market.cost_ticks).order;
+                out.count += state.probability * (order != 0);
+                out.volume += state.probability * std::abs(order);
+                const double position = state.position + order;
+                const auto end = incoming.begin() + distinct;
+                const auto found = std::find_if(incoming.begin(), end, [position](const auto& merged) {
+                    return merged.position == position;
+                });
+                if (found == end)
+                    incoming[distinct++] = {position, state.probability};
+                else
+                    found->probability += state.probability;
+            }
+            incoming.resize(distinct);
+        }
+        for (int i = -previous_radius; i <= previous_radius; ++i)
+            current[i + extent].clear();
+        current.swap(next);
+        previous_radius = radius;
+    }
+
+    for (int i = -previous_radius; i <= previous_radius; ++i) {
+        for (const auto& state : current[i + extent])
+            out.closing += state.probability * std::abs(state.position);
+    }
+    out.closing *= market.cost_per_contract;
+    out.rebalance = out.volume * market.cost_per_contract;
+    out.few_expected_rebalances = out.count < 1;
+    return Finite(out.total());
 }
 
 double Quantile(std::span<const double> sorted, double q) {
@@ -259,6 +376,7 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
         !NonNeg(m.rv, m.cost_ticks, m.cost_per_contract) || cfg.time_step_seconds < 1)
         return result;
     const bool mc = cfg.method == HedgeCostMethod::MonteCarlo;
+    const bool analytical = cfg.method == HedgeCostMethod::Analytical;
     if (mc && cfg.paths < 1)
         return result;
 
@@ -268,7 +386,7 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
     const double reviews = std::ceil(m.holding_seconds / step) - 1;
     const double last_years = reviews * step / kSecondsPerYear;
     std::vector<ThresholdReview> threshold_grid;
-    std::vector<Simulation> sims(contracts.size());
+    std::vector<Simulation> sims(analytical ? 0 : contracts.size());
     std::vector<size_t> active;
     for (size_t i = 0; i < contracts.size(); ++i) {
         const auto start = Clock::now();
@@ -292,13 +410,18 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
                 out.stddev = 0;
                 out.p50 = out.p90 = out.p95 = out.total();
             }
-        } else if (!mc && diffusion > 0 && Finite(1 / diffusion, log_strike, m.rv * m.rv * last_years,
+        } else if (analytical && diffusion > 0 && Finite(1 / diffusion, log_strike, m.rv * m.rv * last_years,
                                                   c.option.vol * c.option.vol * c.option.expiry) &&
                    (opening == 0 || opening == -std::copysign(1., c.futures_per_delta) * static_cast<int>(c.right)) &&
                    HasOneLotThreshold(c, m, policy, last_years)) {
             if (threshold_grid.empty())
                 threshold_grid = ThresholdReviews(step, m);
             PriceOneLot(c, m, opening, threshold_grid, out);
+        } else if (analytical) {
+            if (!PriceAnalytical(c, m, policy, cfg.time_step_seconds, opening, log_strike, out)) {
+                result[i].reset();
+                continue;
+            }
         } else {
             sims[i].opening = opening;
             sims[i].log_strike = log_strike;
@@ -311,7 +434,7 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
     if (active.empty())
         return result;
 
-    // Analytical fallback samples antithetic pairs and stops each candidate
+    // Fast Monte Carlo samples antithetic pairs and stops each candidate
     // independently once both random cost components meet the tolerance.
     constexpr int kMinPairs = 32, kMaxPairs = 256;
     constexpr double kPairReviewBudget = kMaxPairs * 144;
@@ -321,7 +444,7 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
     const double drift = -.5 * diffusion * diffusion;
     std::mt19937_64 rng(cfg.seed);
     std::normal_distribution<double> normal;
-    std::array<std::vector<PathPoint>, 2> scenarios;
+    std::array<std::vector<ReviewPoint>, 2> scenarios;
     for (int p = 0; p < batches && !active.empty(); ++p) {
         const auto start = Clock::now();
         for (auto& path : scenarios)

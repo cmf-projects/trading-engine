@@ -1,0 +1,153 @@
+#include "strategy/gamma_scalping/hedge_forecast.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <iomanip>
+#include <initializer_list>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+constexpr auto kMethods = {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::FastMonteCarlo,
+                           te::HedgeCostMethod::MonteCarlo};
+
+std::vector<te::HedgeContract> Contracts(int strikes) {
+    std::vector<te::HedgeContract> contracts;
+    for (int i = 0; i < strikes; ++i) {
+        const double strike = strikes == 1 ? 100. : 90. + 20. * i / (strikes - 1);
+        const auto right = i % 2 == 0 ? te::OptionRight::Call : te::OptionRight::Put;
+        const te::Black76 option{100, strike, .20, 1, 1};
+        const auto g = te::PriceDeltaGamma(right, option);
+        contracts.push_back({option, right, 100, g.delta, g.gamma, {}});
+    }
+    return contracts;
+}
+
+double Percentile(std::span<const double> sorted, double quantile) {
+    return sorted[static_cast<size_t>(std::ceil(quantile * sorted.size())) - 1];
+}
+
+void Benchmark(double holding_seconds, int repetitions, std::initializer_list<int> chain_sizes) {
+    const te::HedgeForecastMarket market{100, .30, holding_seconds, .01, 1, .10};
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = .55;
+    std::cout << "strikes\tmethod\tp50_ms\tp95_ms\tp99_ms\ttotal_MAE\ttotal_relative_MAE_pct"
+                 "\trebalance_MAE\tclosing_MAE\n";
+    for (const int strikes : chain_sizes) {
+        const auto contracts = Contracts(strikes);
+        const auto reference = te::ForecastHedges(contracts, market, policy,
+                                                 {true, te::HedgeCostMethod::MonteCarlo, 16384, 60, 867});
+        for (const auto method : kMethods) {
+            const te::HedgeCostSettings settings{true, method, 1000, 60, 42};
+            const auto estimate = te::ForecastHedges(contracts, market, policy, settings);
+            double absolute = 0, relative = 0, rebalance = 0, closing = 0;
+            for (size_t i = 0; i < reference.size(); ++i) {
+                const auto& expected = reference[i].value();
+                const auto& priced = estimate[i].value();
+                const double error = std::abs(priced.total() - expected.total());
+                absolute += error;
+                relative += error / expected.total();
+                rebalance += std::abs(priced.rebalance - expected.rebalance);
+                closing += std::abs(priced.closing - expected.closing);
+            }
+            std::vector<double> times;
+            times.reserve(repetitions);
+            for (int rep = 0; rep < repetitions; ++rep) {
+                const auto begin = std::chrono::steady_clock::now();
+                const auto result = te::ForecastHedges(contracts, market, policy, settings);
+                times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
+                if (!result.back())
+                    throw std::runtime_error("unpriceable benchmark");
+            }
+            std::ranges::sort(times);
+            std::cout << strikes << '\t' << te::HedgeCostMethodName(method) << '\t' << Percentile(times, .50)
+                      << '\t' << Percentile(times, .95) << '\t' << Percentile(times, .99) << '\t'
+                      << absolute / strikes << '\t' << relative * 100 / strikes << '\t' << rebalance / strikes
+                      << '\t' << closing / strikes << std::endl;
+        }
+    }
+}
+
+struct ObservedDelta {
+    double elapsed, option_delta;
+};
+
+te::HedgeForecast ReplayGrid(std::span<const ObservedDelta> observations, int step,
+                             const te::HedgeForecastMarket& market, const te::HedgeBandPolicy& policy) {
+    te::HedgeForecast result;
+    double position = 0;
+    double next_review = 0;
+    bool initial = true;
+    for (const auto& [elapsed, delta] : observations) {
+        if (elapsed < next_review)
+            continue;
+        next_review = (std::floor(elapsed / step) + 1) * step;
+        const int order = te::DecideDeltaHedge(policy, 1, {delta, 0}, position, market.tick, market.cost_ticks).order;
+        if (initial) {
+            result.initial = std::abs(order) * market.cost_per_contract;
+            initial = false;
+        } else {
+            result.volume += std::abs(order);
+        }
+        position += order;
+    }
+    const int close = te::DecideDeltaHedge(policy, 0, {}, position, market.tick, market.cost_ticks,
+                                           te::HedgeAction::Flatten).order;
+    result.closing = std::abs(close) * market.cost_per_contract;
+    result.rebalance = result.volume * market.cost_per_contract;
+    return result;
+}
+
+// Compare forecasts from identical entry snapshots supplied by the replay script.
+void ReplayForecasts() {
+    std::cout << "episode\tstep_seconds\tmethod\trebalance_lots\tinitial_lots\tclosing_lots\n";
+    std::string episode;
+    double strike, iv, tenor, scale, band;
+    char side;
+    te::HedgeForecastMarket market;
+    size_t count;
+    while (std::cin >> episode >> side >> strike >> iv >> tenor >> scale >> band >> market.forward >> market.rv
+                    >> market.holding_seconds >> market.tick >> market.cost_ticks >> count) {
+        market.cost_per_contract = 1;
+        std::vector<ObservedDelta> observations(count);
+        for (auto& [elapsed, delta] : observations) {
+            if (!(std::cin >> elapsed >> delta))
+                throw std::runtime_error("incomplete replay observations");
+        }
+        const auto right = side == 'C' ? te::OptionRight::Call : te::OptionRight::Put;
+        const te::Black76 option{market.forward, strike, iv, tenor, 1};
+        const auto g = te::PriceDeltaGamma(right, option);
+        const te::HedgeContract contract{option, right, scale, g.delta, g.gamma, {}};
+        te::HedgeBandPolicy policy;
+        policy.hedge_band = band;
+        for (const int step : {600, 120, 60, 30, 10}) {
+            const auto write = [&](std::string_view method, const te::HedgeForecast& out) {
+                std::cout << episode << '\t' << step << '\t' << method << '\t' << out.volume << '\t'
+                          << out.initial << '\t' << out.closing << '\n';
+            };
+            write("historical_grid", ReplayGrid(observations, step, market, policy));
+            for (const auto method : kMethods) {
+                const auto out = te::ForecastHedges(std::span(&contract, 1), market, policy,
+                                                    {true, method, 4096, step, 42}).front().value();
+                write(te::HedgeCostMethodName(method), out);
+            }
+        }
+    }
+    if (!std::cin.eof())
+        throw std::runtime_error("invalid replay snapshot");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::cout << std::setprecision(10);
+    if (argc == 2 && std::string_view(argv[1]) == "--replay")
+        ReplayForecasts();
+    else if (argc == 2 && std::string_view(argv[1]) == "--long")
+        Benchmark(72. * 3600, 11, {1});
+    else
+        Benchmark(3600, 101, {30, 40, 50});
+}
