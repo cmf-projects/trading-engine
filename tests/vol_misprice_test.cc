@@ -1,6 +1,7 @@
 #include "strategy/gamma_scalping/vol_misprice.hpp"
 
 #include "book/book.hpp"
+#include "consumer/orders.hpp"
 
 #include <Eigen/Dense>
 
@@ -754,6 +755,244 @@ void TestCorrect() {
     }
 }
 
+void TestGammaPnlControl() {
+    auto strategy = MakeStrategy();
+    strategy.strike = 0;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.holding_seconds = .1 * te::kSecondsPerYear;
+    strategy.fair_vol = .30;
+    auto future = MakeBook(100, 100);
+    // At zero rates both specified theta/gamma ratios imply IV = sqrt(.05).
+    // The two near-identical IVs produce the reference cash amounts to one cent.
+    const double vol = std::sqrt(.05);
+    auto a = MakeBook(Premium(vol - .00001), Premium(vol - .00001));
+    const double put = PremiumAt(te::OptionRight::Put, 115, vol + .00001);
+    auto b = MakeBook(put, put);
+    const te::Leg legs[] = {{&future, kTick, te::LegKind::Future, 20260615, 0},
+                            {&a, kTick, te::LegKind::Call, 20260615, 100},
+                            {&b, kTick, te::LegKind::Put, 20260615, 115}};
+    te::Market market{te::BuildChain(legs, true), 100};
+    for (auto book : {&a, &b, &future}) book->bid_time_ns = book->ask_time_ns = 100;
+    a.component_id = "A";
+    b.component_id = "B";
+    strategy.entry.option_multipliers["A"] = 1. / te::PriceGreeks(te::OptionRight::Call, {100,100,vol,1,1}).gamma;
+    strategy.entry.option_multipliers["B"] = .6 / te::PriceGreeks(te::OptionRight::Put, {100,115,vol,1,1}).gamma;
+    strategy.entry.option_exit_commissions = {{"A", 24}, {"B", 4}};
+    CHECK(strategy.OnTick(market, {}).option == 1 && strategy.strike == 115 && strategy.right == te::OptionRight::Put);
+    CHECK(strategy.entry_decisions.size() == 2);
+    if (strategy.entry_decisions.size() != 2) return;
+    const auto& call = strategy.entry_decisions.at(&a).pnl;
+    const auto& chosen = strategy.entry_decisions.at(&b);
+    CHECK(Near(call.gamma_pnl, 45, .005) && Near(-call.theta_pnl, 25, .005) && Near(call.net(), -4, .005));
+    CHECK(Near(chosen.pnl.gamma_pnl, 27, .005) && Near(-chosen.pnl.theta_pnl, 15, .005) && Near(chosen.pnl.net(), 8, .005));
+    auto rv = chosen.break_even_rv;
+    a.asks.clear();
+    for (double offset : {-.001, 0., .001}) {
+        strategy.fair_vol = rv + offset;
+        const auto target = strategy.OnTick(market, {});
+        const double net = strategy.entry_decisions.at(&b).pnl.net();
+        CHECK(offset == 0 ? Near(net, 0, 1e-12) : offset * net > 0);
+        CHECK(target.option == (offset > 0 ? 1 : 0));
+    }
+}
+
+void TestSplineHedgesWhenAllOptionsStale() {
+    auto strategy = MakeStrategy();
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.holding_seconds = 3600;
+    strategy.fair_vol = .30;
+    strategy.svi_max_quote_age_ns = 10;
+    auto future = MakeBook(100, 100);
+    auto call = MakeBook(Premium(.2), Premium(.2));
+    auto market = MakeMarket(future, call);
+    market.time_ns = 80;
+    call.bid_time_ns = call.ask_time_ns = future.bid_time_ns = future.ask_time_ns = 80;
+    // Observe the held call while its IV can still be measured.
+    (void)strategy.OnTick(market, {.option = 2});
+    market.time_ns = 100;
+    future.bid_time_ns = future.ask_time_ns = 100;
+    const auto outside = strategy.OnTick(market, {.option = 2, .future = 5});
+    CHECK(outside.option == 2 && Near(outside.future, -1.079656, 1e-5));
+    const auto inside = strategy.OnTick(market, {.option = 2, .future = -1});
+    CHECK(inside.option == 2 && inside.future == -1);
+}
+
+void TestSplineCloseWithStaleFuture() {
+    auto strategy = MakeStrategy();
+    strategy.fair_vol = .2;
+    strategy.qty = strategy.position_limit = 2;
+    strategy.entry.holding_seconds = 3600;
+    strategy.svi_max_quote_age_ns = 10;
+    auto future = MakeBook(100, 100);
+    auto call = MakeBook(Premium(.2), Premium(.2));
+    call.component_id = "C100";
+    call.asks.front().qty = 2;
+    auto market = MakeMarket(future, call);
+    market.time_ns = 100;
+    future.bid_time_ns = future.ask_time_ns = 1;
+    call.bid_time_ns = call.ask_time_ns = 100;
+    const te::Position held{.option = 2, .future = 5};
+    auto legacy = strategy;
+    CHECK(legacy.OnTick(market, held).option == 0);
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    const auto close = strategy.OnTick(market, held);
+    CHECK(close.option == 0 && close.future == 5);
+    std::vector<te::TouchOrder> orders;
+    te::OrdersForTarget(close, held, &call, &future, orders);
+    CHECK(orders.size() == 1 && orders[0].component_id == "C100" &&
+          orders[0].side == transport::BusSide::Sell && orders[0].qty == 2);
+
+    strategy.fair_vol = .4;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    future.bid_time_ns = future.ask_time_ns = 100;
+    CHECK(strategy.OnTick(market, {}).option == 2);
+
+    // The last futures touch also prices the other fresh nodes for the reduction gate.
+    future.bid_time_ns = future.ask_time_ns = 1;
+    auto left = MakeBook(10.1, 10.1);
+    auto right = MakeBook(5, 5);
+    left.bid_time_ns = left.ask_time_ns = right.bid_time_ns = right.ask_time_ns = 100;
+    const te::Leg legs[] = {{&future, kTick, te::LegKind::Future, 20260615, 0},
+                            {&left, kTick, te::LegKind::Call, 20260615, 90},
+                            {&call, kTick, te::LegKind::Call, 20260615, 100},
+                            {&right, kTick, te::LegKind::Call, 20260615, 110}};
+    market.chain = te::BuildChain(legs);
+    strategy.fair_vol = .2;
+    for (bool allow : {false, true}) {
+        strategy.allow_reduce_on_invalid_smile = allow;
+        const auto target = strategy.OnTick(market, held);
+        CHECK(target.option == (allow ? 0 : 2) && target.future == 5);
+    }
+}
+
+void TestExpectedPnlEntry() {
+    auto strategy = MakeStrategy();
+    strategy.strike = 0;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.holding_seconds = .1 * te::kSecondsPerYear;
+    strategy.qty = 5;
+    strategy.position_limit = 2;
+    strategy.edge_in = .08;
+    strategy.fair_vol = .30;
+    auto future = MakeBook(100, 100);
+    auto a = MakeBook(Premium(.18), Premium(.18));
+    const double premium = PremiumAt(te::OptionRight::Put, 115, .25);
+    auto b = MakeBook(premium - .002, premium + .002);
+    a.component_id = "call100";
+    b.component_id = "put115";
+    strategy.entry.option_multipliers[b.component_id] = 5;
+    strategy.entry.option_fx_overrides[b.component_id] = 2;
+    const te::Leg legs[] = {{&future, kTick, te::LegKind::Future, 20260615, 0},
+                            {&a, kTick, te::LegKind::Call, 20260615, 100},
+                            {&b, kTick, te::LegKind::Put, 20260615, 115}};
+    future.component_id = "future";
+    te::Market market{te::BuildChain(legs, true), 100};
+    for (auto* book : {&a, &b, &future}) {
+        book->bid_time_ns = book->ask_time_ns = market.time_ns;
+        book->asks.front().qty = 2;
+    }
+    strategy.svi_max_quote_age_ns = 10;
+    const auto initial = strategy;
+    const auto enter = [&] {
+        const auto target = strategy.OnTick(market, {});
+        const auto quote = te::FindQuote(market.chain, 20260615, strategy.strike, strategy.right == te::OptionRight::Call);
+        std::vector<te::TouchOrder> orders;
+        te::OrdersForTarget(target, {}, quote.option, quote.future, orders);
+        return orders;
+    };
+    auto buys = enter();
+    CHECK(buys.size() == 1 && buys[0].side == transport::BusSide::Buy && buys[0].component_id == "put115" &&
+          buys[0].qty == 2 && buys[0].price.whole == b.asks[0].price.whole && buys[0].price.frac == b.asks[0].price.frac);
+    const auto first = strategy.entry_decisions;
+    CHECK(first.contains(&a) && first.contains(&b));
+    if (!first.contains(&a) || !first.contains(&b)) return;
+    CHECK(first.at(&b).result == "selected" && first.at(&a).pnl.net() > 0);
+    CHECK(first.at(&b).pnl.net() > first.at(&a).pnl.net());
+    CHECK(std::abs(strategy.filter.level - strategy.fair_vol) < strategy.edge_in);
+    CHECK(strategy.strike == 115 && strategy.right == te::OptionRight::Put);
+    const auto held = strategy;
+    strategy = initial;
+    strategy.entry.option_exit_commissions["call100"] = 2;
+    buys = enter();
+    CHECK(buys.size() == 1 && buys[0].component_id == "put115" && strategy.entry_decisions.at(&a).pnl.net() < 0);
+    strategy = initial;
+    strategy.entry.option_exit_commissions["put115"] = 3;
+    buys = enter();
+    CHECK(buys.size() == 1 && buys[0].component_id == "call100");
+    CHECK(Near(first.at(&b).pnl.net() - strategy.entry_decisions.at(&b).pnl.net(), 6, 1e-10));
+    strategy = initial;
+    strategy.entry.option_exit_commissions["call100"] = first.at(&a).pnl.gross() / strategy.EntryQuantity();
+    strategy.entry.option_exit_commissions["put115"] = 5;
+    CHECK(enter().empty() && strategy.entry_decisions.at(&a).pnl.net() == 0);
+    strategy.entry.option_exit_commissions["call100"] = 5;
+    CHECK(enter().empty());
+
+    strategy = initial;
+    b.asks.front().qty = 1;
+    CHECK(enter().size() == 1 && strategy.strike == 100);
+    b.asks.front().qty = 2;
+    strategy = initial;
+    b.bid_time_ns = 89;
+    CHECK(enter().size() == 1 && strategy.strike == 100);
+    b.bid_time_ns = 100;
+    future.ask_time_ns = 89;
+    CHECK(enter().empty());
+    future.ask_time_ns = 100;
+    strategy = initial;
+    strategy.expiry = .09;
+    CHECK(enter().empty());
+    strategy = initial;
+    strategy.fair_vol = 0;
+    CHECK(enter().empty());
+    strategy = initial;
+    strategy.use_svi = true;  // two strikes cannot fit the SVI slice
+    CHECK(enter().empty() && strategy.restricted_ticks == 1);
+    strategy = initial;
+    a.asks.clear();
+    b.bids.clear();
+    CHECK(enter().empty());
+    a = MakeBook(Premium(.18), Premium(.18));
+    b = MakeBook(premium, premium);
+    for (auto* book : {&a, &b}) book->ask_time_ns = book->bid_time_ns = 100;
+
+    strategy = held;
+    market.option_order_pending = true;
+    std::unordered_map<std::uint64_t, te::LiveOrder> live{{1, {.option = true, .sign = 1, .leaves = 1}}};
+    te::Position filled{.option = 1};
+    const auto seen = te::SeenPosition(filled, live);
+    const auto waiting = strategy.OnTick(market, seen);
+    std::vector<te::TouchOrder> orders;
+    te::OrdersForTarget(waiting, seen, &b, &future, orders);
+    CHECK(std::ranges::all_of(orders, [](const auto& o) { return o.component_id == "future"; }));
+    CHECK(waiting.option == 2 && waiting.future > 0 && strategy.strike == 115 && strategy.entry_decisions.empty());
+    live.at(1).sign = -1;
+    CHECK(strategy.OnTick(market, te::SeenPosition(filled, live)).option == 0 && strategy.entry_decisions.empty());
+    market.option_order_pending = false;
+    strategy.fair_vol = .10;
+    CHECK(strategy.OnTick(market, filled).option == 0 && strategy.strike == 115);
+    strategy.use_svi = true;
+    for (bool allow : {false, true}) {
+        strategy.allow_reduce_on_invalid_smile = allow;
+        const auto target = strategy.OnTick(market, filled);
+        CHECK(target.option == (allow ? 0 : 1) && target.future > 0);
+    }
+
+    // Same strike, matched call and put premiums at F=K and zero interest.
+    strategy = initial;
+    a = b = MakeBook(Premium(.20), Premium(.20));
+    a.component_id = "call100";
+    b.component_id = "put100";
+    for (auto* book : {&a, &b}) {
+        book->bid_time_ns = book->ask_time_ns = 100;
+        book->asks.front().qty = 2;
+    }
+    auto tied = legs[2];
+    tied.strike = 100;
+    const te::Leg tie_legs[] = {legs[0], tied, legs[1]};
+    market.chain = te::BuildChain(tie_legs, true);
+    CHECK(enter().size() == 1 && strategy.right == te::OptionRight::Call);
+}
+
 void TestFlatScanPicksRicherStrike() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
@@ -898,6 +1137,76 @@ void TestGammaDuringWarmup() {
     put.ask_time_ns.reset();
     CHECK(strategy.GammaQuotes(market).size() == 1);
 }
+void TestEntryWithOnlySmileIv() {
+    constexpr int date = 20260612;
+    const auto now = static_cast<std::uint64_t>(te::CalendarDays(20260309)) * 86400'000'000'000ULL;
+    const double expiry = (te::CalendarDays(date) - te::CalendarDays(20260309)) / 365.;
+    auto future = MakeBook(100, 100);
+    future.bid_time_ns = future.ask_time_ns = now;
+    auto put = MakeBook(9.9999, 10.0001);  // K-F = 10; bid has no implied volatility.
+    put.component_id = "P110";
+    put.asks.front().qty = 2;
+    put.bid_time_ns = put.ask_time_ns = now;
+    std::vector<te::Leg> legs{{&future, kTick, te::LegKind::Future, date, 0},
+                              {&put, kTick, te::LegKind::Put, date, 110}};
+    std::array<te::Book, 9> calls;
+    const te::RawSvi shape{.007, .015, -.3, .02, .14};
+    for (int j = 0; j < 9; ++j) {
+        const double k = -.16 + .04 * j, strike = 100 * std::exp(k);
+        const double price = te::PriceGreeks(te::OptionRight::Call,
+            {100, strike, shape.impliedVolatility(k, expiry), expiry, 1}).price;
+        calls[j] = MakeBook(price, price);  // contributes to SVI, only one lot offered
+        calls[j].ask_time_ns = calls[j].bid_time_ns = now;
+        legs.push_back({&calls[j], kTick, te::LegKind::Call, date, strike});
+    }
+    const te::Market market{te::BuildChain(legs, true), now};
+    for (const std::string mode : {"market", "svi", "effective"}) {
+        auto strategy = MakeStrategy();
+        te::SmileSettings settings;
+        settings.approximation = "svi";
+        settings.greeks_mode = mode;
+        if (mode == "effective") settings.dynamics.mode = "train";
+        strategy.InitializeSmile(settings);
+        strategy.expiry_date = date;
+        strategy.expiry = expiry;
+        strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+        strategy.entry.holding_seconds = 86400;
+        strategy.fair_vol = .4;
+        strategy.qty = strategy.position_limit = 2;
+        const auto open = strategy.OnTick(market, {});
+        CHECK(strategy.svi_expiries.at(date).smile.diagnostics.valid());
+        if (mode == "market") {
+            CHECK(open.option == 0 && !strategy.entry_decisions.contains(&put));
+            continue;
+        }
+        const auto quote = te::FindQuote(market.chain, date, strategy.strike, strategy.right == te::OptionRight::Call);
+        std::vector<te::TouchOrder> orders;
+        te::OrdersForTarget(open, {}, quote.option, quote.future, orders);
+        CHECK(open.option == 2 && open.future == 0 && strategy.strike == 110 && strategy.right == te::OptionRight::Put);
+        CHECK(orders.size() == 1 && orders.front().component_id == "P110" &&
+              orders.front().side == transport::BusSide::Buy && orders.front().qty == 2 &&
+              Near(te::PriceToDouble(orders.front().price, kTick).value_or(0), 10.0001, 1e-12));
+        const auto decision = strategy.entry_decisions.find(&put);
+        CHECK(decision != strategy.entry_decisions.end() && decision->second.result == "selected" &&
+              Near(decision->second.pnl.net(), .09086, .00002));
+        const te::Position position{.option = 2, .future = 5};
+        const auto held = strategy.OnTick(market, position);
+        CHECK(held.option == 2 && Near(held.future, 1.66019, 2e-5));
+        // Once this side has a measurable IV, the normal option exit signal resumes.
+        auto recovered = strategy;
+        const auto original = put;
+        const double premium = te::PriceGreeks(te::OptionRight::Put, {100, 110, .4, expiry, 1}).price;
+        put.bids.front().price = put.asks.front().price = Grid(premium);
+        CHECK(recovered.OnTick(market, position).option == 0);
+        put = original;
+        strategy.svi_options.max_iterations = 0;
+        const auto no_iv = strategy.OnTick(market, position);
+        CHECK(!strategy.svi_expiries.at(date).smile.diagnostics.valid());
+        CHECK(no_iv.option == 2 && no_iv.future == 5);
+        CHECK(strategy.OnTick(market, {}).option == 0);
+    }
+}
+
 void TestSviStream() {
     auto strategy = MakeStrategy();
     strategy.use_svi = true;
@@ -976,6 +1285,19 @@ void TestSviStream() {
     CHECK(std::abs(svi.future - kalman.future) > 1e-6);
     CHECK(svi.option == kalman.option);
 
+    auto pnl_strategy = strategy;
+    pnl_strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    pnl_strategy.entry.holding_seconds = 3600;
+    pnl_strategy.fair_vol = .4;
+    CHECK(pnl_strategy.OnTick(market, {}).option == 1);
+    const auto fit_iv = pnl_strategy.svi_expiries.at(20260612).smile.iv(0);
+    const auto& decisions = pnl_strategy.entry_decisions;
+    CHECK(decisions.contains(&atm_put) && !decisions.contains(&calls[9]) && fit_iv);
+    if (decisions.contains(&atm_put) && fit_iv) {
+        const auto g = te::PriceGreeks(te::OptionRight::Put, {100, 100, *fit_iv, strategy.expiry, 1});
+        CHECK(Near(decisions.at(&atm_put).pnl.gamma_pnl, .5 * g.gamma * 10000 * .16 * 3600 / te::kSecondsPerYear, 1e-10));
+    }
+
     strategy.svi_options.max_iterations = 0;
     check_hedge(false);  // Invalid SVI falls back to the held put's Kalman IV.
     strategy.hedge_band = 0.2;
@@ -1046,6 +1368,10 @@ int main() {
     TestFilterInit();
     TestPredict();
     TestCorrect();
+    TestGammaPnlControl();
+    TestSplineHedgesWhenAllOptionsStale();
+    TestSplineCloseWithStaleFuture();
+    TestExpectedPnlEntry();
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();
     TestMissingBookKeepsPosition();
@@ -1053,6 +1379,7 @@ int main() {
     TestSmileRestrictsNewExposure(false);
     TestPutSmileRestrictsEntries();
     TestGammaDuringWarmup();
+    TestEntryWithOnlySmileIv();
     TestSviStream();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";

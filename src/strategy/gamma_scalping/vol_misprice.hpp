@@ -66,6 +66,8 @@
 #include "strategy/gamma_scalping/svi.hpp"
 #include <map>
 #include "strategy/strategy.hpp"
+#include "config/config.hpp"
+#include "strategy/gamma_scalping/expected_pnl.hpp"
 
 #include <array>
 #include <cstdint>
@@ -124,6 +126,14 @@ public:
     double edge_out = 0.003;
     int qty = 1;
     int position_limit = 1;
+    OptionEntrySettings entry;
+    struct EntryDecision {
+        OptionPnL pnl;
+        double break_even_rv;
+        std::string_view result;
+    };
+    std::unordered_map<const Book*, EntryDecision> entry_decisions;
+    [[nodiscard]] int EntryQuantity() const { return std::max(0, std::min(qty, position_limit)); }
     bool use_svi = false;
     void InitializeSmile(const SmileSettings&);
     SmileDynamicsModel dynamics;
@@ -206,6 +216,8 @@ public:
     }
 
 private:
+    std::optional<std::pair<double, OptionRight>> ChooseLongOption(const ExpiryNode&, std::uint64_t now,
+            double forward, const RawSviSmile*, bool restricted);
     // The historical estimate uses one observation per minute, grouped by UTC hour.
     double EstimateHedgeCostTicks(double current_ticks, const std::string& component, std::uint64_t time_ns);
     struct SpreadSample {

@@ -8,7 +8,32 @@
 
 namespace te {
 
-struct Config {
+enum class EntryMode { IvGap, ExpectedPnl };
+
+struct OptionEntrySettings {
+    EntryMode entry_mode = EntryMode::IvGap;
+    double holding_seconds = 0;
+    double option_multiplier = 1;
+    std::map<std::string, double> option_multipliers; // component_id overrides
+    std::map<std::string, double> option_fx_overrides;
+    [[nodiscard]] double OptionFx(const std::string& id) const {
+        const auto it = option_fx_overrides.find(id);
+        return it == option_fx_overrides.end() ? option_fx_to_pnl : it->second;
+    }
+    double option_fx_to_pnl = 1;
+    double option_entry_commission = 0, option_exit_commission = 0;
+    [[nodiscard]] double OptionMultiplier(const std::string& id) const {
+        auto it = option_multipliers.find(id);
+        return it == option_multipliers.end() ? option_multiplier : it->second;
+    }
+    std::map<std::string, double> option_exit_commissions;
+    [[nodiscard]] double OptionExitCommission(const std::string& id) const {
+        const auto it = option_exit_commissions.find(id);
+        return it == option_exit_commissions.end() ? option_exit_commission : it->second;
+    }
+};
+
+struct Config : OptionEntrySettings {
     std::string uds_path;
     std::string population_id;
     // Legacy single-dataset path; feed runs require fut_dataset + opt_dataset.
@@ -42,20 +67,8 @@ struct Config {
     double strategy_q = 0.001;
     std::string dump_dir = "dump";
     int dump_batch_trades = 20;
-    double option_multiplier = 1;
-    std::map<std::string, double> option_multipliers; // component_id overrides
     std::string pnl_currency = "QUOTE";
-    std::map<std::string, double> option_fx_overrides;
-    [[nodiscard]] double OptionFx(const std::string& id) const {
-        const auto it = option_fx_overrides.find(id);
-        return it == option_fx_overrides.end() ? option_fx_to_pnl : it->second;
-    }
-    double option_fx_to_pnl = 1, future_fx_to_pnl = 1, future_multiplier = 1;
-    double option_entry_commission = 0, option_exit_commission = 0;
-    [[nodiscard]] double OptionMultiplier(const std::string& id) const {
-        auto it = option_multipliers.find(id);
-        return it == option_multipliers.end() ? option_multiplier : it->second;
-    }
+    double future_fx_to_pnl = 1, future_multiplier = 1;
 };
 
 // Reads uds_path and population_id. The feed keys are optional and keep the

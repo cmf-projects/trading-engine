@@ -126,6 +126,18 @@ Config LoadConfig(const std::string& path) {
             }
             cfg.allow_reduce_on_invalid_smile = enabled->get();
         }
+        const auto entry = OptionalString(*strategy, "entry_mode", "iv_gap");
+        if (entry == "expected_pnl") {
+            cfg.entry_mode = EntryMode::ExpectedPnl;
+        } else if (entry != "iv_gap") {
+            throw std::runtime_error("toml: entry_mode must be iv_gap or expected_pnl");
+        }
+        if (strategy->contains("holding_seconds") || cfg.entry_mode == EntryMode::ExpectedPnl) {
+            number("holding_seconds", cfg.holding_seconds);
+            if (!std::isfinite(cfg.holding_seconds) || cfg.holding_seconds <= 0) {
+                throw std::runtime_error("toml: holding_seconds must be explicit, finite and positive");
+            }
+        }
         number("edge_in", cfg.edge_in);
         number("edge_out", cfg.edge_out);
         number("hedge_band", cfg.hedge_band);
@@ -175,16 +187,17 @@ Config LoadConfig(const std::string& path) {
                     dest = amount(*node, key, allow_zero);
                 }
             };
-            const auto overrides = [&](const char* key, auto& dest) {
+            const auto overrides = [&](const char* key, auto& dest, bool allow_zero = false) {
                 if (const auto* node = dump->get(key)) {
                     if (!node->is_table()) {
                         throw std::runtime_error(std::string(key) + " must be a table of component IDs");
                     }
                     for (const auto& [id, value] : *node->as_table()) {
-                        dest.emplace(id.str(), amount(value, key, false));
+                        dest.emplace(id.str(), amount(value, key, allow_zero));
                     }
                 }
             };
+            overrides("option_exit_commissions", cfg.option_exit_commissions, true);
             scalar("option_multiplier", cfg.option_multiplier);
             overrides("option_multipliers", cfg.option_multipliers);
             scalar("option_fx_to_pnl", cfg.option_fx_to_pnl);

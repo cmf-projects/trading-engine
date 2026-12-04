@@ -11,6 +11,7 @@
 #include "transport/shm_queue.hpp"
 #include "transport/spsc_bus.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -271,7 +272,7 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
 
 void BindLegs(Books& books, VolMisprice& strategy, std::span<const LegDesc> legs) {
     for (const SlotBooks& slot : books.slots()) {
-        books.Bind(slot.slot_id, legs, strategy.use_svi);
+        books.Bind(slot.slot_id, legs, strategy.use_svi || strategy.entry.entry_mode == EntryMode::ExpectedPnl);
     }
     if (strategy.expiry_date != 0) {
         return;
@@ -296,11 +297,14 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
         Market market;
         market.chain = slot.chain;
         market.time_ns = time_ns;
+        market.option_order_pending = std::ranges::any_of(live, [](const auto& item) {
+            return item.second.option && item.second.leaves > 0;
+        });
         const double strike_before = strategy.strike;
         const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, held);
         dump.NoteOptionSpreads(slot, time_ns);
-        dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market));
+        dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market), strategy);
         dump.NoteRisk(slot, time_ns, strategy, filled);
         if (strategy.use_svi) {
             dump.NoteSvi(slot.slot_id, time_ns, strategy);
@@ -509,6 +513,7 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     VolMisprice strategy;
     strategy.Reset();
     strategy.InitializeSmile(cfg.smile);
+    strategy.entry = cfg;
     strategy.edge_in = cfg.edge_in;
     strategy.edge_out = cfg.edge_out;
     strategy.qty = cfg.qty;

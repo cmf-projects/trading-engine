@@ -90,8 +90,9 @@ void TestLedger() {
     cfg.option_multiplier = 1;
     cfg.option_fx_to_pnl = 7;
     cfg.option_entry_commission = .5;
-    cfg.option_exit_commission = 1;
+    cfg.option_exit_commission = .25;
     const std::string id = "EUCO_SI_20260612_PS_EU_C_1p1700_0";
+    cfg.option_exit_commissions[id] = 1;
     cfg.option_multipliers[id] = 5;
     cfg.option_fx_overrides[id] = 2;
     const auto path = std::filesystem::path(dir) / "sample" / "1";

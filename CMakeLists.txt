@@ -277,7 +277,7 @@ target_link_libraries(smile_bench PRIVATE te_strategy)
 target_compile_options(smile_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
 
 add_executable(vol_misprice_test tests/vol_misprice_test.cc)
-target_link_libraries(vol_misprice_test PRIVATE te_strategy)
+target_link_libraries(vol_misprice_test PRIVATE te_consumer te_strategy)
 target_compile_options(vol_misprice_test PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(book_test tests/book_test.cc)

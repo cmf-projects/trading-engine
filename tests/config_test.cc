@@ -85,6 +85,25 @@ void TestHedgeSpreadMode() {
     ExpectThrow(base + "hedge_max_residual_pct = nan\n", "hedge_max_residual_pct");
 }
 
+void TestEntryConfig() {
+    const std::string base = "uds_path='/tmp/x'\npopulation_id='test'\n[strategy]\n";
+    const auto load = [&](const std::string& extra) {
+        const auto path = WriteTemp(base + extra);
+        auto cfg = te::LoadConfig(path);
+        ::unlink(path.c_str());
+        return cfg;
+    };
+    CHECK(load("").entry_mode == te::EntryMode::IvGap);
+    const auto cfg = load("entry_mode='expected_pnl'\nholding_seconds=3600\n[strategy.dump.option_exit_commissions]\nA=0.5");
+    CHECK(cfg.entry_mode == te::EntryMode::ExpectedPnl && cfg.holding_seconds == 3600);
+    CHECK(cfg.OptionExitCommission("A") == .5 && cfg.OptionExitCommission("B") == 0);
+    ExpectThrow(base + "entry_mode='typo'", "entry_mode");
+    for (const auto suffix : {"", "\nholding_seconds=0", "\nholding_seconds=-1", "\nholding_seconds=nan",
+                              "\nholding_seconds='day'"}) {
+        ExpectThrow(base + "entry_mode='expected_pnl'" + suffix, "holding_seconds");
+    }
+}
+
 void TestSviConfig() {
     const std::string hdr = "uds_path = '/tmp/x.sock'\npopulation_id = 'test'\n[strategy]\n";
     auto path = WriteTemp(hdr + "smile_model='svi'\nhedge_iv_source='svi'\nsvi_grid_points=800\nsvi_max_iv_error=0.02\n"
@@ -162,6 +181,7 @@ int main() {
     TestReadsBothKeys();
     TestSmileReductionPolicy();
     TestHedgeSpreadMode();
+    TestEntryConfig();
     TestSviConfig();
     TestSmileCombinations();
     TestMissingFile();

@@ -47,11 +47,11 @@ void SessionDump::NoteOptionSpreads(const SlotBooks& books, std::uint64_t now) {
         const double m = cfg_.OptionMultiplier(id);
         const double fx = cfg_.OptionFx(id);
         const auto c =
-            EstimateOptionCost(q, qty, m * fx, cfg_.option_entry_commission, cfg_.option_exit_commission);
+            EstimateOptionCost(q, qty, m * fx, cfg_.option_entry_commission, cfg_.OptionExitCommission(id));
         out << now << '\t' << id << '\t' << q.status << '\t' << q.bid.value_or(NAN) << '\t' << q.ask.value_or(NAN)
             << '\t' << q.mid.value_or(NAN) << '\t' << qty << '\t' << m << '\t' << fx << '\t' << cfg_.pnl_currency
             << '\t' << (c ? c->entry_spread : NAN) << '\t' << (c ? c->exit_spread : NAN) << '\t'
-            << qty * cfg_.option_entry_commission << '\t' << qty * cfg_.option_exit_commission << '\t'
+            << qty * cfg_.option_entry_commission << '\t' << qty * cfg_.OptionExitCommission(id) << '\t'
             << (c ? c->total : NAN) << '\n';
     };
     const auto visit = [&](const Book* book, double tick) {
@@ -82,7 +82,8 @@ void SessionDump::NoteOptionSpreads(const SlotBooks& books, std::uint64_t now) {
     });
 }
 
-void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows) {
+void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows,
+                            const VolMisprice& strategy) {
     auto& out = slots_[slot_id].gamma_log;
     if (!out.is_open()) {
         std::filesystem::create_directories(Dir(slot_id));
@@ -93,7 +94,8 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
         out << std::setprecision(17)
             << "time_ns\tinstrument\texpiry\tstrike\tright\tforward\task\tmultiplier\trequested\tactual\tfallback"
                "\tiv\tgamma\ttheta_annual\tgamma_effective\tgamma_exposure\tgamma_efficiency\tgamma_theta_"
-               "ratio\tbase_break_even_rv\n";
+               "ratio\tbase_break_even_rv\tforecast_rv\tholding_seconds\tentry_qty\tgamma_pnl\ttheta_cost"
+               "\toption_cost\texpected_pnl\tbreak_even_rv\tentry_result\n";
     }
     for (const auto& q : rows) {
         const auto& id = q.book->component_id;
@@ -109,7 +111,13 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
             << '\t' << q.iv << '\t' << row.gamma << '\t' << theta << '\t'
             << (g && q.greeks.mode == "effective" ? g->gamma_effective : NAN) << '\t'
             << row.gamma_exposure.value_or(NAN) << '\t' << row.gamma_efficiency.value_or(NAN) << '\t'
-            << row.gamma_score.value_or(NAN) << '\t' << row.break_even_rv.value_or(NAN) << '\n';
+            << row.gamma_score.value_or(NAN) << '\t' << row.break_even_rv.value_or(NAN);
+        const auto decision = strategy.entry_decisions.find(q.book);
+        const auto* d = decision == strategy.entry_decisions.end() ? nullptr : &decision->second;
+        out << '\t' << strategy.fair_vol << '\t' << strategy.entry.holding_seconds << '\t' << strategy.EntryQuantity()
+            << '\t' << (d ? d->pnl.gamma_pnl : NAN) << '\t' << (d ? -d->pnl.theta_pnl : NAN)
+            << '\t' << (d ? d->pnl.round_trip_cost : NAN) << '\t' << (d ? d->pnl.net() : NAN)
+            << '\t' << (d ? d->break_even_rv : NAN) << '\t' << (d ? d->result : "not_evaluated") << '\n';
     }
 }
 void SessionDump::NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy) {
@@ -190,7 +198,7 @@ void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::ui
     if (order.option) {
         fill.option_cost =
             MeasureOptionFill(holding.qty, order.sign, qty, fill.price, order.decision_mid, fill.scale,
-                              cfg_.option_entry_commission, cfg_.option_exit_commission);
+                              cfg_.option_entry_commission, cfg_.OptionExitCommission(fill.instrument));
         slot.cash -= fill.option_cost->commission;
     } else {
         ++slot.hedge_fills;
@@ -535,6 +543,10 @@ void SessionDump::WriteConfig(std::uint32_t slot_id) const {
     out << "tick_size = \"" << cfg_.tick_size << "\"\n";
     out << "\n[strategy]\n";
     out << "mode = \"" << Mode(cfg_) << "\"\n";
+    out << "entry_mode = " << (cfg_.entry_mode == EntryMode::ExpectedPnl ? "\"expected_pnl\"" : "\"iv_gap\"") << "\n";
+    if (cfg_.holding_seconds > 0) {
+        out << std::setprecision(17) << "holding_seconds = " << cfg_.holding_seconds << "\n";
+    }
     out << "edge_in = " << cfg_.edge_in << "\n";
     out << "edge_out = " << cfg_.edge_out << "\n";
     out << "qty = " << cfg_.qty << "\n";
@@ -571,6 +583,7 @@ void SessionDump::WriteConfig(std::uint32_t slot_id) const {
         out << "\n[strategy.dump." << key << "]\n" << overrides << "\n";
     };
     write_overrides("option_multipliers", cfg_.option_multipliers);
+    write_overrides("option_exit_commissions", cfg_.option_exit_commissions);
     write_overrides("option_fx_overrides", cfg_.option_fx_overrides);
     WriteSmileSettings(out, cfg_.smile);
 }
@@ -585,6 +598,10 @@ void SessionDump::WriteModel(std::uint32_t slot_id, const VolMisprice& strategy)
     out << "kalman_level = " << strategy.filter.level << "\n";
     out << "kalman_variance = " << strategy.filter.variance << "\n";
     out << "q = " << strategy.q << "\n";
+    out << "entry_mode = " << (cfg_.entry_mode == EntryMode::ExpectedPnl ? "\"expected_pnl\"" : "\"iv_gap\"") << "\n";
+    if (cfg_.holding_seconds > 0) {
+        out << std::setprecision(17) << "holding_seconds = " << cfg_.holding_seconds << "\n";
+    }
     out << "edge_in = " << strategy.edge_in << "\n";
     out << "edge_out = " << strategy.edge_out << "\n";
     out << "hedge_band = " << strategy.live_hedge_band << "\n";

@@ -28,7 +28,8 @@ public:
     // Last two-sided mid of an instrument that already has a fill. Empty sides keep the previous mid.
     void NoteBooks(std::uint32_t slot_id, const std::vector<Book>& books);
     void NoteOptionSpreads(const SlotBooks&, std::uint64_t now);
-    void NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows);
+    void NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows,
+                   const VolMisprice& strategy);
     void NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy);
     void NoteRisk(const SlotBooks&, std::uint64_t, const VolMisprice&, Position);
     void Finish(const VolMisprice& strategy);

@@ -26,6 +26,7 @@ struct Market {
     Chain chain;
     // Venue clock of this tick. Realized vol samples the futures mid on it.
     std::uint64_t time_ns = 0;
+    bool option_order_pending = false;
 };
 
 class Strategy {
