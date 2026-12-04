@@ -17,6 +17,8 @@ step_ns = 100000000
 impact_lambda = "1e-15"
 
 [strategy]
+# Модель улыбки одной экспирации: spline или svi.
+smile_model = "spline"
 # При нарушении улыбки true разрешает сокращение и закрытие опциона.
 # При false стратегия удерживает опцион и продолжает дельта-хедж фьючерсом.
 allow_reduce_on_invalid_smile = true

@@ -61,7 +61,8 @@
 
 #include "strategy/gamma_scalping/black76.hpp"
 #include "strategy/gamma_scalping/filter.hpp"
-#include "strategy/gamma_scalping/smile_validator.hpp"
+#include "strategy/gamma_scalping/svi.hpp"
+#include <map>
 #include "strategy/strategy.hpp"
 
 #include <array>
@@ -113,6 +114,20 @@ public:
     double edge_out = 0.003;
     int qty = 1;
     int position_limit = 1;
+    bool use_svi = false;
+    SviOptions svi_options;
+    std::uint64_t svi_max_quote_age_ns = 60'000'000'000ULL;
+    struct SviQuoteFilter {
+        VolFilter filter;
+        std::optional<std::uint64_t> bid_time, ask_time;
+        double bid = 0, ask = 0, forward = 0;
+    };
+    struct ExpiryFit {
+        RawSviSmile smile;
+        // Independent scalar Kalman histories by strike and right.
+        std::map<std::pair<double, OptionRight>, SviQuoteFilter> filters;
+    };
+    std::map<int, ExpiryFit> svi_expiries;
     bool allow_reduce_on_invalid_smile = true;
     // Positive in Fixed spread mode: fixed band in futures.
     double hedge_band = 0.2;

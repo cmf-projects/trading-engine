@@ -44,6 +44,12 @@ struct Book {
     std::string component_id;
     std::vector<Level> bids;
     std::vector<Level> asks;
+    std::optional<std::uint64_t> bid_time_ns{};
+    std::optional<std::uint64_t> ask_time_ns{};
+    [[nodiscard]] bool fresh(std::uint64_t now, std::uint64_t age) const {
+        const auto recent = [&](const auto& ts) { return ts && *ts <= now && now - *ts <= age; };
+        return recent(bid_time_ns) && recent(ask_time_ns);
+    }
 };
 
 struct SlotBooks {
@@ -61,7 +67,7 @@ public:
     void Prepare(std::uint32_t slot_id, std::span<const std::string> component_ids);
 
     // Groups the prepared books of this slot. Call once after Prepare.
-    void Bind(std::uint32_t slot_id, std::span<const LegDesc> legs);
+    void Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry = false);
     // Removes one book. The chain is stale until the next Bind.
     bool Drop(std::uint32_t slot_id, const std::string& component_id);
 
@@ -78,6 +84,7 @@ private:
 };
 
 // Prepared books of the slot. Pointers address those shells.
-[[nodiscard]] Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDesc> legs);
+[[nodiscard]] Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDesc> legs,
+                              bool by_option_expiry = false);
 
 }  // namespace te

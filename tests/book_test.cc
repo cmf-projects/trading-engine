@@ -127,6 +127,28 @@ void TestPrepareKeepsBookAddress() {
     CHECK(books.Find(1, "FUT") != nullptr);
 }
 
+void TestTouchAge() {
+    te::Books books;
+    transport::BusTick tick;
+    tick.pop_ts_ns = 100;
+    tick.slots.push_back(
+        {.slot_id = 1, .n_books = 1, .books = {Keyframe("F", {Lvl(9, 1)}, {Lvl(11, 1)})}, .trades = {}});
+    books.Apply(tick);
+    const auto* book = books.Find(1, "F");
+    CHECK(book && book->fresh(105, 5) && !book->fresh(99, 5));
+    tick.pop_ts_ns = 110;
+    tick.slots[0].books[0] = Diff("F", {Lvl(8, 5)}, {Lvl(11, 2)});
+    books.Apply(tick);
+    CHECK(book->bid_time_ns == 100 && book->ask_time_ns == 110 && !book->fresh(110, 5));
+    tick.pop_ts_ns = 112;
+    tick.slots[0].books[0] = Diff("F", {Lvl(9, 2)}, {});
+    books.Apply(tick);
+    CHECK(book->fresh(112, 5));
+    tick.slots[0].books[0] = Diff("F", {}, {Lvl(11, 0)});
+    books.Apply(tick);
+    CHECK(!book->fresh(112, 5));
+}
+
 void TestIgnoresStoragePastLivePrefix() {
     transport::BusTick tick;
     tick.n_books = 0;
@@ -147,6 +169,7 @@ int main() {
     TestSlotDiffDoesNotLeak();
     TestPrepareKeepsBookAddress();
     TestIgnoresStoragePastLivePrefix();
+    TestTouchAge();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

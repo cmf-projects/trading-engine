@@ -16,6 +16,8 @@ step_ns = 100000000
 impact_lambda = "1e-15"
 
 [strategy]
+# Модель улыбки одной экспирации: spline или svi.
+smile_model = "spline"
 mode = "train"
 edge_in = 0.01
 edge_out = 0.003

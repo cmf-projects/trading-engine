@@ -60,29 +60,6 @@ void LogBooks(std::uint64_t pop_ts, const Books& books, int trades) {
     }
 }
 
-[[nodiscard]] int DaysFromCivil(int year, unsigned month, unsigned day) {
-    year -= month <= 2;
-    const int era = (year >= 0 ? year : year - 399) / 400;
-    const unsigned yoe = static_cast<unsigned>(year - era * 400);
-    const unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
-    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + static_cast<int>(doe) - 719468;
-}
-
-[[nodiscard]] double YearFraction(int yyyymmdd, std::uint64_t now_ns) {
-    if (yyyymmdd <= 0) {
-        return 0;
-    }
-    const int year = yyyymmdd / 10000;
-    const unsigned month = static_cast<unsigned>((yyyymmdd / 100) % 100);
-    const unsigned day = static_cast<unsigned>(yyyymmdd % 100);
-    if (month < 1 || month > 12 || day < 1 || day > 31) {
-        return 0;
-    }
-    const double expiry_ns = static_cast<double>(DaysFromCivil(year, month, day)) * 86400.0 * 1e9;
-    return (expiry_ns - static_cast<double>(now_ns)) / (365.0 * 86400.0 * 1e9);
-}
-
 void Arm(VolMisprice& strategy, const Chain& chain) {
     if (strategy.expiry_date != 0) {
         return;
@@ -290,7 +267,7 @@ void ApplyOwnFills(const transport::BusTick& tick, std::unordered_map<std::uint6
 
 void BindLegs(Books& books, VolMisprice& strategy, std::span<const LegDesc> legs) {
     for (const SlotBooks& slot : books.slots()) {
-        books.Bind(slot.slot_id, legs);
+        books.Bind(slot.slot_id, legs, strategy.use_svi);
     }
     if (strategy.expiry_date != 0) {
         return;
@@ -305,7 +282,7 @@ void BindLegs(Books& books, VolMisprice& strategy, std::span<const LegDesc> legs
 
 void CollectOrders(VolMisprice& strategy, const Books& books, const Position& filled,
                    const std::unordered_map<std::uint64_t, LiveOrder>& live, std::uint64_t time_ns,
-                   std::vector<TouchOrder>& intentions) {
+                   std::vector<TouchOrder>& intentions, SessionDump& dump) {
     intentions.clear();
     Position held = SeenPosition(filled, live);
     for (const SlotBooks& slot : books.slots()) {
@@ -318,6 +295,9 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
         const double strike_before = strategy.strike;
         const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, held);
+        if (strategy.use_svi) {
+            dump.NoteSvi(slot.slot_id, time_ns, strategy);
+        }
         if (strategy.strike > 0.0 &&
             (strategy.strike != strike_before || strategy.right != right_before)) {
             LOG_INFO("strategy strike={} expiry={} right={}", strategy.strike, strategy.expiry_date,
@@ -380,7 +360,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
     const auto t2 = std::chrono::steady_clock::now();
     const auto t3 = t2;
 #endif
-    CollectOrders(strategy, result.books, filled, live, tick.pop_ts_ns, intentions);
+    CollectOrders(strategy, result.books, filled, live, tick.pop_ts_ns, intentions, dump);
 #if CMF_HOT_LOG
     const auto t4 = std::chrono::steady_clock::now();
 #endif
@@ -513,6 +493,12 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
 
     VolMisprice strategy;
     strategy.Reset();
+    strategy.use_svi = cfg.smile_model == "svi";
+    strategy.svi_options.grid_points = cfg.svi_grid_points;
+    strategy.svi_options.epsilon = cfg.svi_epsilon;
+    strategy.svi_options.variance_floor = cfg.svi_variance_floor;
+    strategy.svi_options.max_iv_error = cfg.svi_max_iv_error;
+    strategy.svi_max_quote_age_ns = cfg.svi_max_quote_age_ns;
     strategy.edge_in = cfg.edge_in;
     strategy.edge_out = cfg.edge_out;
     strategy.qty = cfg.qty;

@@ -9,6 +9,7 @@
 #include "transport/bus_messages.hpp"
 
 #include <cstdint>
+#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,6 +25,7 @@ public:
                   int sign, std::uint64_t qty, transport::BusPrice price);
     // Last two-sided mid of an instrument that already has a fill. Empty sides keep the previous mid.
     void NoteBooks(std::uint32_t slot_id, const std::vector<Book>& books);
+    void NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy);
     void Finish(const VolMisprice& strategy);
 
 private:
@@ -41,6 +43,7 @@ private:
         double price = 0;
     };
     struct Slot {
+        std::ofstream svi_log;
         std::vector<Fill> fills;
         std::unordered_set<std::string> traded;
         std::unordered_map<std::string, double> marks;

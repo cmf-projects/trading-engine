@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <numeric>
 
 namespace te {
 namespace {
@@ -319,6 +320,7 @@ double VolMisprice::EstimateHedgeCostTicks(double current_ticks, const std::stri
 }
 
 void VolMisprice::Reset() {
+    svi_expiries.clear();
     spread_history_ = {};
     spread_component_.clear();
     spread_minute_.reset();
@@ -449,17 +451,100 @@ void Hedge(VolMisprice& strategy, Target& target, Position position, double forw
 }
 
 // False when this touch has no usable mid vol. Updates `slot` when it does.
-bool Observe(VolMisprice& strategy, VolFilter& slot, OptionRight side, double strike_k, const Touch& option,
-             double forward) {
+bool Observe(VolFilter& slot, OptionRight side, double strike_k, const Touch& option, double forward,
+             double expiry, double discount, bool initialize_from_mid = false) {
     const double mid = 0.5 * (option.bid + option.ask);
-    const auto iv_bid = ImpliedVol(side, forward, strike_k, strategy.expiry, option.bid, strategy.discount);
-    const auto iv_ask = ImpliedVol(side, forward, strike_k, strategy.expiry, option.ask, strategy.discount);
-    const auto iv_mid = ImpliedVol(side, forward, strike_k, strategy.expiry, mid, strategy.discount);
+    const auto iv_bid = ImpliedVol(side, forward, strike_k, expiry, option.bid, discount);
+    const auto iv_ask = ImpliedVol(side, forward, strike_k, expiry, option.ask, discount);
+    const auto iv_mid = ImpliedVol(side, forward, strike_k, expiry, mid, discount);
     if (!iv_bid || !iv_ask || !iv_mid || !(*iv_ask >= *iv_bid)) {
         return false;
     }
+    if (initialize_from_mid && !(slot.level > 0.0)) {
+        slot.level = *iv_mid;
+    }
     return UpdateVol(slot, *iv_mid, *iv_ask - *iv_bid);
 }
+
+namespace {
+struct SviNodes {
+    std::vector<double> strikes, iv, variances;
+    void Add(double strike, double forward, std::optional<VolFilter> call, std::optional<VolFilter> put) {
+        // A single IV per strike. Prefer the OTM quote, then the other fresh side.
+        const auto& preferred = strike < forward ? put : call;
+        const auto& other = strike < forward ? call : put;
+        const auto& chosen = preferred ? preferred : other;
+        if (!chosen) {
+            return;
+        }
+        strikes.push_back(strike);
+        iv.push_back(chosen->level);
+        variances.push_back(chosen->variance);
+    }
+    void Fit(VolMisprice& strategy, int date, double forward, double t, double option_tick,
+             const SmileGridReport* raw = nullptr) const {
+        auto& smile = strategy.svi_expiries[date].smile;
+        smile.options = strategy.svi_options;
+        smile.discount = strategy.discount;
+        const SmileFit data{forward, t, strikes, iv, {}, variances};
+        smile.fit(data, raw ? *raw : ValidateSmileNodes(data, strategy.discount), option_tick);
+    }
+};
+
+// A still-fresh book is usable for the fit, but an unchanged measurement
+// cannot further reduce the Kalman uncertainty. A changed forward reprices IV.
+const VolFilter* SviQuote(VolMisprice::ExpiryFit& slice, OptionRight side, double strike, const Book& book,
+                          const Touch& touch, double forward, double t, double discount, double prior) {
+    auto& sample = slice.filters[{strike, side}];
+    if (sample.forward != forward || sample.bid_time != book.bid_time_ns || sample.ask_time != book.ask_time_ns ||
+        sample.bid != touch.bid || sample.ask != touch.ask) {
+        if (sample.filter.level == 0) {
+            sample.filter.level = prior;
+        }
+        if (!Observe(sample.filter, side, strike, touch, forward, t, discount, true)) {
+            return nullptr;
+        }
+        sample.bid_time = book.bid_time_ns;
+        sample.ask_time = book.ask_time_ns;
+        sample.bid = touch.bid;
+        sample.ask = touch.ask;
+        sample.forward = forward;
+    }
+    return &sample.filter;
+}
+
+void FitOtherExpiry(VolMisprice& strategy, const ExpiryNode& node, std::uint64_t now, double t) {
+    SviNodes nodes;
+    const auto future = Best(node.future, node.future_tick);
+    const double forward = future ? std::midpoint(future->bid, future->ask) : 0;
+    auto& state = strategy.svi_expiries[node.expiry];
+    double option_tick = std::numeric_limits<double>::infinity();
+    if (future && node.future->fresh(now, strategy.svi_max_quote_age_ns) && Pos(t)) {
+        for (const StrikeNode& row : node.strikes) {
+            const auto observe = [&](OptionRight side, const Book* book, double tick) -> std::optional<VolFilter> {
+                if (!book || !book->fresh(now, strategy.svi_max_quote_age_ns)) {
+                    return {};
+                }
+                const auto quote = Best(book, tick);
+                if (!quote) {
+                    return {};
+                }
+                const auto* slot = SviQuote(state, side, row.strike, *book, *quote, forward, t, strategy.discount,
+                                            strategy.fair_vol);
+                if (!slot) {
+                    return {};
+                }
+                option_tick = std::min(option_tick, tick);
+                return *slot;
+            };
+            const auto call = observe(OptionRight::Call, row.call, row.call_tick);
+            const auto put = observe(OptionRight::Put, row.put, row.put_tick);
+            nodes.Add(row.strike, forward, call, put);
+        }
+    }
+    nodes.Fit(strategy, node.expiry, forward, t, option_tick);
+}
+} // namespace
 
 Target VolMisprice::OnTick(const Market& market, Position position) {
     quoted_ = false;
@@ -481,6 +566,19 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         Clear(strike_vols, obs_r, obs_q, state_x, state_p, state_strikes_, kalman_col_, kalman_gain_);
         obs_l = 0;
     }
+    if (use_svi) {
+        std::erase_if(svi_expiries, [&](const auto& entry) {
+            return !std::ranges::any_of(market.chain.expiries,
+                                        [&](const auto& e) { return e.expiry == entry.first; });
+        });
+        for (const auto& other : market.chain.expiries) {
+            if (&other == node && future && fair_vol > 0) {
+                continue;
+            }
+            const double t = &other == node ? expiry : YearFraction(other.expiry, market.time_ns);
+            FitOtherExpiry(*this, other, market.time_ns, t);
+        }
+    }
     if (!future || !(fair_vol > 0.0) || node == nullptr) {
         return target;
     }
@@ -500,24 +598,43 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     double best_gap = 0;
     double best_strike = 0;
     OptionRight best_right = OptionRight::Call;
+    SviNodes svi_nodes;
+    auto* slice = use_svi ? &svi_expiries[node->expiry] : nullptr;
+    const bool fresh_forward = !use_svi || node->future->fresh(market.time_ns, svi_max_quote_age_ns);
     const auto consider = [&](OptionRight side, const Book* book, double tick,
-                              double strike_k) -> std::optional<double> {
+                              double strike_k) -> std::optional<VolFilter> {
         const std::optional<Touch> option = Best(book, tick);
         if (!option) {
             return std::nullopt;
         }
         const bool current = strike > 0.0 && side == right && SameStrike(strike, strike_k);
-        VolFilter* slot = current ? &filter : &FindSide(strike_k, side).filter;
-        if (!Observe(*this, *slot, side, strike_k, *option, forward)) {
+        const bool fresh = !use_svi || (fresh_forward && book->fresh(market.time_ns, svi_max_quote_age_ns));
+        if (!fresh) {
             return std::nullopt;
         }
+        const VolFilter* slot;
+        if (slice) {
+            slot = SviQuote(*slice, side, strike_k, *book, *option, forward, expiry, discount, fair_vol);
+            if (!slot) {
+                return std::nullopt;
+            }
+        } else {
+            auto& signal = current ? filter : FindSide(strike_k, side).filter;
+            if (!Observe(signal, side, strike_k, *option, forward, expiry, discount)) {
+                return std::nullopt;
+            }
+            slot = &signal;
+        }
         if (current) {
+            if (slice) {
+                filter = *slot;
+            }
             touched_current = true;
         }
         option_tick = std::min(option_tick, tick);
         const double gap = slot->level - fair_vol;
         if (managing || std::abs(gap) < edge_in) {
-            return slot->level;
+            return *slot;
         }
         const bool closer_strike = any && std::abs(std::abs(gap) - std::abs(best_gap)) <= 1e-15 &&
                                    (strike_k < best_strike ||
@@ -529,27 +646,43 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             best_strike = strike_k;
             best_right = side;
         }
-        return slot->level;
+        return *slot;
     };
     for (const StrikeNode& level : node->strikes) {
         const auto call = consider(OptionRight::Call, level.call, level.call_tick, level.strike);
         const auto put = consider(OptionRight::Put, level.put, level.put_tick, level.strike);
         if (call || put) {
             strikes.push_back(level.strike);
-            call_iv.push_back(call ? *call : *put);
-            put_iv.push_back(put ? *put : *call);
+            call_iv.push_back((call ? *call : *put).level);
+            put_iv.push_back((put ? *put : *call).level);
+            if (use_svi) {
+                svi_nodes.Add(level.strike, forward, call, put);
+            }
         }
     }
-    if (strikes.empty()) {
+    if (strikes.empty() && !use_svi) {
         return target;
     }
     const auto validate = [&](const std::vector<double>& iv) {
-        return ValidateSmile({.forward = forward, .expiry = expiry, .strikes = strikes, .iv = iv,
-                              .covariance = {}}, discount);
+        const SmileFit data{forward, expiry, strikes, iv, {}};
+        if (!use_svi) {
+            return ValidateSmile(data, discount);
+        }
+        SmileValidation report;
+        report.nodes = ValidateSmileNodes(data, discount);
+        return report;
     };
     SmileValidation validation = validate(call_iv);
     if (put_iv != call_iv) {
         validation.Merge(validate(put_iv));
+    }
+    if (use_svi) {
+        svi_nodes.Fit(*this, node->expiry, forward, expiry, option_tick, &validation.nodes);
+        auto& d = svi_expiries.at(node->expiry).smile.diagnostics;
+        validation.spline = d.prices;
+        if (!d.valid()) {
+            ++validation.spline.invalid;
+        }
     }
     validation_totals.Merge(validation);
     const bool restricted = validation.BlocksEntry(option_tick);
@@ -558,14 +691,23 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     }
 
     if (any && !(strike > 0.0 && best_right == right && SameStrike(strike, best_strike))) {
-        if (strike > 0.0) {
-            FindSide(strike, right).filter = filter;
+        if (slice) {
+            filter = slice->filters.at({best_strike, best_right}).filter;
+        } else {
+            if (strike > 0.0) {
+                FindSide(strike, right).filter = filter;
+            }
+            filter = FindSide(best_strike, best_right).filter;
         }
-        filter = FindSide(best_strike, best_right).filter;
         strike = best_strike;
         right = best_right;
     }
     if (!any && !touched_current) {
+        // With a missing/stale option touch leave its target alone. The held
+        // contract can still be delta-hedged against a fresh futures book.
+        if (use_svi && (managing || position.future != 0) && fresh_forward) {
+            Hedge(*this, target, position, forward, node->future_tick, cost_ticks);
+        }
         return target;
     }
     quoted_ = true;

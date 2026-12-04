@@ -77,6 +77,7 @@ add_library(te_strategy
   src/strategy/gamma_scalping/black76.cc
   src/strategy/gamma_scalping/filter.cc
   src/strategy/gamma_scalping/vol_misprice.cc
+  src/strategy/gamma_scalping/svi.cc
   src/strategy/gamma_scalping/smile.cc
   src/strategy/gamma_scalping/smile_validator.cc
   src/strategy/gamma_scalping/gamma_score.cc
@@ -257,6 +258,14 @@ add_executable(smile_test tests/smile_test.cc)
 target_link_libraries(smile_test PRIVATE te_strategy)
 target_compile_options(smile_test PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(svi_test tests/svi_test.cc)
+target_link_libraries(svi_test PRIVATE te_strategy)
+target_compile_options(svi_test PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(svi_bench tests/svi_bench.cc)
+target_link_libraries(svi_bench PRIVATE te_strategy)
+target_compile_options(svi_bench PRIVATE -Wall -Wextra -Wpedantic)
+
 add_executable(smile_bench tests/smile_bench.cc)
 target_link_libraries(smile_bench PRIVATE te_strategy)
 target_compile_options(smile_bench PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
@@ -282,6 +291,7 @@ add_test(NAME chain COMMAND chain_test)
 add_test(NAME orders COMMAND orders_test)
 add_test(NAME vol_misprice COMMAND vol_misprice_test)
 add_test(NAME smile COMMAND smile_test)
+add_test(NAME svi COMMAND svi_test)
 add_test(NAME effective_greeks COMMAND effective_greeks_test)
 add_test(NAME gamma_score COMMAND gamma_score_test)
 add_test(NAME hedge_cost COMMAND hedge_cost_test)

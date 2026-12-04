@@ -191,7 +191,7 @@ std::optional<LegDesc> DescribeEncoded(std::string_view component_id, double tic
     return desc;
 }
 
-Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDesc> legs) {
+Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry) {
     std::vector<Leg> ready;
     ready.reserve(legs.size());
     for (const LegDesc& desc : legs) {
@@ -207,7 +207,7 @@ Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDe
             .strike = desc.strike,
         });
     }
-    return BuildChain(ready);
+    return BuildChain(ready, by_option_expiry);
 }
 
 [[nodiscard]] int CalendarDays(int yyyymmdd) {
@@ -225,6 +225,12 @@ Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDe
     const unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
     const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return era * 146097 + static_cast<int>(doe) - 719468;
+}
+
+double YearFraction(int yyyymmdd, std::uint64_t now_ns) {
+    const int days = CalendarDays(yyyymmdd);
+    constexpr double day_ns = 86400.0 * 1e9;
+    return days > 0 ? (days * day_ns - static_cast<double>(now_ns)) / (365.0 * day_ns) : 0.0;
 }
 
 namespace {
@@ -336,14 +342,37 @@ void AttachNearbyOptions(Chain& chain) {
 
 }  // namespace
 
-Chain BuildChain(std::span<const Leg> legs) {
+Chain BuildChain(std::span<const Leg> legs, bool by_option_expiry) {
     Chain chain;
     chain.expiries.reserve(legs.size());
     for (const Leg& leg : legs) {
         PlaceLeg(chain, leg);
     }
     SortChain(chain);
-    AttachNearbyOptions(chain);
+    if (by_option_expiry) {
+        // Keep actual option maturities separate, including two maturities
+        // sharing one future. Only original futures are eligible for pairing.
+        for (auto& node : chain.expiries) {
+            if (node.future || node.strikes.empty()) {
+                continue;
+            }
+            int nearest = 4;
+            for (const Leg& leg : legs) {
+                if (leg.kind != LegKind::Future || !leg.book) {
+                    continue;
+                }
+                const int days = std::abs(CalendarDays(leg.expiry) - CalendarDays(node.expiry));
+                if (days < nearest) {
+                    nearest = days;
+                    node.future = leg.book;
+                    node.future_tick = leg.tick;
+                }
+            }
+        }
+        std::erase_if(chain.expiries, [](const ExpiryNode& node) { return node.strikes.empty(); });
+    } else {
+        AttachNearbyOptions(chain);
+    }
     return chain;
 }
 

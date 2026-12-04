@@ -82,10 +82,20 @@ void ApplySide(std::vector<Level>& levels, const std::vector<transport::BusBookL
     SortSide(levels, higher_first);
 }
 
-void ApplyUpdate(Book& book, const transport::BusBookUpdate& update) {
+void ApplyUpdate(Book& book, const transport::BusBookUpdate& update, std::uint64_t now) {
     const bool replace = update.kind != transport::BusBookPatchKind::Diff;
-    ApplySide(book.bids, update.bids, replace, true);
-    ApplySide(book.asks, update.asks, replace, false);
+    const auto update_side = [&](auto& levels, const auto& patch, auto& time, bool bid) {
+        const auto old = levels.empty() ? std::nullopt : std::optional(levels.front().price);
+        ApplySide(levels, patch, replace, bid);
+        if (levels.empty()) {
+            time.reset();
+        } else if (replace || !old || *old != levels.front().price ||
+                   std::ranges::any_of(patch, [&](const auto& row) { return row.price == *old; })) {
+            time = now;
+        }
+    };
+    update_side(book.bids, update.bids, book.bid_time_ns, true);
+    update_side(book.asks, update.asks, book.ask_time_ns, false);
 }
 
 SlotBooks& EnsureSlot(std::vector<SlotBooks>& slots, std::uint32_t slot_id) {
@@ -119,7 +129,7 @@ void Books::Apply(const transport::BusTick& tick) {
                 if (book == nullptr) {
                     continue;
                 }
-                ApplyUpdate(*book, update);
+                ApplyUpdate(*book, update, tick.pop_ts_ns);
             }
         }
         const std::uint32_t n_books =
@@ -133,7 +143,7 @@ void Books::Apply(const transport::BusTick& tick) {
             if (book == nullptr) {
                 continue;
             }
-            ApplyUpdate(*book, update);
+            ApplyUpdate(*book, update, tick.pop_ts_ns);
         }
     }
 }
@@ -166,10 +176,10 @@ bool Books::Drop(std::uint32_t slot_id, const std::string& component_id) {
     return false;
 }
 
-void Books::Bind(std::uint32_t slot_id, std::span<const LegDesc> legs) {
+void Books::Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry) {
     for (SlotBooks& slot : slots_) {
         if (slot.slot_id == slot_id) {
-            slot.chain = BindChain(*this, slot_id, legs);
+            slot.chain = BindChain(*this, slot_id, legs, by_option_expiry);
             return;
         }
     }

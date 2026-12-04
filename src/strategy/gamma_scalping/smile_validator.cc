@@ -74,27 +74,35 @@ SmileGridReport ValidateCallPrices(std::span<const CallPrice> calls, double forw
     return report;
 }
 
+namespace {
+CallPrice Reprice(double strike, double iv, const SmileFit& data, double discount) {
+    if (!Pos(strike, iv)) {
+        return {strike, std::numeric_limits<double>::quiet_NaN()};
+    }
+    const Black76 spec{
+        .forward = data.forward, .strike = strike, .vol = iv, .expiry = data.expiry, .discount = discount};
+    return {strike, PriceGreeks(OptionRight::Call, spec).price};
+}
+} // namespace
+
+SmileGridReport ValidateSmileNodes(const SmileFit& data, double discount) {
+    if (data.strikes.size() != data.iv.size() || !Pos(data.forward, data.expiry, discount)) {
+        SmileGridReport invalid;
+        ++invalid.invalid;
+        return invalid;
+    }
+    std::vector<CallPrice> prices;
+    prices.reserve(data.strikes.size());
+    for (std::size_t i = 0; i < data.strikes.size(); ++i) {
+        prices.push_back(Reprice(data.strikes[i], data.iv[i], data, discount));
+    }
+    return ValidateCallPrices(prices, data.forward, discount);
+}
+
 SmileValidation ValidateSmile(const SmileFit& filtered, double discount) {
     SmileValidation report;
     const auto strikes = filtered.strikes;
-    if (strikes.empty() || strikes.size() != filtered.iv.size() || !Pos(filtered.forward, filtered.expiry, discount)) {
-        ++report.nodes.invalid;
-        return report;
-    }
-    const auto call = [&](double k, double iv) -> CallPrice {
-        if (!Pos(k, iv)) {
-            return {k, std::numeric_limits<double>::quiet_NaN()};
-        }
-        const Black76 spec{.forward = filtered.forward, .strike = k, .vol = iv,
-                           .expiry = filtered.expiry, .discount = discount};
-        return {k, PriceGreeks(OptionRight::Call, spec).price};
-    };
-    std::vector<CallPrice> prices;
-    prices.reserve(strikes.size());
-    for (std::size_t i = 0; i < strikes.size(); ++i) {
-        prices.push_back(call(strikes[i], filtered.iv[i]));
-    }
-    report.nodes = ValidateCallPrices(prices, filtered.forward, discount);
+    report.nodes = ValidateSmileNodes(filtered, discount);
     if (strikes.size() == 1 || report.nodes.invalid) {
         return report;
     }
@@ -104,12 +112,12 @@ SmileValidation ValidateSmile(const SmileFit& filtered, double discount) {
         ++report.spline.invalid;
         return report;
     }
-    prices.clear();
+    std::vector<CallPrice> prices;
     constexpr int subdivisions = 4;
     prices.reserve(1 + subdivisions * (strikes.size() - 1));
     const auto sample = [&](double k) {
         const auto iv = smile.iv(std::log(k / filtered.forward));
-        prices.push_back(call(k, iv.value_or(0.0)));
+        prices.push_back(Reprice(k, iv.value_or(0.0), filtered, discount));
     };
     sample(strikes.front());
     for (std::size_t i = 1; i < strikes.size(); ++i) {

@@ -45,6 +45,8 @@ struct CallPrice {
 [[nodiscard]] SmileGridReport ValidateCallPrices(std::span<const CallPrice> calls, double forward,
                                                  double discount);
 
+[[nodiscard]] SmileGridReport ValidateSmileNodes(const SmileFit& data, double discount);
+
 // Reprice filtered IVs, then independently reprice the natural spline at its
 // knots and at the three interior quarter points of every strike interval.
 [[nodiscard]] SmileValidation ValidateSmile(const SmileFit& filtered, double discount);

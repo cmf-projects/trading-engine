@@ -1,9 +1,8 @@
 #pragma once
 
 // Volatility smile in log-moneyness k = ln(K/F) and total variance w = iv^2 * T.
-// Vol is absolute (0.20 is 20%). CubicSplineSmile is the current fit. A later
-// SVI model can replace it without changing callers. P is accepted and ignored
-// by the spline; a weighted SVI fit may use it later.
+// Vol is absolute (0.20 is 20%). CubicSplineSmile interpolates knots; RawSviSmile uses
+// Kalman marginal variances to weight a constrained total-variance fit.
 
 #include "strategy/gamma_scalping/black76.hpp"
 
@@ -23,6 +22,8 @@ struct SmileFit {
     std::span<const double> iv;
     // Row-major Kalman covariance, N*N. Empty if the caller has none.
     std::span<const double> covariance;
+    // Compact alternative to the covariance matrix for independent scalar filters.
+    std::span<const double> iv_variances{};
 };
 
 class VolSmile {

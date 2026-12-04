@@ -8,6 +8,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <iomanip>
 
 namespace te {
@@ -24,6 +25,37 @@ SessionDump::SessionDump(const Config& cfg, double tick_size) : cfg_(cfg), tick_
 std::string SessionDump::Dir(std::uint32_t slot_id) const {
     const std::string root = cfg_.dump_dir.empty() ? "dump" : cfg_.dump_dir;
     return root + "/" + cfg_.population_id + "/" + std::to_string(slot_id);
+}
+
+void SessionDump::NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy) {
+    auto& out = slots_[slot_id].svi_log;
+    if (!out.is_open()) {
+        const auto dir = Dir(slot_id);
+        std::filesystem::create_directories(dir);
+        out.open(dir + "/svi_fits.tsv");
+        if (!out) {
+            throw std::runtime_error("cannot open SVI diagnostics in " + dir);
+        }
+        out << std::setprecision(17)
+            << "time_ns\texpiry\tstatus\toptimizer\twarm_start\titerations\tobservations\tfit_us"
+               "\ta\tb\trho\tm\ts\trmse_iv\trmse_w\tmax_iv_error\tmax_w_error"
+               "\tmin_g\tmin_k\tg_violations\tcall_violations\tnode_violations\n";
+    }
+    for (const auto& [date, slice] : strategy.svi_expiries) {
+        const auto& d = slice.smile.diagnostics;
+        out << now << '\t' << date << '\t' << d.reason << '\t' << d.optimizer << '\t' << d.warm_start << '\t'
+            << d.iterations << '\t' << d.observations << '\t' << d.fit_us;
+        if (d.candidate) {
+            const auto& p = *d.candidate;
+            out << '\t' << p.a << '\t' << p.b << '\t' << p.rho << '\t' << p.m << '\t' << p.s;
+        } else {
+            out << "\tnan\tnan\tnan\tnan\tnan";
+        }
+        out << '\t' << d.rmse_iv << '\t' << d.rmse_w << '\t' << d.max_iv_error << '\t' << d.max_w_error << '\t'
+            << d.density.min_g << '\t' << d.density.min_k << '\t' << d.density.violations << '\t'
+            << d.prices.bounds.count + d.prices.vertical.count + d.prices.butterfly.count + d.prices.invalid
+            << '\t' << d.node_violations << '\n';
+    }
 }
 
 void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::uint64_t order_id, std::string instrument,
@@ -268,7 +300,7 @@ void SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot, const Vo
         write_rule("butterfly", report.butterfly);
     };
     write_grid("nodes", strategy.validation_totals.nodes);
-    write_grid("spline", strategy.validation_totals.spline);
+    write_grid(strategy.use_svi ? "svi" : "spline", strategy.validation_totals.spline);
     if (slot.fills.size() >= 2 && span_s > 0.0) {
         out << "mean_gap_s " << span_s / static_cast<double>(slot.fills.size() - 1) << "\n";
         out << "fills_per_s " << static_cast<double>(slot.fills.size()) / span_s << "\n";
@@ -295,6 +327,12 @@ void SessionDump::WriteConfig(std::uint32_t slot_id) const {
     out << "edge_out = " << cfg_.edge_out << "\n";
     out << "qty = " << cfg_.qty << "\n";
     out << "position_limit = " << cfg_.position_limit << "\n";
+    out << "smile_model = \"" << cfg_.smile_model << "\"\n";
+    out << "svi_variance_floor = " << cfg_.svi_variance_floor << "\n";
+    out << "svi_epsilon = " << cfg_.svi_epsilon << "\n";
+    out << "svi_grid_points = " << cfg_.svi_grid_points << "\n";
+    out << "svi_max_iv_error = " << cfg_.svi_max_iv_error << "\n";
+    out << "svi_max_quote_age_ns = " << cfg_.svi_max_quote_age_ns << "\n";
     out << "allow_reduce_on_invalid_smile = " << std::boolalpha << cfg_.allow_reduce_on_invalid_smile << "\n";
     out << "hedge_band = " << cfg_.hedge_band << "\n";
     out << "hedge_spread_mode = \"" << cfg_.hedge_spread_mode << "\"\n";

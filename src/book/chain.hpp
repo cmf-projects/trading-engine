@@ -9,6 +9,7 @@
 
 #include "transport/bus_messages.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -76,8 +77,9 @@ struct ChainQuote {
 
 // Days since 1970-01-01. Zero when the date is not a real YYYYMMDD.
 [[nodiscard]] int CalendarDays(int yyyymmdd);
+[[nodiscard]] double YearFraction(int yyyymmdd, std::uint64_t now_ns);
 
-[[nodiscard]] Chain BuildChain(std::span<const Leg> legs);
+[[nodiscard]] Chain BuildChain(std::span<const Leg> legs, bool by_option_expiry = false);
 
 // expiry 0 selects the chain only when it contains one expiry.
 // The future is returned even when that strike has no book on this side.

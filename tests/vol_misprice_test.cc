@@ -873,6 +873,74 @@ void TestPutSmileRestrictsEntries() {
     CHECK(strategy.OnTick(market, {.option = -1}).option == 0);
 }
 
+void TestSviStream() {
+    auto strategy = MakeStrategy();
+    strategy.use_svi = true;
+    strategy.svi_max_quote_age_ns = 100;
+    strategy.expiry_date = 20260612;
+    strategy.fair_vol = 0.16;
+    te::Market market;
+    market.time_ns = static_cast<std::uint64_t>(te::CalendarDays(20260309)) * 86400'000'000'000ULL;
+    auto stamp = [&](te::Book& b) { b.bid_time_ns = b.ask_time_ns = market.time_ns; };
+    auto future = MakeBook(100, 100);
+    stamp(future);
+    std::array<te::Book, 18> calls;
+    std::vector<te::Leg> legs = {{&future, kTick, te::LegKind::Future, 20260615, 0}};
+    for (int maturity = 0; maturity < 2; ++maturity) {
+        const int date = maturity == 0 ? 20260612 : 20260615;
+        const double t = (te::CalendarDays(date) - te::CalendarDays(20260309)) / 365.0;
+        if (maturity == 0) {
+            strategy.expiry = t;
+        }
+        te::RawSvi shape{0.007 + 0.01 * maturity, 0.015, -0.3, 0.02, 0.14};
+        for (int j = 0; j < 9; ++j) {
+            const double k = -0.16 + 0.04 * j, strike = 100 * std::exp(k);
+            const double px =
+                te::PriceGreeks(te::OptionRight::Call, {100, strike, shape.impliedVolatility(k, t), t, 1}).price;
+            auto& book = calls[maturity * 9 + j];
+            book = MakeBook(px, px);
+            stamp(book);
+            legs.push_back({&book, kTick, te::LegKind::Call, date, strike});
+        }
+    }
+    market.chain = te::BuildChain(legs, true);
+    CHECK(market.chain.expiries.size() == 2);
+    CHECK(strategy.OnTick(market, {}).option == -1);
+    const auto& first = strategy.svi_expiries.at(20260612).smile;
+    const auto& second = strategy.svi_expiries.at(20260615).smile;
+    CHECK(first.iv(0) && second.iv(0) && *second.iv(0) - *first.iv(0) > 0.05);
+    ++market.time_ns;
+    (void)strategy.OnTick(market, {});
+    CHECK(first.diagnostics.warm_start && second.diagnostics.warm_start);
+
+    strategy.svi_options.max_iterations = 0;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    CHECK(first.diagnostics.reason == "optimizer_failed" && !first.iv(0));
+    auto exit = strategy.OnTick(market, {.option = 2, .future = 4});
+    CHECK(exit.option == 0 && exit.future < 0);
+    strategy.svi_options.max_iterations = 120;
+    CHECK(strategy.OnTick(market, {}).option == -1 && first.iv(0));
+
+    market.time_ns += 200;
+    stamp(future);
+    for (int j = 0; j < 4; ++j) {
+        stamp(calls[j]);
+    }
+    for (int j = 9; j < 18; ++j) {
+        stamp(calls[j]);
+    }
+    calls[0].asks.clear();
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    CHECK(first.diagnostics.observations == 3 && first.diagnostics.reason == "insufficient_observations");
+    CHECK(!first.iv(0) && second.iv(0));
+    for (int j = 1; j < 9; ++j) {
+        stamp(calls[j]);
+    }
+    CHECK(strategy.OnTick(market, {}).option == -1 && first.diagnostics.observations == 8);
+    future.bid_time_ns.reset();
+    CHECK(strategy.OnTick(market, {}).option == 0 && !first.iv(0) && !second.iv(0));
+}
+
 void TestMissingBookKeepsPosition() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
@@ -914,6 +982,7 @@ int main() {
     TestSmileRestrictsNewExposure(true);
     TestSmileRestrictsNewExposure(false);
     TestPutSmileRestrictsEntries();
+    TestSviStream();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;
