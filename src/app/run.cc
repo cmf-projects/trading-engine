@@ -332,6 +332,9 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         market.option_order_pending = std::ranges::any_of(orders.live, [](const auto& item) {
             return item.second.option && item.second.leaves > 0;
         });
+        market.option_sell_pending = std::ranges::any_of(orders.live, [](const auto& item) {
+            return item.second.option && item.second.sign < 0 && item.second.leaves > 0;
+        });
         market.future_order_pending = std::ranges::any_of(orders.live, [](const auto& item) {
             return !item.second.option && item.second.leaves > 0;
         });

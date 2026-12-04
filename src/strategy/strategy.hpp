@@ -42,6 +42,7 @@ struct Market {
     bool full_diagnostics = true;
     Position filled{};
     bool future_order_pending = false;
+    bool option_sell_pending = false;
 };
 
 class Strategy {

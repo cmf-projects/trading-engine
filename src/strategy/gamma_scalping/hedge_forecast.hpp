@@ -44,7 +44,7 @@ struct HedgeContract {
     double futures_per_delta; // option quantity * option point value / future point value
     double delta, gamma;      // selected per-option greeks at the decision
     std::optional<FrozenSmileDynamics> dynamics;
-    // Absent for an entry forecast, which starts from zero futures inventory.
+    // Executed whole futures lots. An entry forecast starts from zero.
     std::optional<double> starting_position{};
 };
 
