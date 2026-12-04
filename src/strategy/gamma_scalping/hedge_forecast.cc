@@ -21,8 +21,19 @@ double HedgeBandPolicy::Band(double gamma, double delta, double tick, double cos
     return std::max(0.5, band);
 }
 
-double FuturesHedgeTarget(double delta, double position, double band) {
-    return std::abs(delta + position) > band ? -delta : position;
+HedgeDecision DecideDeltaHedge(const HedgeBandPolicy& policy, double futures_per_delta, DeltaGamma greeks,
+                               double filled_futures, double tick, double cost_ticks, HedgeAction action) {
+    const double delta = futures_per_delta * greeks.delta;
+    const double gamma = futures_per_delta * greeks.gamma;
+    const double residual = delta + filled_futures;
+    const double band = policy.Band(gamma, delta, tick, cost_ticks);
+    int order = 0;
+    if (action == HedgeAction::Flatten) {
+        order = FuturesOrderQuantity(-filled_futures);
+    } else if (Finite(residual, gamma) && std::abs(residual) > band) {
+        order = FuturesOrderQuantity(-residual);
+    }
+    return {band, residual, order};
 }
 
 namespace {
@@ -34,33 +45,87 @@ double Micros(Clock::time_point start) {
 struct Initial {
     double position;
     int adjustment;
-    double band, gamma;
+    double band, residual;
 };
 
 Initial Opening(const HedgeContract& c, const HedgeForecastMarket& m, const HedgeBandPolicy& policy) {
-    const double delta = c.futures_per_delta * c.delta;
-    const double gamma = c.futures_per_delta * c.gamma;
-    const double band = policy.Band(gamma, delta, m.tick, m.cost_ticks);
     const double starting = c.starting_position.value_or(0);
-    const double target = FuturesHedgeTarget(delta, starting, band);
-    const int adjustment = FuturesOrderQuantity(target - starting);
-    return {starting + adjustment, adjustment, band, gamma};
+    const auto hedge = DecideDeltaHedge(policy, c.futures_per_delta, {c.delta, c.gamma},
+                                        starting, m.tick, m.cost_ticks);
+    return {starting + hedge.order, hedge.order, hedge.band, hedge.residual + hedge.order};
 }
 
-bool Analytical(const Initial& open, const HedgeForecastMarket& m, HedgeForecast& out) {
+bool Analytical(const HedgeContract& c, const Initial& open, const HedgeForecastMarket& m,
+                int step_seconds, HedgeForecast& out) {
     const double variance = m.rv * m.rv * (m.holding_seconds / kSecondsPerYear);
-    const auto end = EstimateBrownianFinal(open.position, open.gamma, m.forward, variance, m.cost_per_contract);
+    const double delta = c.futures_per_delta * c.delta;
+    const auto end = EstimateBrownianFinal(delta, c.futures_per_delta * c.gamma,
+                                            m.forward, variance, m.cost_per_contract);
     if (!end.ok)
         return false;
-    // Half a contract is the first executable boundary. An actual hit
-    // trades an integer lot; the expectation across paths stays fractional.
-    const double band = std::max(0.5, open.band);
-    out.count = std::pow(end.delta_move_std / band, 2);
-    out.volume = out.count * std::max(1., std::round(band));
+
+    const double reviews = std::ceil(m.holding_seconds / step_seconds) - 1;
+    const double opening_size = std::abs(open.position);
+    out.closing = opening_size * m.cost_per_contract;
+    out.few_expected_rebalances = true;
+    if (reviews == 0 || end.delta_move_std == 0)
+        return true;
+
+    // Freeze the band and gamma. Black-76 delta is bounded by the discount factor.
+    // The effective delta includes smile sensitivity, so that bound does not apply.
+    double min_delta = -INFINITY, max_delta = INFINITY;
+    double max_inventory = INFINITY, max_trade = INFINITY;
+    if (!c.dynamics) {
+        const double limit = c.futures_per_delta * std::max(1., c.option.discount) *
+                             (c.right == OptionRight::Call ? 1 : -1);
+        min_delta = std::min(0., limit);
+        max_delta = std::max(0., limit);
+        const double min_position = -std::round(max_delta);
+        const double max_position = -std::round(min_delta);
+        max_inventory = std::max({opening_size, std::abs(min_position), std::abs(max_position)});
+        max_trade = std::max(open.position, max_position) - std::min(open.position, min_position);
+    }
+
+    const double threshold = std::max(.5, open.band);
+    const auto can_trade = [&](double residual) {
+        return std::abs(residual) > open.band && std::abs(residual) >= threshold;
+    };
+    const bool can_buy = can_trade(std::min(0., min_delta + open.position));
+    const bool can_sell = can_trade(std::max(0., max_delta + open.position));
+    if ((!can_buy && !can_sell) || max_trade == 0)
+        return true;
+
+    // Discrete reviews overshoot the continuous Brownian boundary on average.
+    // The correction keeps the reset interval positive even near a half lot.
+    const double sd = end.delta_move_std;
+    constexpr double kBrownianOvershoot = .5826;
+    const double overshoot = kBrownianOvershoot * sd * std::sqrt(step_seconds / m.holding_seconds);
+    const double boundary = threshold + overshoot;
+    const double lot = std::min(max_trade, std::round(boundary));
+    const double cycle_variance = lot * ((2 * threshold - lot) + 2 * overshoot);
+    const double first_variance = (boundary - open.residual) * (boundary + open.residual);
+    const auto hit_probability = [sd](double distance) {
+        return std::erfc(std::max(0., distance) / (std::sqrt(2.) * sd));
+    };
+    const double buy = can_buy ? hit_probability(boundary + open.residual) : 0;
+    const double sell = can_sell ? hit_probability(boundary - open.residual) : 0;
+    const double first_hit = buy + sell - buy * sell;
+    // Approximate a renewal process with a different distance to the first trade.
+    const double max_after_buy = -std::round(min_delta);
+    const double min_after_sell = -std::round(max_delta);
+    const bool may_repeat = c.dynamics ||
+        (can_buy && (can_trade(min_delta + max_after_buy) || can_trade(max_delta + max_after_buy))) ||
+        (can_sell && (can_trade(min_delta + min_after_sell) || can_trade(max_delta + min_after_sell)));
+    out.count = may_repeat
+        ? std::min(reviews, std::max(first_hit, 1 + (sd * sd - first_variance) / cycle_variance))
+        : first_hit;
+    out.volume = out.count * lot;
     out.few_expected_rebalances = out.count < 1;
     out.rebalance = out.volume * m.cost_per_contract;
-    // The change in absolute inventory cannot exceed all intervening trades.
-    out.closing = std::min(end.estimated_cost, std::abs(open.position) * m.cost_per_contract + out.rebalance);
+    // Liquidation inventory is bounded by reachable targets and by turnover from the opening position.
+    const double closing_size = std::clamp(end.expected_absolute_position,
+        std::max(0., opening_size - out.volume), std::min(max_inventory, opening_size + out.volume));
+    out.closing = closing_size * m.cost_per_contract;
     return NonNeg(out.count, out.volume, out.total());
 }
 
@@ -111,13 +176,14 @@ bool PricePath(const HedgeContract& c, const HedgeForecastMarket& m, const Hedge
         const double gamma = hedge.gamma * c.futures_per_delta;
         if (!Finite(delta, gamma))
             return false;
-        const double band = policy.Band(gamma, delta, m.tick, m.cost_ticks);
-        const int order = FuturesOrderQuantity(FuturesHedgeTarget(delta, position, band) - position);
+        const int order = DecideDeltaHedge(policy, c.futures_per_delta, hedge, position,
+                                          m.tick, m.cost_ticks).order;
         position += order;
         count += order != 0;
         volume += std::abs(order);
     }
-    const double closing = std::abs(position) * m.cost_per_contract;
+    const auto unwind = DecideDeltaHedge(policy, 0, {}, position, m.tick, m.cost_ticks, HedgeAction::Flatten);
+    const double closing = std::abs(unwind.order) * m.cost_per_contract;
     const double total = out.initial + volume * m.cost_per_contract + closing;
     if (!Finite(total))
         return false;
@@ -142,14 +208,14 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
                                                          const HedgeCostSettings& cfg) {
     std::vector<std::optional<HedgeForecast>> result(contracts.size());
     if (contracts.empty() || !cfg.enabled || !Pos(m.forward, m.holding_seconds, m.tick) ||
-        !NonNeg(m.rv, m.cost_ticks, m.cost_per_contract))
+        !NonNeg(m.rv, m.cost_ticks, m.cost_per_contract) || cfg.time_step_seconds < 1)
         return result;
     const bool mc = cfg.method == HedgeCostMethod::MonteCarlo;
     std::vector<Simulation> sims(mc ? contracts.size() : 0);
     for (size_t i = 0; i < contracts.size(); ++i) {
         const auto start = Clock::now();
         const auto& c = contracts[i];
-        if (!Pos(c.futures_per_delta, c.option.strike, c.option.expiry, c.option.discount, c.option.vol) ||
+        if (c.futures_per_delta == 0 || !Pos(c.option.strike, c.option.expiry, c.option.discount, c.option.vol) ||
             !Finite(c.delta * c.futures_per_delta, c.gamma * c.futures_per_delta, c.starting_position.value_or(0)) ||
             m.holding_seconds > c.option.expiry * kSecondsPerYear)
             continue;
@@ -159,7 +225,7 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
         if (mc) {
             sims[i].opening = open.position;
             sims[i].log_strike = std::log(c.option.strike / m.forward);
-        } else if (!Analytical(open, m, out)) {
+        } else if (!Analytical(c, open, m, cfg.time_step_seconds, out)) {
             result[i].reset();
             continue;
         }
@@ -168,7 +234,7 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
     if (!mc || std::ranges::none_of(result, [](const auto& r) { return r.has_value(); }))
         return result;
 
-    if (cfg.paths < 1 || cfg.time_step_seconds < 1)
+    if (cfg.paths < 1)
         return std::vector<std::optional<HedgeForecast>>(contracts.size());
     const int paths = m.rv == 0 ? 1 : cfg.paths;
     std::mt19937_64 rng(cfg.seed);

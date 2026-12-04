@@ -41,13 +41,14 @@ struct Market {
     bool option_order_pending = false;
     bool full_diagnostics = true;
     Position filled{};
+    bool future_order_pending = false;
 };
 
 class Strategy {
 public:
     virtual ~Strategy() = default;
 
-    [[nodiscard]] virtual Target OnTick(const Market& market, Position position) = 0;
+    [[nodiscard]] virtual Target OnTick(const Market& market, Position filled) = 0;
 };
 
 }  // namespace te

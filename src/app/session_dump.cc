@@ -457,10 +457,7 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
             quote_ns = std::max(*quote.option->bid_time_ns, *quote.option->ask_time_ns);
         }
     }
-    const double scale = cfg_.exit_mode == ExitMode::HoldVsClose && quote.option
-        ? cfg_.FuturesPerOptionDelta(quote.option->component_id) : 1;
-    const double residual =
-        filled.option == 0 ? filled.future : (g.value ? filled.future + filled.option * g.delta() * scale : NAN);
+    const double residual = strategy.hedge_residual;
     out << now << '\t' << strategy.dynamics.settings().greeks_mode << '\t' << g.mode << '\t' << g.fallback << '\t'
         << g.elapsed_us << '\t' << filled.option << '\t' << filled.future << '\t' << residual << '\t' << equity
         << '\t' << slot.hedge_cost << '\t' << slot.hedge_fills << '\t' << slot.hedge_volume << '\t' << forward

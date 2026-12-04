@@ -321,7 +321,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
                    std::uint64_t time_ns, SessionDump& dump) {
     auto& intentions = orders.intentions;
     intentions.clear();
-    Position held = SeenPosition(orders.filled, orders.live);
+    const Position seen = SeenPosition(orders.filled, orders.live);
     for (const SlotBooks& slot : books.slots()) {
         if (strategy.expiry_date != 0) {
             strategy.expiry = YearFraction(strategy.expiry_date, time_ns);
@@ -332,12 +332,15 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         market.option_order_pending = std::ranges::any_of(orders.live, [](const auto& item) {
             return item.second.option && item.second.leaves > 0;
         });
+        market.future_order_pending = std::ranges::any_of(orders.live, [](const auto& item) {
+            return !item.second.option && item.second.leaves > 0;
+        });
         const double strike_before = strategy.strike;
         const OptionRight right_before = strategy.right;
-        const Target target = strategy.OnTick(market, held);
+        const Target target = strategy.OnTick(market, orders.filled);
         const auto& quote = target.quote;
         if (market.full_diagnostics) {
-            dump.NoteExit(slot.slot_id, market, held, strategy);
+            dump.NoteExit(slot.slot_id, market, seen, strategy);
             dump.NoteOptionSpreads(slot, time_ns);
             dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market), strategy);
             dump.NoteRisk(slot, time_ns, strategy, orders.filled, quote);
@@ -353,7 +356,8 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
                      strategy.right == OptionRight::Call ? "C" : "P");
         }
         const std::size_t from = intentions.size();
-        OrdersForTarget(target, held, quote.option, quote.future, intentions);
+        OrdersForTarget(target, orders.filled, market.option_order_pending ? nullptr : quote.option,
+                        market.future_order_pending ? nullptr : quote.future, intentions);
         for (std::size_t i = from; i < intentions.size(); ++i) {
             TouchOrder& order = intentions[i];
             order.slot_id = slot.slot_id;
@@ -368,12 +372,6 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
                 if (bid && ask) {
                     order.decision_mid = 0.5 * (*bid + *ask);
                 }
-            }
-            const int sign = order.side == transport::BusSide::Buy ? 1 : -1;
-            if (order.option) {
-                held.option += sign * static_cast<int>(order.qty);
-            } else {
-                held.future += static_cast<double>(sign) * static_cast<double>(order.qty);
             }
         }
     }
