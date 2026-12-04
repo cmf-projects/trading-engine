@@ -131,6 +131,16 @@ void TestSmileCombinations() {
     ExpectThrow(header + "[smile.dynamics]\nforgetting_factor=1.1", "forgetting_factor");
     ExpectThrow(header + "[smile.dynamics]\nalpha_max=-1.0", "alpha");
 }
+void TestGammaMultipliers() {
+    const std::string hdr = "uds_path='/tmp/x'\npopulation_id='test'\n[strategy.dump]\n";
+    const auto path = WriteTemp(hdr + "option_multiplier=25\noption_multipliers={call=100.5}\n");
+    const auto cfg = te::LoadConfig(path);
+    ::unlink(path.c_str());
+    CHECK(cfg.option_multiplier == 25 && cfg.option_multipliers.at("call") == 100.5);
+    ExpectThrow(hdr + "option_multiplier=0", "multiplier");
+    ExpectThrow(hdr + "option_multipliers={put=nan}", "multiplier");
+    ExpectThrow(hdr + "option_multiplier='50'", "multiplier");
+}
 void TestMissingFile() {
     bool threw = false;
     try {
@@ -151,6 +161,7 @@ int main() {
     TestSviConfig();
     TestSmileCombinations();
     TestMissingFile();
+    TestGammaMultipliers();
     ExpectThrow("uds_path = \"/tmp/x.sock\"\n", "population_id");
     ExpectThrow("population_id = \"te-1\"\n", "uds_path");
     ExpectThrow("uds_path = \"/tmp/x.sock\"\npopulation_id = \"te/1\"\n", "population_id");

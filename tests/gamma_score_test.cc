@@ -22,6 +22,51 @@ void Check(bool cond, const char* expr, int line) {
 
 bool Near(double got, double want, double tol) { return std::abs(got - want) <= tol; }
 
+void TestLongGammaMetrics() {
+    te::StrikeAnalytics row;
+    row.gamma = .02;
+    row.gamma_effective = 12;
+    for (double m : {1., 25., 1000.}) {
+        te::FillLongGammaMetrics(row, 100, -4, 5, m);
+        CHECK(row.gamma_exposure == 200 * m && row.gamma_efficiency == 40 && row.gamma_score == 50);
+        CHECK(row.break_even_rv && Near(*row.break_even_rv, .2, 1e-14));
+    }
+    te::FillLongGammaMetrics(row, 100, 4, 5, 1);
+    CHECK(row.gamma_score == 50 && row.break_even_rv == .2);
+    te::FillLongGammaMetrics(row, 100, 0, 5, 1);
+    CHECK(!row.gamma_score && row.break_even_rv == 0);
+    for (double ask : {0., -1., std::numeric_limits<double>::infinity()}) {
+        te::FillLongGammaMetrics(row, 100, -4, ask, 1);
+        CHECK(!row.gamma_efficiency && row.break_even_rv == .2);
+    }
+    te::FillLongGammaMetrics(row, 100, NAN, 5, 1);
+    CHECK(row.gamma_exposure == 200 && !row.gamma_score && !row.break_even_rv);
+    row.gamma = 0;
+    te::FillLongGammaMetrics(row, 100, -4, 5, 1);
+    CHECK(row.gamma_exposure == 0 && row.gamma_efficiency == 0 && row.gamma_score == 0 && !row.break_even_rv);
+    for (double gamma : {-1., std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        row.gamma = gamma;
+        te::FillLongGammaMetrics(row, 100, -4, 5, 1);
+        CHECK(!row.gamma_exposure && !row.gamma_efficiency && !row.gamma_score && !row.break_even_rv);
+    }
+    row.gamma = .02;
+    te::FillLongGammaMetrics(row, 100, -4, 5, 0);
+    CHECK(!row.gamma_exposure && !row.gamma_score);
+    te::FillLongGammaMetrics(row, 0, -4, 5, 1);
+    CHECK(!row.gamma_exposure && !row.break_even_rv);
+    for (auto side : {te::OptionRight::Call, te::OptionRight::Put}) {
+        for (double t : {.02, .6, 2.}) {
+            const te::Black76 spec{101, 99, .27, t, 1};
+            const auto g = te::PriceGreeks(side, spec);
+            row.gamma = g.gamma;
+            te::FillLongGammaMetrics(row, spec.forward, g.theta, g.price + .01, 50);
+            CHECK(row.break_even_rv && Near(*row.break_even_rv, spec.vol, 1e-14));
+            CHECK(row.gamma_efficiency &&
+                  Near(*row.gamma_efficiency, g.gamma * 101 * 101 / (g.price + .01), 1e-11));
+        }
+    }
+}
+
 void TestBasicScores() {
     te::StrikeAnalytics row;
     row.gamma = 0.015;
@@ -323,6 +368,7 @@ void TestRejectedAndTies() {
 
 int main() {
     TestBasicScores();
+    TestLongGammaMetrics();
     TestRanking();
     TestBlack76Identity();
     TestBreakEven();

@@ -88,6 +88,32 @@ bool FillGammaScores(StrikeAnalytics& row, double forward, double theta, double 
     return row.gamma_score.has_value();
 }
 
+void FillLongGammaMetrics(StrikeAnalytics& row, double forward, double theta, double ask, double multiplier) {
+    row.gamma_exposure.reset();
+    row.gamma_efficiency.reset();
+    row.gamma_score.reset();
+    row.break_even_rv.reset();
+    if (!Pos(forward, multiplier) || !NonNeg(row.gamma)) {
+        return;
+    }
+    const long double exposure = static_cast<long double>(row.gamma) * forward * forward;
+    row.gamma_exposure = IfFinite(static_cast<double>(exposure * multiplier));
+    // M cancels from all ratios. Keep intermediate products outside double range.
+    if (Pos(ask)) {
+        row.gamma_efficiency = IfFinite(static_cast<double>(exposure / ask));
+    }
+    if (!Finite(theta)) {
+        return;
+    }
+    const double decay = std::abs(theta);
+    if (decay > 0) {
+        row.gamma_score = IfFinite(static_cast<double>(exposure / decay));
+    }
+    if (exposure > 0) {
+        row.break_even_rv = IfFinite(static_cast<double>(std::sqrt(2.L * decay / exposure)));
+    }
+}
+
 void FillCostBreakEven(const StrikeAnalytics& row, double forward, double theta, double expiry_years,
                        const TradeCost& cost, const HoldingHorizon& horizon, HorizonCost& out) {
     out = {};

@@ -1,4 +1,5 @@
 #pragma once
+#include <unordered_map>
 #include "strategy/gamma_scalping/smile_dynamics.hpp"
 
 // Vol mispricing. One future and one option.
@@ -102,6 +103,14 @@ struct StrikeVol {
     std::optional<double> r;
 };
 
+struct GammaQuote {
+    const Book* book;
+    int expiry;
+    OptionRight right;
+    double strike, forward, ask, iv;
+    SelectedGreeks greeks;
+};
+
 enum class HedgeSpreadMode { Fixed, Current, Median, P90 };
 
 class VolMisprice final : public Strategy {
@@ -119,6 +128,8 @@ public:
     void InitializeSmile(const SmileSettings&);
     SmileDynamicsModel dynamics;
     SelectedGreeks hedge_greeks;
+    // A snapshot immediately after OnTick, independent of order generation.
+    std::vector<GammaQuote> GammaQuotes(const Market&);
     SviOptions svi_options;
     std::uint64_t svi_max_quote_age_ns = 60'000'000'000ULL;
     struct SviQuoteFilter {
@@ -226,6 +237,10 @@ private:
         VolFilter filter;
     };
     std::vector<SideLevel> sides_;
+    // Read by GammaQuotes immediately after this tick. Keys refer to slot-owned books.
+    std::unordered_map<const Book*, double> observed_iv_;
+    // Quotes outside the legacy trading filter (warm-up and inactive expiries).
+    std::map<int, std::map<std::pair<double, OptionRight>, SviQuoteFilter>> diagnostic_filters_;
     [[nodiscard]] SideLevel& FindSide(double strike, OptionRight side);
 
     bool quoted_ = false;

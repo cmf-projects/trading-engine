@@ -297,6 +297,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, const Position& fi
         const double strike_before = strategy.strike;
         const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, held);
+        dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market));
         dump.NoteRisk(slot, time_ns, strategy, filled);
         if (strategy.use_svi) {
             dump.NoteSvi(slot.slot_id, time_ns, strategy);

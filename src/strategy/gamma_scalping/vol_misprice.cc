@@ -332,6 +332,8 @@ void VolMisprice::InitializeSmile(const SmileSettings& s) {
 }
 
 void VolMisprice::Reset() {
+    diagnostic_filters_.clear();
+    observed_iv_.clear();
     for (const auto& entry : svi_expiries) {
         dynamics.ForgetSnapshot(entry.first);
     }
@@ -512,9 +514,9 @@ struct SviNodes {
 
 // A still-fresh book is usable for the fit, but an unchanged measurement
 // cannot further reduce the Kalman uncertainty. A changed forward reprices IV.
-const VolFilter* SviQuote(VolMisprice::ExpiryFit& slice, OptionRight side, double strike, const Book& book,
-                          const Touch& touch, double forward, double t, double discount, double prior) {
-    auto& sample = slice.filters[{strike, side}];
+const VolFilter* FilteredQuote(VolMisprice::SviQuoteFilter& sample, OptionRight side, double strike,
+                               const Book& book, const Touch& touch, double forward, double t, double discount,
+                               double prior) {
     if (sample.forward != forward || sample.bid_time != book.bid_time_ns || sample.ask_time != book.ask_time_ns ||
         sample.bid != touch.bid || sample.ask != touch.ask) {
         if (sample.filter.level == 0) {
@@ -532,7 +534,8 @@ const VolFilter* SviQuote(VolMisprice::ExpiryFit& slice, OptionRight side, doubl
     return &sample.filter;
 }
 
-void FitOtherExpiry(VolMisprice& strategy, const ExpiryNode& node, std::uint64_t now, double t) {
+void FitOtherExpiry(VolMisprice& strategy, const ExpiryNode& node, std::uint64_t now, double t,
+                    std::unordered_map<const Book*, double>& observations) {
     SviNodes nodes;
     const auto future = Best(node.future, node.future_tick);
     const double forward = future ? std::midpoint(future->bid, future->ask) : 0;
@@ -548,11 +551,12 @@ void FitOtherExpiry(VolMisprice& strategy, const ExpiryNode& node, std::uint64_t
                 if (!quote) {
                     return {};
                 }
-                const auto* slot = SviQuote(state, side, row.strike, *book, *quote, forward, t, strategy.discount,
-                                            strategy.fair_vol);
+                const auto* slot = FilteredQuote(state.filters[{row.strike, side}], side, row.strike, *book,
+                                                 *quote, forward, t, strategy.discount, strategy.fair_vol);
                 if (!slot) {
                     return {};
                 }
+                observations[book] = slot->level;
                 option_tick = std::min(option_tick, tick);
                 return *slot;
             };
@@ -565,7 +569,67 @@ void FitOtherExpiry(VolMisprice& strategy, const ExpiryNode& node, std::uint64_t
 }
 } // namespace
 
+std::vector<GammaQuote> VolMisprice::GammaQuotes(const Market& market) {
+    std::vector<GammaQuote> rows;
+    const auto now = market.time_ns;
+    std::erase_if(diagnostic_filters_, [&](const auto& entry) { return YearFraction(entry.first, now) <= 0; });
+    for (const auto& node : market.chain.expiries) {
+        const auto future = Best(node.future, node.future_tick);
+        const double f = future && node.future->fresh(now, svi_max_quote_age_ns)
+                             ? std::midpoint(future->ask, future->bid)
+                             : NAN;
+        for (const auto& strike_node : node.strikes) {
+            const double k = strike_node.strike;
+            const int date = strike_node.option_expiry ? strike_node.option_expiry : node.expiry;
+            const double t = YearFraction(date, now);
+            if (!Pos(t, k)) {
+                continue;
+            }
+            const auto slice = svi_expiries.find(date);
+            const auto* smile = use_svi && slice != svi_expiries.end() ? &slice->second.smile : nullptr;
+            const auto collect = [&](OptionRight side, const Book* book, double tick) {
+                if (!book || !book->ask_time_ns || *book->ask_time_ns > now ||
+                    now - *book->ask_time_ns > svi_max_quote_age_ns) {
+                    return;
+                }
+                const auto ask = TopPrice(book->asks, tick);
+                if (!ask) {
+                    return;
+                }
+                const bool two_sided = book->fresh(now, svi_max_quote_age_ns);
+                const auto bid = TopPrice(book->bids, tick);
+                if (two_sided && bid && *bid > *ask) {
+                    return;
+                }
+                double market_iv = NAN;
+                if (two_sided && bid && Pos(f)) {
+                    if (const auto it = observed_iv_.find(book); it != observed_iv_.end()) {
+                        market_iv = it->second;
+                    } else if (!use_svi) {
+                        auto& saved = diagnostic_filters_[date][{k, side}];
+                        const auto* filtered =
+                            FilteredQuote(saved, side, k, *book, {*bid, *ask}, f, t, discount, fair_vol);
+                        if (filtered) {
+                            market_iv = filtered->level;
+                        }
+                    }
+                }
+                const Black76 spec{f, k, market_iv, t, discount};
+                auto g = dynamics.Greeks(date, side, spec, smile);
+                const double iv = g.mode == "market"
+                                      ? market_iv
+                                      : (g.value && smile ? smile->iv(std::log(k / f)).value_or(NAN) : NAN);
+                rows.push_back({book, date, side, k, f, *ask, iv, g});
+            };
+            collect(OptionRight::Call, strike_node.call, strike_node.call_tick);
+            collect(OptionRight::Put, strike_node.put, strike_node.put_tick);
+        }
+    }
+    return rows;
+}
+
 Target VolMisprice::OnTick(const Market& market, Position position) {
+    observed_iv_.clear();
     quoted_ = false;
     hedge_greeks = {};
     Target target;
@@ -600,7 +664,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
                 continue;
             }
             const double t = &other == node ? expiry : YearFraction(other.expiry, market.time_ns);
-            FitOtherExpiry(*this, other, market.time_ns, t);
+            FitOtherExpiry(*this, other, market.time_ns, t, observed_iv_);
         }
     }
     if (!future || !(fair_vol > 0.0) || node == nullptr) {
@@ -638,7 +702,8 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
         const VolFilter* slot;
         if (slice) {
-            slot = SviQuote(*slice, side, strike_k, *book, *option, forward, expiry, discount, fair_vol);
+            slot = FilteredQuote(slice->filters[{strike_k, side}], side, strike_k, *book, *option, forward, expiry,
+                                 discount, fair_vol);
             if (!slot) {
                 return std::nullopt;
             }
@@ -649,6 +714,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             }
             slot = &signal;
         }
+        observed_iv_[book] = slot->level;
         if (current) {
             if (slice) {
                 filter = *slot;

@@ -159,6 +159,24 @@ Config LoadConfig(const std::string& path) {
         integer("position_limit", cfg.position_limit);
         integer("rv_bars", cfg.rv_bars);
         if (const toml::table* dump = (*strategy)["dump"].as_table()) {
+            const auto multiplier = [](const toml::node& n) {
+                auto v = n.value<double>();
+                if (!n.is_number() || !v || !std::isfinite(*v) || *v <= 0) {
+                    throw std::runtime_error("option multiplier must be finite and positive");
+                }
+                return *v;
+            };
+            if (auto* n = dump->get("option_multiplier")) {
+                cfg.option_multiplier = multiplier(*n);
+            }
+            if (auto* n = dump->get("option_multipliers")) {
+                if (!n->is_table()) {
+                    throw std::runtime_error("option_multipliers must be a table of component IDs");
+                }
+                for (auto& [id, value] : *n->as_table()) {
+                    cfg.option_multipliers.emplace(id.str(), multiplier(value));
+                }
+            }
             if (const auto* dir = (*dump)["dir"].as_string()) {
                 cfg.dump_dir = dir->get();
             }

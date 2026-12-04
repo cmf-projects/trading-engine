@@ -25,6 +25,7 @@ public:
                   int sign, std::uint64_t qty, transport::BusPrice price, double decision_mid);
     // Last two-sided mid of an instrument that already has a fill. Empty sides keep the previous mid.
     void NoteBooks(std::uint32_t slot_id, const std::vector<Book>& books);
+    void NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows);
     void NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy);
     void NoteRisk(const SlotBooks&, std::uint64_t, const VolMisprice&, Position);
     void Finish(const VolMisprice& strategy);
@@ -44,7 +45,7 @@ private:
         double price = 0;
     };
     struct Slot {
-        std::ofstream svi_log, risk_log;
+        std::ofstream svi_log, risk_log, gamma_log;
         std::unordered_map<std::string, double> positions;
         double cash = 0, hedge_cost = 0;
         std::uint64_t hedge_fills = 0, hedge_volume = 0;

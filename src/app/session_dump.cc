@@ -1,4 +1,5 @@
 #include "app/session_dump.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include "book/book.hpp"
 #include "book/chain.hpp"
@@ -27,6 +28,37 @@ std::string SessionDump::Dir(std::uint32_t slot_id) const {
     return root + "/" + cfg_.population_id + "/" + std::to_string(slot_id);
 }
 
+void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows) {
+    auto& out = slots_[slot_id].gamma_log;
+    if (!out.is_open()) {
+        std::filesystem::create_directories(Dir(slot_id));
+        out.open(Dir(slot_id) + "/gamma_scores.tsv");
+        if (!out) {
+            throw std::runtime_error("cannot open gamma_scores.tsv");
+        }
+        out << std::setprecision(17)
+            << "time_ns\tinstrument\texpiry\tstrike\tright\tforward\task\tmultiplier\trequested\tactual\tfallback"
+               "\tiv\tgamma\ttheta_annual\tgamma_effective\tgamma_exposure\tgamma_efficiency\tgamma_theta_"
+               "ratio\tbase_break_even_rv\n";
+    }
+    for (const auto& q : rows) {
+        const auto& id = q.book->component_id;
+        const auto it = cfg_.option_multipliers.find(id);
+        const double multiplier = it == cfg_.option_multipliers.end() ? cfg_.option_multiplier : it->second;
+        const auto& g = q.greeks.value;
+        StrikeAnalytics row;
+        row.gamma = g ? g->gamma : NAN;
+        const double theta = g ? g->theta : NAN;
+        FillLongGammaMetrics(row, q.forward, theta, q.ask, multiplier);
+        out << now << '\t' << id << '\t' << q.expiry << '\t' << q.strike << '\t'
+            << (q.right == OptionRight::Call ? 'C' : 'P') << '\t' << q.forward << '\t' << q.ask << '\t'
+            << multiplier << '\t' << cfg_.smile.greeks_mode << '\t' << q.greeks.mode << '\t' << q.greeks.fallback
+            << '\t' << q.iv << '\t' << row.gamma << '\t' << theta << '\t'
+            << (g && q.greeks.mode == "effective" ? g->gamma_effective : NAN) << '\t'
+            << row.gamma_exposure.value_or(NAN) << '\t' << row.gamma_efficiency.value_or(NAN) << '\t'
+            << row.gamma_score.value_or(NAN) << '\t' << row.break_even_rv.value_or(NAN) << '\n';
+    }
+}
 void SessionDump::NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy) {
     auto& out = slots_[slot_id].svi_log;
     if (!out.is_open()) {
@@ -416,6 +448,14 @@ void SessionDump::WriteConfig(std::uint32_t slot_id) const {
     out << "\n[strategy.dump]\n";
     out << "dir = \"" << (cfg_.dump_dir.empty() ? "dump" : cfg_.dump_dir) << "\"\n";
     out << "batch_trades = " << cfg_.dump_batch_trades << "\n";
+    out << std::setprecision(17) << "option_multiplier = " << cfg_.option_multiplier << "\n";
+    if (!cfg_.option_multipliers.empty()) {
+        toml::table overrides;
+        for (const auto& [id, m] : cfg_.option_multipliers) {
+            overrides.insert(id, m);
+        }
+        out << "\n[strategy.dump.option_multipliers]\n" << overrides << "\n";
+    }
     WriteSmileSettings(out, cfg_.smile);
 }
 

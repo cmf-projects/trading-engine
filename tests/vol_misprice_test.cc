@@ -873,6 +873,31 @@ void TestPutSmileRestrictsEntries() {
     CHECK(strategy.OnTick(market, {.option = -1}).option == 0);
 }
 
+void TestGammaDuringWarmup() {
+    auto strategy = MakeStrategy();
+    const auto now = static_cast<std::uint64_t>(te::CalendarDays(20260309)) * 86400'000'000'000ULL;
+    auto future = MakeBook(100, 100), call = MakeBook(2, 4), put = MakeBook(1, 3);
+    for (auto* book : {&future, &call, &put}) {
+        book->bid_time_ns = book->ask_time_ns = now;
+    }
+    const te::Leg legs[] = {{&future, kTick, te::LegKind::Future, 20260615, 0},
+                            {&call, kTick, te::LegKind::Call, 20260612, 100},
+                            {&put, kTick, te::LegKind::Put, 20260612, 100}};
+    te::Market market{te::BuildChain(legs), now};
+    CHECK(market.chain.expiries.front().expiry == 20260615);
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    const double trading_iv = strategy.filter.level;
+    const auto quotes = strategy.GammaQuotes(market);
+    CHECK(quotes.size() == 2 && strategy.filter.level == trading_iv);
+    for (const auto& q : quotes) {
+        CHECK(q.expiry == 20260612 && q.greeks.mode == "market");
+        CHECK(q.ask == (q.right == te::OptionRight::Call ? 4. : 3.));
+        const double mid = q.right == te::OptionRight::Call ? 3. : 2.;
+        CHECK(q.greeks.value && Near(q.greeks.value->price, mid, 1e-8));
+    }
+    put.ask_time_ns.reset();
+    CHECK(strategy.GammaQuotes(market).size() == 1);
+}
 void TestSviStream() {
     auto strategy = MakeStrategy();
     strategy.use_svi = true;
@@ -938,6 +963,16 @@ void TestSviStream() {
     settings.greeks_mode = "svi";
     strategy.dynamics.Initialize(settings);
     const auto svi = check_hedge(true);
+    const auto quotes = strategy.GammaQuotes(market);
+    CHECK(quotes.size() == 19); // all 18 calls and the put; both expirations
+    for (const auto& q : quotes) {
+        CHECK(q.greeks.mode == "svi" && q.greeks.value && q.ask > 0);
+        const auto& smile = q.expiry == 20260612 ? first : second;
+        CHECK(Near(q.iv, smile.iv(std::log(q.strike / 100)).value_or(0), 1e-12));
+        if (q.book == &atm_put) {
+            CHECK(q.right == te::OptionRight::Put && Near(q.ask, put_price, .000051));
+        }
+    }
     CHECK(std::abs(svi.future - kalman.future) > 1e-6);
     CHECK(svi.option == kalman.option);
 
@@ -962,6 +997,11 @@ void TestSviStream() {
     calls[0].asks.clear();
     CHECK(strategy.OnTick(market, {}).option == 0);
     CHECK(first.diagnostics.observations == 3 && first.diagnostics.reason == "insufficient_observations");
+    const auto partial = strategy.GammaQuotes(market);
+    CHECK(partial.size() == 12);
+    for (const auto& q : partial) {
+        CHECK(q.greeks.mode == (q.expiry == 20260612 ? "market" : "svi"));
+    }
     CHECK(!first.iv(0) && second.iv(0));
     for (int j = 1; j < 9; ++j) {
         stamp(calls[j]);
@@ -1012,6 +1052,7 @@ int main() {
     TestSmileRestrictsNewExposure(true);
     TestSmileRestrictsNewExposure(false);
     TestPutSmileRestrictsEntries();
+    TestGammaDuringWarmup();
     TestSviStream();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";

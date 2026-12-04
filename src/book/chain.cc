@@ -285,6 +285,7 @@ void PlaceLeg(Chain& chain, const Leg& leg) {
         return;
     }
     StrikeNode& strike = EnsureStrike(expiry, leg.strike);
+    strike.option_expiry = leg.expiry;
     if (leg.kind == LegKind::Call && strike.call == nullptr) {
         strike.call = leg.book;
         strike.call_tick = leg.tick;

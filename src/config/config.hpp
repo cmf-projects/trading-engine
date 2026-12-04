@@ -3,6 +3,7 @@
 #include "config/smile_settings.hpp"
 #include <cstdint>
 #include <optional>
+#include <map>
 #include <string>
 
 namespace te {
@@ -41,6 +42,8 @@ struct Config {
     double strategy_q = 0.001;
     std::string dump_dir = "dump";
     int dump_batch_trades = 20;
+    double option_multiplier = 1;
+    std::map<std::string, double> option_multipliers; // component_id overrides for gamma diagnostics
 };
 
 // Reads uds_path and population_id. The feed keys are optional and keep the

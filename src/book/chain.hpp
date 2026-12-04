@@ -47,6 +47,7 @@ struct StrikeNode {
     const Book* put = nullptr;
     double call_tick = 0;
     double put_tick = 0;
+    int option_expiry = 0; // Preserved when a nearby future owns this strike in the trading chain.
 };
 
 struct ExpiryNode {

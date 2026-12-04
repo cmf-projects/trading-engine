@@ -24,6 +24,8 @@ struct StrikeAnalytics {
     std::optional<double> break_even_rv_effective;
     std::optional<double> option_spread;
     std::optional<double> option_round_trip_cost;
+    std::optional<double> gamma_exposure;
+    std::optional<double> gamma_efficiency;
 };
 
 // One year in the Black-76 clock: 365 days of 86400 seconds.
@@ -64,6 +66,10 @@ struct TradeCost {
 // stays empty in that case too.
 bool FillGammaScores(StrikeAnalytics& row, double forward, double theta, double theta_abs_min,
                      bool effective_ok);
+
+// Long-option diagnostics. Input gamma, annual theta and ask are per price unit.
+// Exposure is per contract; score and efficiency use the same multiplier in both legs.
+void FillLongGammaMetrics(StrikeAnalytics& row, double forward, double theta, double ask, double multiplier);
 
 enum class GammaRankKind { Classic, Effective };
 
