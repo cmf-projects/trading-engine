@@ -177,6 +177,26 @@ bool Books::Drop(std::uint32_t slot_id, const std::string& component_id) {
     return false;
 }
 
+void Books::DropMany(const std::unordered_set<std::string>& component_ids) {
+    if (component_ids.empty()) {
+        return;
+    }
+    for (SlotBooks& slot : slots_) {
+        const auto removed = std::erase_if(slot.books, [&](const Book& book) {
+            if (!component_ids.contains(book.component_id)) {
+                return false;
+            }
+            slot.book_positions_.erase(book.component_id);
+            return true;
+        });
+        if (removed != 0) {
+            for (std::size_t i = 0; i < slot.books.size(); ++i) {
+                slot.book_positions_.at(slot.books[i].component_id) = i;
+            }
+        }
+    }
+}
+
 void Books::Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry) {
     for (SlotBooks& slot : slots_) {
         if (slot.slot_id == slot_id) {

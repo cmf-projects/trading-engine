@@ -279,23 +279,24 @@ bool InstrumentState::NoteArrivals(const transport::BusTick& tick, double tick_s
 }
 
 bool InstrumentState::DropExpired(Books& books, int day) {
-    bool changed = false;
-    for (auto it = legs.begin(); it != legs.end();) {
-        if (it->expiry <= 0 || day <= it->expiry) {
-            ++it;
-            continue;
-        }
-        for (const SlotBooks& slot : books.slots()) {
-            books.Drop(slot.slot_id, it->component_id);
-        }
-        seen.erase(it->component_id);
+    std::unordered_set<std::string> expired;
+    for (const auto& leg : legs) {
+        if (leg.expiry > 0 && day > leg.expiry) {
+            expired.insert(leg.component_id);
 #if CMF_HOT_LOG
-        LOG_INFO("instrument drop {}", it->component_id);
+            LOG_INFO("instrument drop {}", leg.component_id);
 #endif
-        it = legs.erase(it);
-        changed = true;
+        }
     }
-    return changed;
+    if (expired.empty()) {
+        return false;
+    }
+    books.DropMany(expired);
+    for (const auto& id : expired) {
+        seen.erase(id);
+    }
+    std::erase_if(legs, [&](const LegDesc& leg) { return expired.contains(leg.component_id); });
+    return true;
 }
 
 void InstrumentState::Update(Books& books, const transport::BusTick& tick, VolMisprice& strategy,

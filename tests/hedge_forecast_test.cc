@@ -195,7 +195,7 @@ Reference StepHedge(const te::HedgeContract& c, const te::HedgeForecastMarket& m
         const double residual = delta + inventory;
         return std::abs(residual) > band ? std::llround(-residual) : 0LL;
     };
-    const auto starting = std::llround(c.starting_position.value_or(0));
+    const auto starting = std::llround(c.starting_position);
     const auto opening = starting + trade(c.futures_per_delta * c.delta, starting);
     Reference ref;
     for (int p = 0; p < cfg.paths; ++p) {
@@ -247,7 +247,7 @@ void DiscreteReviewGrid() {
                 const auto greeks = te::PriceDeltaGamma(c.right, c.option);
                 c.delta = greeks.delta;
                 c.gamma = greeks.gamma;
-                if (1800 * c.delta + *c.starting_position > residual)
+                if (1800 * c.delta + c.starting_position > residual)
                     low = c.option.strike;
                 else
                     high = c.option.strike;
@@ -393,7 +393,36 @@ void ReachableLiquidation() {
             CHECK(priced.initial == (right == te::OptionRight::Call ? 1 : 0));
             CHECK(priced.closing >= 0 && priced.closing <= 1);
             CHECK(std::abs(priced.closing - ref.closing.Mean(reference_paths)) <= tolerance);
-            CHECK(std::abs(priced.closing - exact) <= 5 * std::sqrt(exact * (1 - exact) / samples));
+            if (method == te::HedgeCostMethod::Analytical) {
+                const double sign = static_cast<int>(right);
+                CHECK(std::abs(priced.closing - exact) < 1e-12);
+                CHECK(priced.volume == priced.count);
+                CHECK(std::abs(priced.count - ref.count.Mean(reference_paths)) <=
+                      MeanTolerance(ref.count, reference_paths, reference_paths));
+                const auto dynamic = Forecast(c, market, 0, cfg);
+                CHECK(dynamic.closing == priced.closing && dynamic.rebalance == priced.rebalance);
+                auto short_option = c;
+                short_option.futures_per_delta = -1;
+                const auto mirrored = Forecast(short_option, market, .5, cfg);
+                CHECK(mirrored.initial == priced.initial && mirrored.rebalance == priced.rebalance &&
+                      mirrored.closing == priced.closing);
+
+                // The first review starts from executed inventory, while later
+                // reviews and liquidation depend only on the price process.
+                auto held = c;
+                held.starting_position = -sign;
+                held.delta = .5 * sign;
+                auto single = market;
+                single.holding_seconds = cfg.time_step_seconds + 1;
+                const auto from_hedged = Forecast(held, single, .5, cfg);
+                held.starting_position = 0;
+                const auto from_flat = Forecast(held, single, .5, cfg);
+                CHECK(from_hedged.initial == 0 && from_flat.initial == 0);
+                CHECK(from_hedged.closing == from_flat.closing && from_flat.count == from_flat.closing);
+                CHECK(std::abs(from_hedged.count + from_flat.count - 1) < 1e-12);
+            } else {
+                CHECK(std::abs(priced.closing - exact) <= 5 * std::sqrt(exact * (1 - exact) / samples));
+            }
             std::cout << "liquidation " << static_cast<int>(right) << ' ' << te::HedgeCostMethodName(method)
                       << " adjustment=" << priced.initial << " rebalance=" << priced.rebalance
                       << " closing=" << priced.closing << " reference=" << ref.closing.Mean(reference_paths)
@@ -404,7 +433,7 @@ void ReachableLiquidation() {
             CHECK(outside.initial == 0 && outside.rebalance == 0 && outside.closing == 5);
             const auto adjusted = Forecast(c, market, .5, cfg);
             CHECK(adjusted.initial >= 4 && adjusted.initial <= 5 && adjusted.closing <= 1);
-            c.starting_position.reset();
+            c.starting_position = 0;
         }
     }
 
