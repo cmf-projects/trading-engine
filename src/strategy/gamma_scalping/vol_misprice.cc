@@ -629,9 +629,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     quoted_ = false;
     hedge_greeks = {};
     hedge_residual = position.option == 0 ? position.future : NAN;
+    const Position accounted = market.accounted_position.value_or(position);
     Target target;
-    target.option = position.option;
-    target.future = position.future;
+    target.option = accounted.option;
+    target.future = accounted.future;
     target.quote = FindQuote(market.chain, expiry_date, strike, right == OptionRight::Call, option_component_id_);
     auto& quote = target.quote;
     const ExpiryNode* node = ActiveExpiry(market.chain, expiry_date);
@@ -647,15 +648,14 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     const double forward = future ? 0.5 * (future->bid + future->ask) : 0.0;
     double cost_ticks = hedge_cost_ticks;
     const auto apply_hedge = [&](double scale, DeltaGamma greeks, HedgeAction action) {
-        const auto decision = DecideDeltaHedge(*this, scale, greeks, position.future,
+        const auto decision = DecideDeltaHedge(*this, scale, greeks, accounted.future,
                                                 node->future_tick, cost_ticks, action);
-        hedge_residual = decision.residual;
         live_hedge_band = decision.band;
         // The close-now PnL pays for unwinding the current hedge after the option sale.
         const bool closing_option = pnl_exit && position.option > 0 &&
             (target.option == 0 || market.option_sell_pending);
         if (!market.future_order_pending && !closing_option) {
-            target.future = position.future + decision.order;
+            target.future = accounted.future + decision.order;
         }
     };
     if (update_market) {
@@ -796,8 +796,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
         if (hedge_greeks.value && (quote.option || !option_component_id_.empty())) {
             const auto& component = quote.option ? quote.option->component_id : option_component_id_;
-            const double scale = position.option * entry.FuturesPerOptionDelta(component);
-            apply_hedge(scale, {hedge_greeks.delta(), hedge_greeks.gamma()}, HedgeAction::Rebalance);
+            const double futures_per_delta = entry.FuturesPerOptionDelta(component);
+            const DeltaGamma greeks{hedge_greeks.delta(), hedge_greeks.gamma()};
+            hedge_residual = position.future + (position.option * futures_per_delta) * greeks.delta;
+            apply_hedge(accounted.option * futures_per_delta, greeks, HedgeAction::Rebalance);
         }
     };
     if (active.strikes.empty() && nearby.empty() && !use_svi) {
