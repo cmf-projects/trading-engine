@@ -9,6 +9,7 @@
 #include "book/chain.hpp"
 
 #include <cstdint>
+#include <cmath>
 
 namespace te {
 
@@ -21,6 +22,12 @@ struct Target {
     int option = 0;
     double future = 0;
 };
+
+// IOC quantity from a futures target. Shared with hypothetical hedge trades.
+inline int FuturesOrderQuantity(double difference) {
+    if (!std::isfinite(difference) || std::abs(difference) >= 1000000000.5) return 0;
+    return static_cast<int>(std::llround(difference));
+}
 
 struct Market {
     // Borrowed for the synchronous strategy and diagnostic calls on this tick.

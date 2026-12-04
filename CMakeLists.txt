@@ -85,6 +85,7 @@ add_library(te_strategy
   src/strategy/gamma_scalping/smile_validator.cc
   src/strategy/gamma_scalping/option_spread.cc
   src/strategy/gamma_scalping/gamma_score.cc
+  src/strategy/gamma_scalping/hedge_forecast.cc
   src/strategy/gamma_scalping/hedge_cost.cc
   src/strategy/gamma_scalping/break_even.cc
   src/strategy/gamma_scalping/dynamic_hedge.cc
@@ -166,6 +167,7 @@ te_test(chain te_strategy)
 te_test(orders te_consumer)
 te_test(gamma_score te_strategy)
 te_test(hedge_cost te_strategy)
+te_test(hedge_forecast te_strategy)
 te_test(break_even te_strategy)
 te_test(dynamic_hedge te_strategy)
 te_test(discrete_hedge te_strategy)

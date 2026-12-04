@@ -96,6 +96,8 @@ pnl_currency = "QUOTE"
 option_fx_to_pnl = 1.0
 future_fx_to_pnl = 1.0
 future_multiplier = 1.0
+# Комиссия за исполненный контракт фьючерса в валюте PnL.
+futures_fee_per_contract = 0.0
 # При разных валютах опционов можно указать курс по component_id.
 # option_fx_overrides = { "EUCO_SI_20260612_PS_EU_P_1p1575_0" = 0.92 }
 # Комиссии в pnl_currency за ОДИН открытый или закрытый контракт.
@@ -110,6 +112,22 @@ option_exit_commission = 0.0
 dir = "dump"
 # Число исполнений в пачке записи TSV. При значении <= 0 используется 20.
 batch_trades = 20
+
+# Прогноз для входа expected_pnl. Стоимость сделки равна половине текущего
+# спреда фьючерса в валюте PnL плюс futures_fee_per_contract.
+# Начальный хедж округляется до целого контракта, на выходе закрывается остаток.
+# count и volume в gamma_scores.tsv относятся только к ребалансировкам.
+# При ожидаемом числе сделок < 1 аналитика отмечает few_expected_rebalances.
+[hedge_cost]
+enabled = true
+method = "analytical" # analytical / monte_carlo
+
+# market и svi фиксируют исходную IV. effective переносит обученную улыбку
+# по доходности фьючерса и оставшемуся сроку. В момент выхода — только закрытие.
+[hedge_cost.monte_carlo]
+paths = 1000
+time_step_seconds = 60
+seed = 42
 
 [smile]
 approximation = "spline"

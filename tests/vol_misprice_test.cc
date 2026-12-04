@@ -10,6 +10,8 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <filesystem>
+#include <unistd.h>
 
 namespace {
 
@@ -1037,6 +1039,17 @@ void TestExpectedPnlEntry() {
     CHECK(std::abs(strategy.filter.level - strategy.fair_vol) < strategy.edge_in);
     CHECK(strategy.strike == 115 && strategy.right == te::OptionRight::Put);
     const auto held = strategy;
+    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+        strategy = initial;
+        strategy.entry.hedge_cost = {false, method, 100, 18000, 42};
+        strategy.entry.futures_fee_per_contract = .12;
+        CHECK(enter().size() == 1 && strategy.strike == 115);
+        strategy.entry.hedge_cost.enabled = true;
+        CHECK(enter().size() == 1 && strategy.strike == 100);
+        for (const auto& [book, d] : strategy.entry_decisions) {
+            CHECK(d.hedge && Near(d.expected_net_pnl, d.pnl.net() - d.hedge->total(), 1e-12));
+        }
+    }
     strategy = initial;
     strategy.entry.option_exit_commissions["call100"] = 2;
     buys = enter();
@@ -1315,6 +1328,48 @@ void TestEntryWithOnlySmileIv() {
         CHECK(orders.size() == 1 && orders.front().component_id == "P110" &&
               orders.front().side == transport::BusSide::Buy && orders.front().qty == 2 &&
               Near(te::PriceToDouble(orders.front().price, kTick).value_or(0), 10.0001, 1e-12));
+        if (mode == "svi") {
+            auto simulated = strategy;
+            simulated.entry.option_multiplier = 200;
+            simulated.entry.future_multiplier = 2;
+            simulated.entry.future_fx_to_pnl = 2;
+            simulated.entry.futures_fee_per_contract = .01;
+            simulated.entry.hedge_cost = {true, te::HedgeCostMethod::MonteCarlo, 64, 900, 77};
+            (void)simulated.OnTick(market, {});
+            auto svi = simulated.entry_decisions.at(&put);
+            CHECK(svi.hedge && svi.hedge->volume > 0);
+
+            char checkpoint[] = "/tmp/te-forecast-dynamics-XXXXXX";
+            const int fd = mkstemp(checkpoint);
+            CHECK(fd >= 0);
+            if (fd < 0) return;
+            close(fd);
+            settings.dynamics.model_path = checkpoint;
+            settings.greeks_mode = "effective";
+            settings.dynamics.mode = "frozen";
+            te::DynamicsSlice trained;
+            trained.state.coefficients << .7, -.3;
+            trained.state.trained = true;
+            trained.state.observations = 900;
+            te::SaveDynamics(settings.dynamics, {{date, trained}});
+            simulated.InitializeSmile(settings);
+            std::filesystem::remove(checkpoint);
+            (void)simulated.OnTick(market, {});
+            const auto eff = simulated.entry_decisions.at(&put);
+            CHECK(eff.hedge && svi.hedge && eff.hedge->volume != svi.hedge->volume);
+            CHECK(Near(svi.pnl.gamma_pnl, eff.pnl.gamma_pnl, 1e-8));
+            CHECK(simulated.dynamics.slices().at(date).state.observations == 900);
+            const auto& fit = simulated.svi_expiries.at(date).smile;
+            const auto greeks = simulated.dynamics.Greeks(date, te::OptionRight::Put,
+                {100, 110, NAN, expiry, 1}, &fit);
+            CHECK(greeks.mode == "effective");
+            CHECK(eff.hedge && Near(eff.hedge->initial, .01 * std::abs(std::round(100 * greeks.delta())), 1e-12));
+            simulated.entry.hedge_cost.method = te::HedgeCostMethod::Analytical;
+            (void)simulated.OnTick(market, {});
+            const auto& analytical = simulated.entry_decisions.at(&put).hedge;
+            const double sd = 100 * greeks.gamma() * 100 * .4 * std::sqrt(1. / 365);
+            CHECK(analytical && Near(analytical->count, sd * sd / .25, 1e-7));
+        }
         const auto decision = strategy.entry_decisions.find(&put);
         CHECK(decision != strategy.entry_decisions.end() && decision->second.result == "selected" &&
               Near(decision->second.pnl.net(), .09086, .00002));

@@ -61,7 +61,7 @@ void AssessGates(const StrikeOffer& offer, const RankPolicy& policy, StrikeCandi
                     Finite(offer.delta, offer.gamma, offer.theta, offer.vega, offer.vanna, offer.volga);
     const bool sticky = offer.greeks_model == DeltaHedgeModel::StickyMoneyness;
     row.effective_model_ok = !sticky || (offer.smile_ok && Finite(offer.delta_effective, offer.gamma_effective));
-    row.gamma_positive = sticky ? row.effective_model_ok && offer.gamma_effective > 0.0 : Pos(offer.gamma);
+    row.gamma_positive = Pos(offer.gamma);
     row.forecast_ok =
         offer.forecast_valid && NonNeg(offer.forecast_rv) &&
         (!offer.forecast_has_integrated || NonNeg(offer.forecast_integrated_variance)) &&
@@ -337,7 +337,7 @@ void PriceQuantity(const StrikeOffer& offer, const RankPolicy& policy, double qu
     input.delta_threshold = hedge.dynamic_delta_threshold;
     input.threshold_kind = ThresholdKind::Dynamic;
     input.forward = offer.forward;
-    input.position_gamma = sticky ? position.gamma_effective : position.gamma;
+    input.position_gamma = position.gamma;
     input.position_theta = -std::abs(position.theta);
     input.gamma_in_futures = sticky ? futures->gamma_effective : futures->gamma;
     input.option_round_trip = round_trip->round_trip;

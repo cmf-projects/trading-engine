@@ -85,6 +85,9 @@ void TestLedger() {
     cfg.dump_dir = dir;
     cfg.population_id = "sample";
     cfg.qty = 3;
+    cfg.future_multiplier = 5;
+    cfg.future_fx_to_pnl = 2;
+    cfg.futures_fee_per_contract = .75;
     cfg.smile.svi_max_quote_age_ns = 10;
     cfg.pnl_currency = "EUR";
     cfg.option_multiplier = 1;
@@ -116,14 +119,28 @@ void TestLedger() {
                       {.option = true, .sign = -1, .decision_mid = 10, .decision_time_ns = 100});
         dump.NoteRisk(slot, 110, strategy, {});
         dump.NoteOptionSpreads(slot, 111);
+        // Record a nonzero hypothetical hedge, then book a futures round trip.
+        te::HedgeForecast forecast;
+        forecast.initial = 75;
+        forecast.rebalance = 25;
+        forecast.closing = 75;
+        strategy.entry_decisions.emplace(&book, te::VolMisprice::EntryDecision{
+            {202, -2, 5}, .2, "selected", forecast, 20});
+        const te::GammaQuote q{&book, 20260612, te::OptionRight::Call, 100, 100, 12, .2, {}};
+        dump.NoteGamma(1, 112, std::span(&q, 1), strategy);
+        dump.NoteFill(1, 120, 3, "future", 2, {11, 0}, {.option=false, .sign=1, .decision_mid=10});
+        dump.NoteFill(1, 130, 4, "future", 2, {9, 0}, {.option=false, .sign=-1, .decision_mid=10});
         dump.Finish(strategy);
     }
     const auto summary = Read(path / "summary.txt");
     CHECK(summary.find("actual_option_spread_cost 120\n") != summary.npos);
     CHECK(summary.find("option_commission 4.5\n") != summary.npos);
     for (auto key : {"cash", "realized_pnl", "pnl"}) {
-        CHECK(summary.find(std::string("\n") + key + " -124.5\n") != summary.npos);
+        CHECK(summary.find(std::string("\n") + key + " -167.5\n") != summary.npos);
     }
+    const auto gamma = Read(path / "gamma_scores.tsv");
+    CHECK(gamma.find("expected_hedge_cost") != gamma.npos);
+    CHECK(gamma.find("\tselected\tanalytical\t0\t0\t75\t25\t75\t175\t195\t") != gamma.npos);
     auto risk = Read(path / "hedge_risk.tsv");
     CHECK(risk.find("\t-61.5\t") != risk.npos && risk.find("\t-124.5\t") != risk.npos);
     auto expected = Read(path / "option_spread_estimates.tsv");

@@ -11,7 +11,24 @@ namespace te {
 
 enum class EntryMode { IvGap, ExpectedPnl };
 
+enum class HedgeCostMethod { Analytical, MonteCarlo };
+
+inline const char* HedgeCostMethodName(HedgeCostMethod method) {
+    return method == HedgeCostMethod::Analytical ? "analytical" : "monte_carlo";
+}
+
+struct HedgeCostSettings {
+    bool enabled = true;
+    HedgeCostMethod method = HedgeCostMethod::Analytical;
+    int paths = 1000;
+    int time_step_seconds = 60;
+    std::uint64_t seed = 42;
+};
+
 struct OptionEntrySettings {
+    HedgeCostSettings hedge_cost;
+    double future_fx_to_pnl = 1, future_multiplier = 1;
+    double futures_fee_per_contract = 0;
     EntryMode entry_mode = EntryMode::IvGap;
     double holding_seconds = 0;
     double option_multiplier = 1;
@@ -70,7 +87,6 @@ struct Config : OptionEntrySettings {
     std::string dump_dir = "dump";
     int dump_batch_trades = 20;
     std::string pnl_currency = "QUOTE";
-    double future_fx_to_pnl = 1, future_multiplier = 1;
 };
 
 // Reads uds_path and population_id. The feed keys are optional and keep the

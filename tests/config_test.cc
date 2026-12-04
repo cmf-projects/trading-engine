@@ -64,9 +64,17 @@ hedge_max_residual_pct = 1.25
 [strategy.dump]
 dir = '/tmp/dump "quoted"'
 diagnostics = "brief"
+futures_fee_per_contract = 0.75
 option_multipliers = { 'opt."1"' = 10.25 }
 option_fx_overrides = { 'opt."1"' = 1.25 }
 option_exit_commissions = { 'opt."1"' = 0.125 }
+[hedge_cost]
+enabled = false
+method = "monte_carlo"
+[hedge_cost.monte_carlo]
+paths = 321
+time_step_seconds = 17
+seed = 1234567890123
 [smile]
 approximation = "svi"
 greeks_mode = "svi"
@@ -88,6 +96,10 @@ model_path = '/tmp/model "quoted".json'
     CHECK(result.option_fx_overrides == source.option_fx_overrides &&
           result.option_exit_commissions == source.option_exit_commissions);
     CHECK(result.smile.svi_grid_points == 51 && result.smile.dynamics.model_path == source.smile.dynamics.model_path);
+    CHECK(result.futures_fee_per_contract == 0.75);
+    CHECK(!result.hedge_cost.enabled && result.hedge_cost.method == te::HedgeCostMethod::MonteCarlo);
+    CHECK(result.hedge_cost.paths == 321 && result.hedge_cost.time_step_seconds == 17 &&
+          result.hedge_cost.seed == 1234567890123);
     std::ostringstream second;
     te::WriteConfig(second, result);
     CHECK(text.str() == second.str());
@@ -149,6 +161,16 @@ void TestEntryConfig() {
         return cfg;
     };
     CHECK(load("").entry_mode == te::EntryMode::IvGap);
+    const auto mc = load("[strategy.dump]\nfutures_fee_per_contract=1.5\n[hedge_cost]\nenabled=false\n"
+                         "method='monte_carlo'\n[hedge_cost.monte_carlo]\npaths=64\ntime_step_seconds=2\nseed=0");
+    CHECK(!mc.hedge_cost.enabled && mc.hedge_cost.method == te::HedgeCostMethod::MonteCarlo &&
+          mc.hedge_cost.paths == 64 && mc.hedge_cost.time_step_seconds == 2 && mc.hedge_cost.seed == 0);
+    CHECK(mc.futures_fee_per_contract == 1.5 && load("").hedge_cost.enabled);
+    ExpectThrow(base + "[hedge_cost]\nmethod='mc'", "method");
+    ExpectThrow(base + "[hedge_cost.monte_carlo]\npaths=0", "paths");
+    ExpectThrow(base + "[hedge_cost.monte_carlo]\ntime_step_seconds=-1", "time_step_seconds");
+    ExpectThrow(base + "[hedge_cost.monte_carlo]\nseed=-1", "seed");
+    ExpectThrow(base + "[strategy.dump]\nfutures_fee_per_contract=-1", "futures_fee_per_contract");
     const auto cfg = load("entry_mode='expected_pnl'\nholding_seconds=3600\n[strategy.dump.option_exit_commissions]\nA=0.5");
     CHECK(cfg.entry_mode == te::EntryMode::ExpectedPnl && cfg.holding_seconds == 3600);
     CHECK(cfg.OptionExitCommission("A") == .5 && cfg.OptionExitCommission("B") == 0);

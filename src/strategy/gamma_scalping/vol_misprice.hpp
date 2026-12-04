@@ -1,6 +1,7 @@
 #pragma once
 #include <unordered_map>
 #include "strategy/gamma_scalping/smile_dynamics.hpp"
+#include "strategy/gamma_scalping/hedge_forecast.hpp"
 
 // Vol mispricing. One future and one option.
 //
@@ -59,9 +60,7 @@ struct GammaQuote {
     SelectedGreeks greeks;
 };
 
-enum class HedgeSpreadMode { Fixed, Current, Median, P90 };
-
-class VolMisprice final : public Strategy {
+class VolMisprice final : public Strategy, public HedgeBandPolicy {
 public:
     // Last realized vol. Zero until at least rv_bars bars have been accumulated.
     double fair_vol = 0;
@@ -77,6 +76,8 @@ public:
         OptionPnL pnl;
         double break_even_rv;
         std::string_view result;
+        std::optional<HedgeForecast> hedge;
+        double expected_net_pnl = NAN;
     };
     std::unordered_map<const Book*, EntryDecision> entry_decisions;
     [[nodiscard]] int EntryQuantity() const { return std::max(0, std::min(qty, position_limit)); }
@@ -100,15 +101,9 @@ public:
     };
     std::map<int, ExpiryFit> svi_expiries;
     bool allow_reduce_on_invalid_smile = true;
-    // Positive in Fixed spread mode: fixed band in futures.
-    double hedge_band = 0.2;
     // Round-trip cost in price ticks for the dynamic band in Fixed spread mode.
     double hedge_cost_ticks = 1;
-    HedgeSpreadMode hedge_spread_mode = HedgeSpreadMode::Fixed;
     std::uint32_t hedge_spread_window_days = 7;
-    // How many round trips the euro move must be worth before a rehedge.
-    double hedge_multiple = 12;
-    std::optional<double> hedge_max_residual_pct;
     // Band used on the last hedge decision.
     double live_hedge_band = 0.2;
     OptionRight right = OptionRight::Call;
@@ -134,13 +129,9 @@ public:
     // True when the last OnTick updated the filter from a two-sided book.
     [[nodiscard]] bool quoted() const noexcept { return quoted_; }
 
-    [[nodiscard]] bool UsesFixedHedgeBand() const noexcept {
-        return hedge_spread_mode == HedgeSpreadMode::Fixed && hedge_band > 0.0;
-    }
-
 private:
     std::optional<std::pair<double, OptionRight>> ChooseLongOption(const ExpiryNode&, std::uint64_t now,
-            double forward, const RawSviSmile*, bool restricted, bool cache_greeks);
+            const HedgeForecastMarket&, const RawSviSmile*, bool restricted, bool cache_greeks);
     // The historical estimate uses one observation per minute, grouped by UTC hour.
     double EstimateHedgeCostTicks(double current_ticks, const std::string& component, std::uint64_t time_ns);
     struct SpreadSample {

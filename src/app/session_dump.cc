@@ -96,7 +96,11 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
             << "time_ns\tinstrument\texpiry\tstrike\tright\tforward\task\tmultiplier\trequested\tactual\tfallback"
                "\tiv\tgamma\ttheta_annual\tgamma_effective\tgamma_exposure\tgamma_efficiency\tgamma_theta_"
                "ratio\tbase_break_even_rv\tforecast_rv\tholding_seconds\tentry_qty\tgamma_pnl\ttheta_cost"
-               "\toption_cost\texpected_pnl\tbreak_even_rv\tentry_result\n";
+               "\toption_cost\texpected_pnl\tbreak_even_rv\tentry_result"
+               "\thedge_cost_method\texpected_hedge_count\texpected_hedge_volume\tinitial_hedge_cost"
+               "\texpected_rebalance_cost\texpected_closing_hedge_cost\texpected_hedge_cost"
+               "\texpected_pnl_before_hedge\thedge_cost_stddev\thedge_cost_p50\thedge_cost_p90"
+               "\thedge_cost_p95\thedge_cost_us\tfew_expected_rebalances\n";
     }
     for (const auto& q : rows) {
         const auto& id = q.book->component_id;
@@ -115,10 +119,18 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
             << row.gamma_score.value_or(NAN) << '\t' << row.break_even_rv.value_or(NAN);
         const auto decision = strategy.entry_decisions.find(q.book);
         const auto* d = decision == strategy.entry_decisions.end() ? nullptr : &decision->second;
+        const auto* h = d && d->hedge ? &*d->hedge : nullptr;
         out << '\t' << strategy.fair_vol << '\t' << strategy.entry.holding_seconds << '\t' << strategy.EntryQuantity()
             << '\t' << (d ? d->pnl.gamma_pnl : NAN) << '\t' << (d ? -d->pnl.theta_pnl : NAN)
-            << '\t' << (d ? d->pnl.round_trip_cost : NAN) << '\t' << (d ? d->pnl.net() : NAN)
-            << '\t' << (d ? d->break_even_rv : NAN) << '\t' << (d ? d->result : "not_evaluated") << '\n';
+            << '\t' << (d ? d->pnl.round_trip_cost : NAN) << '\t' << (d ? d->expected_net_pnl : NAN)
+            << '\t' << (d ? d->break_even_rv : NAN) << '\t' << (d ? d->result : "not_evaluated")
+            << '\t' << (!cfg_.hedge_cost.enabled ? "disabled" : HedgeCostMethodName(cfg_.hedge_cost.method))
+            << '\t' << (h ? h->count : NAN) << '\t' << (h ? h->volume : NAN)
+            << '\t' << (h ? h->initial : NAN) << '\t' << (h ? h->rebalance : NAN) << '\t' << (h ? h->closing : NAN)
+            << '\t' << (h ? h->total() : NAN) << '\t' << (d ? d->pnl.net() : NAN)
+            << '\t' << (h ? h->stddev : NAN) << '\t' << (h ? h->p50 : NAN)
+            << '\t' << (h ? h->p90 : NAN) << '\t' << (h ? h->p95 : NAN) << '\t' << (h ? h->elapsed_us : NAN)
+            << '\t' << (h && h->few_expected_rebalances) << '\n';
     }
 }
 void SessionDump::NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy) {
@@ -224,9 +236,13 @@ void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::ui
         slot.peak_premium_pnl = std::max(slot.peak_premium_pnl, slot.long_premium_pnl);
         slot.short_option_opened |= holding.qty + signed_qty < 0;
     } else {
+        const double fee = qty * cfg_.futures_fee_per_contract;
+        slot.cash -= fee;
+        holding.cash -= fee;
+        holding.realized -= fee;
         ++slot.hedge_fills;
         slot.hedge_volume += qty;
-        slot.hedge_cost += signed_qty * (fill.price - order.decision_mid) * fill.scale;
+        slot.hedge_cost += signed_qty * (fill.price - order.decision_mid) * fill.scale + fee;
     }
     ApplyInventory(holding.qty, holding.avg, holding.realized, signed_qty, fill.price, fill.scale);
     if (slot.fill_count++ == 0) {

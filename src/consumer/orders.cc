@@ -25,11 +25,7 @@ void Push(std::vector<TouchOrder>& out, const Book* book, int diff) {
 void OrdersForTarget(const Target& want, const Position& have, const Book* option, const Book* future,
                      std::vector<TouchOrder>& out) {
     Push(out, option, want.option - have.option);
-    const long long futures = std::llround(want.future - have.future);
-    if (futures > 1000000000LL || futures < -1000000000LL) {
-        return;
-    }
-    Push(out, future, static_cast<int>(futures));
+    Push(out, future, FuturesOrderQuantity(want.future - have.future));
 }
 
 void ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position& position) {
