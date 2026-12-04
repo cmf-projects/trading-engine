@@ -196,6 +196,57 @@ void TestLedgerBatchesAndReversal() {
     std::filesystem::remove_all(dir);
 }
 
+void TestHedgeRiskUsesExecutedPosition() {
+    char dir[] = "/tmp/hedge-risk-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    te::Config cfg;
+    cfg.dump_dir = dir;
+    cfg.population_id = "risk";
+    cfg.option_multipliers["call"] = 4;
+    cfg.option_fx_overrides["call"] = 2;
+    cfg.future_multiplier = cfg.future_fx_to_pnl = 2;
+    te::SlotBooks slot;
+    slot.slot_id = 1;
+    slot.books = {MakeBook(99, 101), MakeBook(8, 8)};
+    slot.books[0].component_id = "future";
+    slot.books[1].component_id = "call";
+    const te::Leg legs[] = {
+        {&slot.books[0], 1, te::LegKind::Future, 20260612, 0},
+        {&slot.books[1], 1, te::LegKind::Call, 20260612, 100},
+    };
+    slot.chain = te::BuildChain(legs);
+    te::VolMisprice strategy;
+    strategy.entry = cfg;
+    strategy.expiry = 1;
+    strategy.strike = 100;
+    strategy.fair_vol = .35;
+    const te::Position filled{.option = 5, .future = -2};
+    te::Market market{slot.chain, 100};
+    market.option_order_pending = market.future_order_pending = true;
+    market.accounted_position = te::Position{.option = 10, .future = -10};
+    const auto target = strategy.OnTick(market, filled);
+    CHECK(strategy.hedge_greeks.value.has_value());
+    const double expected = 10 * strategy.hedge_greeks.delta() - 2;
+    {
+        te::SessionDump dump(cfg, 1);
+        dump.NoteRisk(slot, market.time_ns, strategy, filled, target.quote);
+        CHECK(dump.Finish(strategy));
+    }
+    std::istringstream risk(Read(std::filesystem::path(dir) / "risk" / "1" / "hedge_risk.tsv"));
+    std::string row;
+    std::getline(risk, row);
+    std::getline(risk, row);
+    std::istringstream fields(row);
+    for (int i = 0; i < 5; ++i) {
+        std::getline(fields, row, '\t');
+    }
+    int option = 0;
+    double future = 0, residual = 0;
+    CHECK(static_cast<bool>(fields >> option >> future >> residual));
+    CHECK(option == 5 && future == -2 && std::abs(residual - expected) < 1e-12);
+    std::filesystem::remove_all(dir);
+}
+
 void TestDumpReuseAndFinalFailure() {
     char dir[] = "/tmp/option-dump-test-XXXXXX";
     CHECK(mkdtemp(dir));
@@ -256,6 +307,7 @@ int main() {
     TestFill();
     TestLedger();
     TestLedgerBatchesAndReversal();
+    TestHedgeRiskUsesExecutedPosition();
     TestDumpReuseAndFinalFailure();
     return failures ? 1 : 0;
 }

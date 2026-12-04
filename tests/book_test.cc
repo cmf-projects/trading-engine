@@ -199,6 +199,49 @@ void TestBookLookupSurvivesGrowthDropAndRebind() {
     CHECK(quote.option && quote.option == books.Find(1, "option") && quote.option->bids.front().price.whole == 9);
 }
 
+void TestBatchDropPreservesSlotsAndQuotes() {
+    te::Books books;
+    const std::string ids[] = {"expired-a", "future", "expired-b", "option"};
+    books.Prepare(2, ids);
+
+    transport::BusTick tick;
+    tick.pop_ts_ns = 123;
+    tick.books = {Keyframe("expired-a", {Lvl(1, 1)}, {}), Keyframe("future", {Lvl(99, 3)}, {Lvl(101, 2)}),
+                  Keyframe("expired-b", {Lvl(2, 1)}, {}), Keyframe("option", {Lvl(8, 4)}, {Lvl(9, 5)})};
+    tick.n_books = tick.books.size();
+    tick.slots.resize(2);
+    tick.slots[0].slot_id = 1;
+    tick.slots[1].slot_id = 2;
+    books.Apply(tick);
+
+    const std::unordered_set<std::string> expired{"expired-a", "expired-b", "unknown"};
+    books.DropMany(expired);
+    books.DropMany(expired);
+    constexpr int expiry = 20260615;
+    const te::LegDesc legs[] = {
+        {"future", 1, te::LegKind::Future, expiry, 0},
+        {"option", 1, te::LegKind::Call, expiry, 100},
+    };
+    for (const auto& slot : books.slots()) {
+        CHECK(slot.books.size() == 2);
+        CHECK(books.Find(slot.slot_id, "expired-a") == nullptr);
+        CHECK(books.Find(slot.slot_id, "expired-b") == nullptr);
+        if (slot.books.size() != 2) continue;
+        CHECK(slot.books[0].component_id == "future" && slot.books[1].component_id == "option");
+        books.Bind(slot.slot_id, legs);
+        const auto quote = te::FindQuote(*books.chain(slot.slot_id), expiry, 100, true);
+        CHECK(quote.future == &slot.books[0] && quote.option == &slot.books[1]);
+        CHECK(slot.books[0].bids.front().qty == 3 && slot.books[0].asks.front().qty == 2);
+        CHECK(slot.books[1].bids.front().price.whole == 8 && slot.books[1].fresh(123, 0));
+    }
+    tick.books = {Keyframe("expired-b", {Lvl(3, 7)}, {})};
+    tick.n_books = 1;
+    books.Apply(tick);
+    const auto* added = books.Find(1, "expired-b");
+    CHECK(added && added->bids.front().qty == 7 && added->bids.front().price.whole == 3);
+    CHECK(books.Find(2, "expired-b") == nullptr); // A prepared slot still rejects new books.
+}
+
 }  // namespace
 
 int main() {
@@ -209,6 +252,7 @@ int main() {
     TestIgnoresStoragePastLivePrefix();
     TestTouchAge();
     TestBookLookupSurvivesGrowthDropAndRebind();
+    TestBatchDropPreservesSlotsAndQuotes();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

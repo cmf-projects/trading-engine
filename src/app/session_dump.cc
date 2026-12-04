@@ -54,9 +54,10 @@ SessionDump::~SessionDump() {
     for (auto& [id, slot] : slots_) {
         if (slot.directory_fd >= 0) {
             // Keep the slot locked until its streams have closed, even on exceptions.
-            for (auto* stream : {&slot.svi_log, &slot.risk_log, &slot.gamma_log, &slot.spread_log, &slot.exit_log}) {
-                if (stream->is_open()) {
-                    stream->close();
+            for (const auto& log : kDiagnosticLogs) {
+                auto& stream = slot.*log.stream;
+                if (stream.is_open()) {
+                    stream.close();
                 }
             }
             close(slot.directory_fd);
@@ -67,6 +68,14 @@ SessionDump::~SessionDump() {
 std::string SessionDump::Dir(std::uint32_t slot_id) const {
     const std::string root = cfg_.dump_dir.empty() ? "dump" : cfg_.dump_dir;
     return root + "/" + cfg_.population_id + "/" + std::to_string(slot_id);
+}
+
+std::string SessionDump::LogPath(std::uint32_t slot_id, std::ofstream Slot::*stream) const {
+    const auto log = std::ranges::find(kDiagnosticLogs, stream, &DiagnosticLog::stream);
+    if (log == kDiagnosticLogs.end()) {
+        throw std::logic_error("unregistered diagnostic log");
+    }
+    return Dir(slot_id) + "/" + log->name;
 }
 
 std::expected<void, std::string> SessionDump::BeginSlot(std::uint32_t slot_id, Slot& slot) {
@@ -90,13 +99,12 @@ std::expected<void, std::string> SessionDump::BeginSlot(std::uint32_t slot_id, S
     }
     // These files describe the current session. Some are only emitted in full mode,
     // or only when a particular strategy/approximation is active.
-    for (const auto* name : {"summary.txt", "option_spread_estimates.tsv", "gamma_exit.tsv", "gamma_scores.tsv",
-                             "svi_fits.tsv", "hedge_risk.tsv"}) {
+    const auto remove_old_file = [&](const char* name) -> std::expected<void, std::string> {
         const auto path = dir + "/" + name;
         const auto type = std::filesystem::symlink_status(path, error).type();
         if (type == std::filesystem::file_type::not_found) {
             error.clear();
-            continue;
+            return {};
         }
         if (!error && type != std::filesystem::file_type::regular && type != std::filesystem::file_type::symlink) {
             error = std::make_error_code(std::errc::invalid_argument);
@@ -105,9 +113,19 @@ std::expected<void, std::string> SessionDump::BeginSlot(std::uint32_t slot_id, S
             std::filesystem::remove(path, error);
         }
         if (error) {
-            close(fd);
             return DumpError("remove old dump file", path, error);
         }
+        return {};
+    };
+    auto status = remove_old_file("summary.txt");
+    for (const auto& log : kDiagnosticLogs) {
+        if (status) {
+            status = remove_old_file(log.name);
+        }
+    }
+    if (!status) {
+        close(fd);
+        return status;
     }
     slot.directory_fd = fd;
     return {};
@@ -129,7 +147,7 @@ void SessionDump::NoteOptionSpreads(const SlotBooks& books, std::uint64_t now) {
     auto& slot = SlotFor(books.slot_id);
     auto& out = slot.spread_log;
     if (!out.is_open()) {
-        out.open(Dir(books.slot_id) + "/option_spread_estimates.tsv");
+        out.open(LogPath(books.slot_id, &Slot::spread_log));
         if (!out) {
             throw std::runtime_error("cannot open option spread estimates");
         }
@@ -186,7 +204,7 @@ void SessionDump::NoteExit(std::uint32_t slot_id, const Market& market, Position
     const auto& d = *strategy.exit_decision;
     auto& out = SlotFor(slot_id).exit_log;
     if (!out.is_open()) {
-        out.open(Dir(slot_id) + "/gamma_exit.tsv");
+        out.open(LogPath(slot_id, &Slot::exit_log));
         if (!out) {
             throw std::runtime_error("cannot open gamma exit decisions");
         }
@@ -225,7 +243,7 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
                             const VolMisprice& strategy) {
     auto& out = SlotFor(slot_id).gamma_log;
     if (!out.is_open()) {
-        out.open(Dir(slot_id) + "/gamma_scores.tsv");
+        out.open(LogPath(slot_id, &Slot::gamma_log));
         if (!out) {
             throw std::runtime_error("cannot open gamma_scores.tsv");
         }
@@ -274,7 +292,7 @@ void SessionDump::NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMis
     auto& out = SlotFor(slot_id).svi_log;
     if (!out.is_open()) {
         const auto dir = Dir(slot_id);
-        out.open(dir + "/svi_fits.tsv");
+        out.open(LogPath(slot_id, &Slot::svi_log));
         if (!out) {
             throw std::runtime_error("cannot open SVI diagnostics in " + dir);
         }
@@ -335,8 +353,7 @@ void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::ui
         throw std::runtime_error("invalid venue fill price");
     }
     fill.price = *px;
-    fill.scale = order.option ? cfg_.OptionMultiplier(fill.instrument) * cfg_.OptionFx(fill.instrument)
-                              : cfg_.future_multiplier * cfg_.future_fx_to_pnl;
+    fill.scale = order.option ? cfg_.OptionPointValue(fill.instrument) : cfg_.FuturePointValue();
     fill.decision_mid = order.decision_mid;
     fill.decision_time_ns = order.decision_time_ns;
     Slot& slot = SlotFor(slot_id);
@@ -423,8 +440,7 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
     NoteBooks(books.slot_id, books.books);
     auto& out = slot.risk_log;
     if (!out.is_open()) {
-        const auto dir = Dir(books.slot_id);
-        out.open(dir + "/hedge_risk.tsv");
+        out.open(LogPath(books.slot_id, &Slot::risk_log));
         if (!out) {
             throw std::runtime_error("cannot open hedge risk diagnostics");
         }
@@ -693,12 +709,10 @@ std::expected<void, std::string> SessionDump::Finish(const VolMisprice& strategy
         if (status) {
             status = WriteTrades(slot_id, slot, true);
         }
-        for (const auto& [stream, name] : {
-                 std::pair{&slot.svi_log, "svi_fits.tsv"}, std::pair{&slot.risk_log, "hedge_risk.tsv"},
-                 std::pair{&slot.gamma_log, "gamma_scores.tsv"}, std::pair{&slot.spread_log, "option_spread_estimates.tsv"},
-                 std::pair{&slot.exit_log, "gamma_exit.tsv"}}) {
-            if (stream->is_open()) {
-                auto closed = CloseOutput(*stream, dir + "/" + name);
+        for (const auto& log : kDiagnosticLogs) {
+            auto& stream = slot.*log.stream;
+            if (stream.is_open()) {
+                auto closed = CloseOutput(stream, dir + "/" + log.name);
                 if (status && !closed) {
                     status = std::move(closed);
                 }

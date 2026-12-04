@@ -45,7 +45,7 @@ struct HedgeContract {
     double delta, gamma;      // selected per-option greeks at the decision
     std::optional<FrozenSmileDynamics> dynamics;
     // Executed whole futures lots. An entry forecast starts from zero.
-    std::optional<double> starting_position{};
+    double starting_position = 0;
 };
 
 struct HedgeForecastMarket {
