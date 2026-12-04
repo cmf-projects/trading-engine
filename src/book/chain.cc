@@ -377,7 +377,7 @@ Chain BuildChain(std::span<const Leg> legs, bool by_option_expiry) {
     return chain;
 }
 
-ChainQuote FindQuote(const Chain& chain, int expiry, double strike, bool call) {
+ChainQuote FindQuote(const Chain& chain, int expiry, double strike, bool call, std::string_view component_id) {
     const ExpiryNode* node = nullptr;
     if (expiry == 0) {
         if (chain.expiries.size() == 1) {
@@ -401,13 +401,13 @@ ChainQuote FindQuote(const Chain& chain, int expiry, double strike, bool call) {
         if (std::abs(level.strike - strike) > kStrikeTol) {
             continue;
         }
-        if (call) {
-            quote.option = level.call;
-            quote.option_tick = level.call_tick;
-        } else {
-            quote.option = level.put;
-            quote.option_tick = level.put_tick;
+        const Book* option = call ? level.call : level.put;
+        if (!option || (!component_id.empty() && option->component_id != component_id)) {
+            continue;
         }
+        quote.option = option;
+        quote.option_tick = call ? level.call_tick : level.put_tick;
+        quote.option_expiry = level.option_expiry ? level.option_expiry : node->expiry;
         break;
     }
     return quote;

@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace te {
@@ -58,6 +59,11 @@ struct SlotBooks {
     // After Prepare, the book vector does not grow. Chain pointers stay valid.
     bool prepared = false;
     Chain chain;
+
+private:
+    friend class Books;
+    // Offsets survive vector reallocations when a new instrument arrives.
+    std::unordered_map<std::string, std::size_t> book_positions_;
 };
 
 class Books {
@@ -80,6 +86,7 @@ public:
     [[nodiscard]] const Book* Find(std::uint32_t slot_id, const std::string& component_id) const;
 
 private:
+    static Book* EnsureBook(SlotBooks&, const std::string& component_id);
     std::vector<SlotBooks> slots_;
 };
 

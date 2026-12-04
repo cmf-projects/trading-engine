@@ -138,8 +138,15 @@ public:
     [[nodiscard]] bool quoted() const noexcept { return quoted_; }
 
 private:
-    std::optional<std::pair<double, OptionRight>> ChooseLongOption(const ExpiryNode&, std::uint64_t now,
-            const HedgeForecastMarket&, const RawSviSmile*, bool restricted, bool cache_greeks);
+    struct OptionChoice {
+        const Book* book;
+        double strike;
+        OptionRight right;
+        double tick;
+        int expiry;
+    };
+    std::optional<OptionChoice> ChooseLongOption(const ExpiryNode&, std::uint64_t now,
+            const HedgeForecastMarket&, const RawSviSmile*, bool restricted, bool full_diagnostics);
     HedgeContract MakeHedgeContract(Black76, OptionRight, int date, double futures_per_delta,
                                     const SelectedGreeks&, const RawSviSmile*) const;
     void EvaluateLongExit(Target&, const Market&, const ChainQuote&, const HedgeForecastMarket&,
@@ -159,11 +166,13 @@ private:
     // Kalman level of a call or put that is not the contract in `filter`.
     // `filter` itself is the level of strike/right once one has been chosen.
     struct SideLevel {
+        std::string component_id;
         double strike = 0;
         OptionRight right = OptionRight::Call;
         VolFilter filter;
     };
     std::vector<SideLevel> sides_;
+    std::string option_component_id_;
     // Read by GammaQuotes immediately after this tick. Keys refer to slot-owned books.
     std::unordered_map<const Book*, double> observed_iv_;
     struct CandidateGreeks {
@@ -176,7 +185,7 @@ private:
     std::unordered_map<const Book*, CandidateGreeks> candidate_greeks_;
     // Quotes outside the legacy trading filter (warm-up and inactive expiries).
     std::map<int, std::map<std::pair<double, OptionRight>, SviQuoteFilter>> diagnostic_filters_;
-    [[nodiscard]] SideLevel& FindSide(double strike, OptionRight side);
+    [[nodiscard]] SideLevel& FindSide(std::string_view component_id, double strike, OptionRight side);
 
     bool quoted_ = false;
     bool has_mid_ = false;

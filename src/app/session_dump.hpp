@@ -11,6 +11,7 @@
 #include "transport/bus_messages.hpp"
 
 #include <cstdint>
+#include <expected>
 #include <fstream>
 #include <string>
 #include <unordered_map>
@@ -21,7 +22,11 @@ namespace te {
 class SessionDump {
 public:
     SessionDump(const Config& cfg, double tick_size);
+    ~SessionDump();
+    SessionDump(const SessionDump&) = delete;
+    SessionDump& operator=(const SessionDump&) = delete;
 
+    [[nodiscard]] std::expected<void, std::string> Begin(std::uint32_t slot_id);
     void NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::uint64_t order_id, std::string instrument,
                   std::uint64_t qty, transport::BusPrice price, const LiveOrder& order);
     // Last two-sided mid of an instrument that already has a fill. Empty sides keep the previous mid.
@@ -32,8 +37,8 @@ public:
                    const VolMisprice& strategy);
     void NoteExit(std::uint32_t slot_id, const Market&, Position seen, const VolMisprice&);
     void NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy);
-    void NoteRisk(const SlotBooks&, std::uint64_t, const VolMisprice&, Position);
-    void Finish(const VolMisprice& strategy);
+    void NoteRisk(const SlotBooks&, std::uint64_t, const VolMisprice&, Position, const ChainQuote&);
+    [[nodiscard]] std::expected<void, std::string> Finish(const VolMisprice& strategy);
 
 private:
     struct Fill {
@@ -52,6 +57,7 @@ private:
         std::optional<OptionFillCost> option_cost;
     };
     struct Slot {
+        int directory_fd = -1;
         std::ofstream svi_log, risk_log, gamma_log, spread_log, exit_log;
         struct LastSpread {
             OptionSpreadQuote quote;
@@ -77,10 +83,14 @@ private:
         bool retry_trades = false;
     };
 
-    void WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass);
-    void WriteSummary(std::uint32_t slot_id, const Slot& slot, const VolMisprice& strategy) const;
-    void WriteConfig(std::uint32_t slot_id) const;
-    void WriteModel(std::uint32_t slot_id, const VolMisprice& strategy) const;
+    [[nodiscard]] std::expected<void, std::string> BeginSlot(std::uint32_t slot_id, Slot&);
+    Slot& SlotFor(std::uint32_t slot_id);
+    [[nodiscard]] std::expected<void, std::string> WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass);
+    [[nodiscard]] std::expected<void, std::string> WriteSummary(std::uint32_t slot_id, const Slot& slot,
+                                                               const VolMisprice& strategy) const;
+    [[nodiscard]] std::expected<void, std::string> WriteConfig(std::uint32_t slot_id) const;
+    [[nodiscard]] std::expected<void, std::string> WriteModel(std::uint32_t slot_id,
+                                                             const VolMisprice& strategy) const;
     [[nodiscard]] std::string Dir(std::uint32_t slot_id) const;
 
     Config cfg_;

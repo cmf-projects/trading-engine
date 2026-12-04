@@ -1345,6 +1345,20 @@ void TestExpectedPnlEntry() {
     strategy.entry.option_exit_commissions["call100"] = 2;
     buys = enter();
     CHECK(buys.size() == 1 && buys[0].component_id == "put115" && strategy.entry_decisions.at(&a).pnl.net() < 0);
+    for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+        auto full = initial;
+        full.entry.option_exit_commissions["call100"] = 2;
+        full.entry.hedge_cost = {true, method, 100, 18000, 42};
+        auto brief = full;
+        const auto with_logs = full.OnTick(market, {});
+        auto brief_market = market;
+        brief_market.full_diagnostics = false;
+        const auto without_logs = brief.OnTick(brief_market, {});
+        CHECK(with_logs.option == 2 && with_logs.quote.option == &b);
+        CHECK(without_logs.option == with_logs.option && without_logs.quote.option == with_logs.quote.option);
+        CHECK(full.entry_decisions.contains(&a) && full.entry_decisions.at(&a).hedge);
+        CHECK(!brief.entry_decisions.contains(&a));
+    }
     strategy = initial;
     strategy.entry.option_exit_commissions["put115"] = 3;
     buys = enter();
@@ -1383,6 +1397,8 @@ void TestExpectedPnlEntry() {
     CHECK(enter().empty());
     a = MakeBook(Premium(.18), Premium(.18));
     b = MakeBook(premium, premium);
+    a.component_id = "call100";
+    b.component_id = "put115";
     for (auto* book : {&a, &b}) book->ask_time_ns = book->bid_time_ns = 100;
 
     strategy = held;
@@ -1826,6 +1842,119 @@ void TestMissingBookKeepsPosition() {
     CHECK(Near(strategy.filter.level, 0.20, 1e-4));
 }
 
+void TestIocUsesTheSelectedMaturity() {
+    const auto make_chain = [](const te::Book& future, const te::Book& earlier, const te::Book& later,
+                               bool reverse) {
+        te::Leg legs[] = {
+            {&future, kTick, te::LegKind::Future, 20260619, 0},
+            {&earlier, kTick, te::LegKind::Call, 20260617, 100},
+            {&later, kTick, te::LegKind::Call, 20260618, 100},
+        };
+        if (reverse) {
+            std::swap(legs[1], legs[2]);
+        }
+        return te::BuildChain(legs);
+    };
+    for (bool reverse : {false, true}) {
+        te::Book future = MakeBook(100, 100);
+        auto earlier = MakeBook(6, 6);
+        earlier.component_id = "call-17";
+        earlier.asks.clear();
+        auto later = MakeBook(12, 12);
+        later.component_id = "call-18";
+        auto strategy = MakeStrategy();
+        strategy.strike = 0;
+        strategy.fair_vol = .2;
+        strategy.expiry_date = 20260619;
+        const auto chain = make_chain(future, earlier, later, reverse);
+        const auto target = strategy.OnTick({chain}, {});
+        std::vector<te::TouchOrder> orders;
+        te::OrdersForTarget(target, {}, target.quote.option, target.quote.future, orders);
+        CHECK(target.quote.option_expiry == 20260618);
+        CHECK(orders.size() == 1 && orders[0].component_id == "call-18" &&
+              orders[0].side == transport::BusSide::Sell && orders[0].price == Grid(12));
+
+        // Rebuild the chain over fresh Book objects. With both maturities quoted,
+        // the held option's close uses the replacement book of the same component.
+        auto moved_earlier = MakeBook(6, 6);
+        moved_earlier.component_id = "call-17";
+        const double mid = te::PriceGreeks(te::OptionRight::Call, {100, 100, .2, 1 - 1.0 / 365, 1}).price;
+        auto moved_later = MakeBook(mid, mid);
+        moved_later.component_id = "call-18";
+        const auto rebuilt = make_chain(future, moved_earlier, moved_later, !reverse);
+        const te::Position held{.option = -1, .future = .54};
+        const auto close = strategy.OnTick({rebuilt, 0, false, true, held}, held);
+        CHECK(close.quote.option == &moved_later && close.option == 0);
+        CHECK(strategy.validation_totals.nodes.invalid == 0);
+    }
+}
+
+void TestPendingGapExitKeepsItsContract() {
+    const auto option = [](double strike, double iv, std::string id) {
+        const double mid = te::PriceGreeks(te::OptionRight::Call, {100, strike, iv, 1, 1}).price;
+        auto book = MakeBook(mid, mid);
+        book.component_id = std::move(id);
+        return book;
+    };
+    for (const int executed : {0, 1, 2}) {
+        auto strategy = MakeStrategy();
+        strategy.fair_vol = .2;
+        strategy.expiry_date = 20260615;
+        strategy.qty = strategy.position_limit = 2;
+        auto future = MakeBook(100, 100);
+        future.component_id = "future";
+        auto current = option(100, .15, "call-100");
+        auto alternate = option(105, .2, "call-105");
+        alternate.asks.clear();
+        const te::Leg legs[] = {
+            {&future, kTick, te::LegKind::Future, 20260615, 0},
+            {&current, kTick, te::LegKind::Call, 20260615, 100},
+            {&alternate, kTick, te::LegKind::Call, 20260615, 105},
+        };
+        const auto chain = te::BuildChain(legs);
+        CHECK(strategy.OnTick({chain}, {}).option == 2 && strategy.strike == 100);
+        current = option(100, .2, "call-100");
+        alternate = option(105, .15, "call-105");
+        te::Position filled{.option = 2};
+        std::unordered_map<std::uint64_t, te::LiveOrder> live{
+            {1, {.option = true, .sign = -1, .leaves = 2}},
+            {2, {.option = false, .sign = -1, .leaves = 1}},
+        };
+        const auto tick = [&] {
+            const auto seen = te::SeenPosition(filled, live);
+            const auto target = strategy.OnTick({chain, 0, live.contains(1), true, filled}, seen);
+            std::vector<te::TouchOrder> orders;
+            te::OrdersForTarget(target, seen, target.quote.option, target.quote.future, orders);
+            return orders;
+        };
+        CHECK(tick().empty() && strategy.strike == 100);
+        if (executed > 0) {
+            transport::BusTrade fill;
+            fill.exec_type = transport::BusExecType::Fill;
+            fill.qty = executed;
+            fill.leaves = 2 - executed;
+            te::ApplyOwnTrade(fill, live.at(1), filled, 100);
+            if (executed < 2) {
+                CHECK(tick().empty() && strategy.strike == 100);
+            }
+        }
+        if (executed < 2) {
+            transport::BusTrade cancel;
+            cancel.exec_type = transport::BusExecType::Cancel;
+            te::ApplyOwnTrade(cancel, live.at(1), filled, 101);
+        }
+        live.erase(1);
+        const auto orders = tick();
+        const auto first = std::ranges::find_if(orders, [](const auto& order) { return order.component_id != "future"; });
+        CHECK(first != orders.end());
+        if (first != orders.end()) {
+            CHECK(first->component_id == (executed == 2 ? "call-105" : "call-100"));
+            CHECK(first->qty == static_cast<unsigned>(executed == 2 ? 2 : 2 - executed));
+            CHECK(first->side == (executed == 2 ? transport::BusSide::Buy : transport::BusSide::Sell));
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1860,6 +1989,8 @@ int main() {
     TestExpectedPnlEntry();
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();
+    TestIocUsesTheSelectedMaturity();
+    TestPendingGapExitKeepsItsContract();
     TestMissingBookKeepsPosition();
     TestSmileRestrictsNewExposure(true);
     TestSmileRestrictsNewExposure(false);
