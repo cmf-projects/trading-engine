@@ -14,7 +14,6 @@
 #include <fstream>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace te {
@@ -27,6 +26,7 @@ public:
                   std::uint64_t qty, transport::BusPrice price, const LiveOrder& order);
     // Last two-sided mid of an instrument that already has a fill. Empty sides keep the previous mid.
     void NoteBooks(std::uint32_t slot_id, const std::vector<Book>& books);
+    [[nodiscard]] bool FullDiagnostics() const { return cfg_.full_diagnostics; }
     void NoteOptionSpreads(const SlotBooks&, std::uint64_t now);
     void NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows,
                    const VolMisprice& strategy);
@@ -58,16 +58,22 @@ private:
         };
         std::unordered_map<std::string, LastSpread> last_spreads;
         struct Holding {
-            double qty = 0, scale = 1;
+            double qty = 0, avg = 0, scale = 1, realized = 0, cash = 0;
+            std::optional<double> mark;
         };
         std::unordered_map<std::string, Holding> positions;
+        std::vector<std::string> first_fill_order;
         double cash = 0, hedge_cost = 0;
         std::uint64_t hedge_fills = 0, hedge_volume = 0;
-        std::vector<Fill> fills;
-        std::unordered_set<std::string> traded;
-        std::unordered_map<std::string, double> marks;
-        std::size_t flushed = 0;
-        bool wrote = false;
+        double long_premium = 0, peak_long_premium = 0;
+        double long_premium_pnl = 0, peak_premium_pnl = 0, option_commission = 0, option_spread = 0;
+        std::size_t option_fills_without_mid = 0;
+        bool unit_scale = true, short_option_opened = false;
+        std::size_t fill_count = 0;
+        std::uint64_t first_fill_time = 0, last_fill_time = 0;
+        std::vector<Fill> pending_fills;
+        std::uintmax_t trade_bytes = 0;
+        bool retry_trades = false;
     };
 
     void WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass);

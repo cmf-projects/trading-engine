@@ -125,13 +125,13 @@ SmileSettings ReadSmileSettings(const toml::table& root) {
     ValidateSmileSettings(s);
     return s;
 }
-void WriteSmileSettings(std::ostream& out, const SmileSettings& s) {
+toml::table SmileSettingsTable(const SmileSettings& s) {
     toml::table block, dyn;
     block.insert("approximation", s.approximation);
     block.insert("greeks_mode", s.greeks_mode);
     FitFields(s, [&](auto name, const auto& v) { block.insert(name, v); });
     DynamicsFields(s.dynamics, [&](auto name, const auto& v) { dyn.insert(name, v); });
     block.insert("dynamics", std::move(dyn));
-    out << '\n' << toml::table{{"smile", std::move(block)}} << '\n';
+    return block;
 }
 } // namespace te

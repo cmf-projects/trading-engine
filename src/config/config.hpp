@@ -2,6 +2,7 @@
 
 #include "config/smile_settings.hpp"
 #include <cstdint>
+#include <iosfwd>
 #include <optional>
 #include <map>
 #include <string>
@@ -82,6 +83,7 @@ struct Config : OptionEntrySettings {
     std::optional<double> hedge_max_residual_pct;
     int rv_bars = 15;
     double strategy_q = 0.001;
+    bool full_diagnostics = true;
     std::string dump_dir = "dump";
     int dump_batch_trades = 20;
     std::string pnl_currency = "QUOTE";
@@ -91,5 +93,7 @@ struct Config : OptionEntrySettings {
 // defaults in Config. Throws std::runtime_error when the file is missing, a
 // required key is absent, or population_id is not [A-Za-z0-9_-]+.
 [[nodiscard]] Config LoadConfig(const std::string& path);
+
+void WriteConfig(std::ostream& out, const Config& cfg);
 
 }  // namespace te

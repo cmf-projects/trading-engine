@@ -1,3 +1,4 @@
+#include "strategy/gamma_scalping/vector_filter.hpp"
 #include "strategy/gamma_scalping/vol_misprice.hpp"
 
 #include "book/book.hpp"
@@ -71,14 +72,12 @@ te::Book MakeBook(double bid, double ask) {
     return book;
 }
 
-te::Market MakeMarket(const te::Book& future, const te::Book& option, double future_tick = kTick) {
+te::Chain MakeChain(const te::Book& future, const te::Book& option, double future_tick = kTick) {
     const te::Leg legs[] = {
         {&future, future_tick, te::LegKind::Future, 20260615, 0},
         {&option, kTick, te::LegKind::Call, 20260615, 100},
     };
-    te::Market market;
-    market.chain = te::BuildChain(legs);
-    return market;
+    return te::BuildChain(legs);
 }
 
 transport::BusPrice Fine(double price) {
@@ -112,7 +111,8 @@ std::uint64_t WarmRv(te::VolMisprice& strategy) {
         te::Book future;
         future.bids.push_back({Fine(mid), 1});
         future.asks.push_back({Fine(mid), 1});
-        te::Market market = MakeMarket(future, option, 1e-6);
+        auto market_chain = MakeChain(future, option, 1e-6);
+        te::Market market{market_chain};
         market.time_ns = t;
         (void)strategy.OnTick(market, {});
     }
@@ -126,9 +126,10 @@ void TestRichTightBookSells() {
     te::Book future = MakeBook(100, 100);
     te::Book option = MakeBook(Premium(0.219), Premium(0.221));
     option.asks.push_back({Grid(Premium(0.80)), 50});
-    te::Market market = MakeMarket(future, option);
-    market.chain.spot = &spot;
-    market.chain.spot_tick = kTick;
+    auto market_chain = MakeChain(future, option);
+    te::Market market{market_chain};
+    market_chain.spot = &spot;
+    market_chain.spot_tick = kTick;
     market.time_ns = WarmRv(strategy);
     CHECK(Near(strategy.fair_vol, 0.20, 1e-4));
     const te::Target target = slot.OnTick(market, {});
@@ -143,7 +144,8 @@ void TestWideBookDoesNotTrade() {
     te::VolMisprice strategy = MakeStrategy();
     const te::Book future = MakeBook(100, 100);
     const te::Book option = MakeBook(Premium(0.10), Premium(0.40));
-    te::Market market = MakeMarket(future, option);
+    auto market_chain = MakeChain(future, option);
+    te::Market market{market_chain};
     market.time_ns = WarmRv(strategy);
     const te::Target target = strategy.OnTick(market, {});
     CHECK(strategy.quoted());
@@ -157,7 +159,8 @@ void TestGapInsideBandExits() {
     strategy.filter.level = 0.205;
     const te::Book future = MakeBook(100, 100);
     const te::Book option = MakeBook(Premium(0.200), Premium(0.202));
-    te::Market market = MakeMarket(future, option);
+    auto market_chain = MakeChain(future, option);
+    te::Market market{market_chain};
     market.time_ns = now;
     const te::Position position{.option = 1, .future = -0.5};
     const te::Target target = strategy.OnTick(market, position);
@@ -172,7 +175,8 @@ void TestHoldsBetweenThresholds() {
     strategy.filter.level = 0.206;
     const te::Book future = MakeBook(100, 100);
     const te::Book option = MakeBook(Premium(0.205), Premium(0.207));
-    te::Market market = MakeMarket(future, option);
+    auto market_chain = MakeChain(future, option);
+    te::Market market{market_chain};
     market.time_ns = now;
     const te::Position position{.option = 1, .future = 0};
     const te::Target target = strategy.OnTick(market, position);
@@ -185,7 +189,8 @@ void TestDeltaHedge() {
     strategy.filter.level = 0.206;
     const te::Book future = MakeBook(100, 100);
     const te::Book option = MakeBook(Premium(0.205), Premium(0.207));
-    te::Market market = MakeMarket(future, option);
+    auto market_chain = MakeChain(future, option);
+    te::Market market{market_chain};
     market.time_ns = now;
     const te::Position position{.option = 1, .future = 0};
     const te::Target target = strategy.OnTick(market, position);
@@ -211,7 +216,8 @@ void TestZeroBandFollowsGamma() {
     strategy.filter.level = 0.206;
     const te::Book future = MakeBook(100, 100);
     const te::Book option = MakeBook(Premium(0.205), Premium(0.207));
-    te::Market market = MakeMarket(future, option);
+    auto market_chain = MakeChain(future, option);
+    te::Market market{market_chain};
     market.time_ns = now;
     const te::Position held{.option = 100, .future = 0};
     const te::Target hedged = strategy.OnTick(market, held);
@@ -259,7 +265,8 @@ void TestHedgeSpreadModes() {
         const auto check_band = [&](std::uint64_t time, int width, double expected_ticks) {
             const double half_spread = 0.5 * width * kTick;
             const te::Book future = MakeBook(100 - half_spread, 100 + half_spread);
-            te::Market market = MakeMarket(future, option);
+            auto market_chain = MakeChain(future, option);
+            te::Market market{market_chain};
             market.time_ns = time;
             const te::Position held{.option = 100, .future = 0};
             (void)strategy.OnTick(market, held);
@@ -294,7 +301,8 @@ void TestFuturePositionStays() {
     strategy.filter.level = 0.206;
     const te::Book future = MakeBook(100, 100);
     const te::Book option = MakeBook(Premium(0.205), Premium(0.207));
-    te::Market market = MakeMarket(future, option);
+    auto market_chain = MakeChain(future, option);
+    te::Market market{market_chain};
     market.time_ns = now;
     const te::Position position{.option = 1, .future = -0.4};
     const te::Target target = strategy.OnTick(market, position);
@@ -309,7 +317,8 @@ void TestGapAccumulates() {
     const te::Book future = MakeBook(100, 100);
     te::Book option;
     option.bids.push_back({Grid(1), 1});
-    te::Market market = MakeMarket(future, option);
+    auto market_chain = MakeChain(future, option);
+    te::Market market{market_chain};
     market.time_ns = now + 5 * strategy.bar_ns;
     (void)strategy.OnTick(market, {});
     CHECK(strategy.fair_vol > 0.0);
@@ -322,8 +331,7 @@ double PremiumAt(te::OptionRight right, double strike, double vol) {
 }
 
 void TestEachStrikeBidAskMidVol() {
-    te::VolMisprice strategy = MakeStrategy();
-    strategy.expiry_date = 20260615;
+    te::VectorFilter strategy;
     const te::Book future = MakeBook(100, 100);
     const te::Book call100 =
         MakeBook(PremiumAt(te::OptionRight::Call, 100, 0.19), PremiumAt(te::OptionRight::Call, 100, 0.21));
@@ -337,10 +345,8 @@ void TestEachStrikeBidAskMidVol() {
         {&put100, kTick, te::LegKind::Put, 20260615, 100},
         {&call110, kTick, te::LegKind::Call, 20260615, 110},
     };
-    te::Market market;
-    market.chain = te::BuildChain(legs);
-    market.time_ns = 1;
-    (void)strategy.OnTick(market, {});
+    auto market_chain = te::BuildChain(legs);
+    strategy.Observe(&market_chain.expiries.front(), 100, 1);
     CHECK(strategy.strike_vols.size() == 2);
     CHECK(strategy.strike_vols[0].strike == 100);
     CHECK(strategy.strike_vols[0].call.bid && Near(*strategy.strike_vols[0].call.bid, 0.19, 1e-3));
@@ -366,10 +372,8 @@ void TestEachStrikeBidAskMidVol() {
         {&future, kTick, te::LegKind::Future, 20260615, 0},
         {&wide, kTick, te::LegKind::Call, 20260615, 100},
     };
-    te::Market wide_market;
-    wide_market.chain = te::BuildChain(wide_legs);
-    wide_market.time_ns = 1;
-    (void)strategy.OnTick(wide_market, {});
+    auto wide_market_chain = te::BuildChain(wide_legs);
+    strategy.Observe(&wide_market_chain.expiries.front(), 100, 1);
     const auto mid_vol = te::ImpliedVol(te::OptionRight::Call, 100, 100, 1, mid_px, 1);
     CHECK(strategy.strike_vols.size() == 1);
     CHECK(mid_vol && strategy.strike_vols[0].call.mid &&
@@ -390,10 +394,8 @@ void TestEachStrikeBidAskMidVol() {
         {&zero_bid, kTick, te::LegKind::Call, 20260615, 100},
         {&below, kTick, te::LegKind::Call, 20260615, 50},
     };
-    te::Market bad_market;
-    bad_market.chain = te::BuildChain(bad_legs);
-    bad_market.time_ns = 1;
-    (void)strategy.OnTick(bad_market, {});
+    auto bad_market_chain = te::BuildChain(bad_legs);
+    strategy.Observe(&bad_market_chain.expiries.front(), 100, 1);
     CHECK(strategy.strike_vols.size() == 2);
     CHECK(strategy.strike_vols[0].strike == 50);
     CHECK(!strategy.strike_vols[0].call.bid);
@@ -406,8 +408,7 @@ void TestEachStrikeBidAskMidVol() {
 }
 
 void TestObservationNoise() {
-    te::VolMisprice strategy = MakeStrategy();
-    strategy.expiry_date = 20260615;
+    te::VectorFilter strategy;
     const te::Book future = MakeBook(100, 100);
     const te::Book call90 =
         MakeBook(PremiumAt(te::OptionRight::Call, 90, 0.28), PremiumAt(te::OptionRight::Call, 90, 0.32));
@@ -430,10 +431,8 @@ void TestObservationNoise() {
         {&call110, kTick, te::LegKind::Call, 20260615, 110},
         {&bid_only, kTick, te::LegKind::Call, 20260615, 120},
     };
-    te::Market market;
-    market.chain = te::BuildChain(legs);
-    market.time_ns = 1;
-    (void)strategy.OnTick(market, {});
+    auto market_chain = te::BuildChain(legs);
+    strategy.Observe(&market_chain.expiries.front(), 100, 1);
     CHECK(strategy.strike_vols.size() == 6);
     CHECK(strategy.obs_r.size() == 5);
     CHECK(strategy.strike_vols[0].r && strategy.strike_vols[0].put.r &&
@@ -560,8 +559,7 @@ void TestProcessNoiseFormula() {
 }
 
 void TestProcessNoise() {
-    te::VolMisprice strategy = MakeStrategy();
-    strategy.expiry_date = 20260615;
+    te::VectorFilter strategy;
     const te::Book future = MakeBook(100, 100);
     te::Book books[5];
     te::Leg legs[6];
@@ -572,10 +570,8 @@ void TestProcessNoise() {
                             PremiumAt(te::OptionRight::Call, strike, 0.21));
         legs[i + 1] = {&books[i], kTick, te::LegKind::Call, 20260615, strike};
     }
-    te::Market market;
-    market.chain = te::BuildChain(legs);
-    market.time_ns = 1;
-    (void)strategy.OnTick(market, {});
+    auto market_chain = te::BuildChain(legs);
+    strategy.Observe(&market_chain.expiries.front(), 100, 1);
     constexpr int kN = 5;
     CHECK(strategy.obs_r.size() == kN);
     CHECK(strategy.obs_q.size() == kN * kN);
@@ -591,8 +587,7 @@ void TestProcessNoise() {
 }
 
 void TestFilterInit() {
-    te::VolMisprice strategy = MakeStrategy();
-    strategy.expiry_date = 20260615;
+    te::VectorFilter strategy;
     const te::Book future = MakeBook(100, 100);
     const te::Book call90 =
         MakeBook(PremiumAt(te::OptionRight::Call, 90, 0.28), PremiumAt(te::OptionRight::Call, 90, 0.32));
@@ -606,10 +601,8 @@ void TestFilterInit() {
         {&call100, kTick, te::LegKind::Call, 20260615, 100},
         {&call110, kTick, te::LegKind::Call, 20260615, 110},
     };
-    te::Market market;
-    market.chain = te::BuildChain(legs);
-    market.time_ns = 1;
-    (void)strategy.OnTick(market, {});
+    auto market_chain = te::BuildChain(legs);
+    strategy.Observe(&market_chain.expiries.front(), 100, 1);
     constexpr std::size_t kN = 3;
     CHECK(strategy.state_x.size() == kN);
     CHECK(strategy.state_p.size() == kN * kN);
@@ -629,22 +622,22 @@ void TestFilterInit() {
     CHECK(Near(strategy.obs_r[1], 0.0001, 5e-4));
     CHECK(Near(strategy.obs_r[2], 0.0016, 5e-4));
     strategy.state_x[0] = -1;
-    (void)strategy.OnTick(market, {});
+    strategy.Observe(&market_chain.expiries.front(), 100, 1);
     CHECK(strategy.state_x[0] == -1);
     const te::Leg fewer[] = {
         {&future, kTick, te::LegKind::Future, 20260615, 0},
         {&call90, kTick, te::LegKind::Call, 20260615, 90},
         {&call100, kTick, te::LegKind::Call, 20260615, 100},
     };
-    market.chain = te::BuildChain(fewer);
-    (void)strategy.OnTick(market, {});
+    market_chain = te::BuildChain(fewer);
+    strategy.Observe(&market_chain.expiries.front(), 100, 1);
     CHECK(strategy.state_x.size() == 2);
     CHECK(strategy.state_x[0] > 0.0);
     CHECK(strategy.state_p.size() == 4);
 }
 
 void TestPredict() {
-    te::VolMisprice strategy;
+    te::VectorFilter strategy;
     strategy.state_x = {0.25, 0.30};
     strategy.state_p = {0.0004, 0.0, 0.0, 0.0001};
     strategy.obs_q = {0.000001, 0.0000005, 0.0000005, 0.000001};
@@ -670,7 +663,7 @@ void TestPredict() {
 }
 
 void TestCorrect() {
-    te::VolMisprice strategy;
+    te::VectorFilter strategy;
     strategy.state_x = {0.25, 0.30};
     strategy.state_p = {0.0004, 0.0001, 0.0001, 0.0002};
     strategy.correct(0, 0.27, 0.0001);
@@ -682,7 +675,7 @@ void TestCorrect() {
     CHECK(Near(strategy.state_p[3], 0.00018, 1e-12));
     CHECK(IsPsd(strategy.state_p, 2));
 
-    te::VolMisprice apart;
+    te::VectorFilter apart;
     apart.state_x = {0.25, 0.30};
     apart.state_p = {0.0004, 0.0, 0.0, 0.0002};
     apart.correct(0, 0.27, 0.0001);
@@ -693,7 +686,7 @@ void TestCorrect() {
     CHECK(apart.state_p[2] == 0.0);
     CHECK(apart.state_p[3] == 0.0002);
 
-    te::VolMisprice flat;
+    te::VectorFilter flat;
     flat.state_x = {0.25, 0.30};
     flat.state_p = {0.0004, 0.0001, 0.0001, 0.0002};
     const std::vector<double> diag_before = {flat.state_p[0], flat.state_p[3]};
@@ -706,13 +699,13 @@ void TestCorrect() {
     CHECK(flat.state_p[0] <= diag_before[0]);
     CHECK(flat.state_p[3] <= diag_before[1]);
 
-    te::VolMisprice loose = strategy;
+    te::VectorFilter loose = strategy;
     loose.state_x = {0.25, 0.30};
     loose.state_p = {0.0004, 0.0001, 0.0001, 0.0002};
     loose.correct(0, 0.27, 0.01);
     CHECK(std::abs(loose.state_x[0] - 0.25) < std::abs(0.266 - 0.25));
 
-    te::VolMisprice junk;
+    te::VectorFilter junk;
     junk.state_x = {0.25, 0.30};
     junk.state_p = {0.0004, 0.0001, 0.0001, 0.0002};
     const auto x_before = junk.state_x;
@@ -732,7 +725,7 @@ void TestCorrect() {
     CHECK(junk.state_x == bad_x);
     CHECK(junk.state_p == bad_p);
 
-    te::VolMisprice serial;
+    te::VectorFilter serial;
     serial.state_x = {0.20, 0.25, 0.30};
     serial.state_p = {0.0004, 0.00005, 0.00002, 0.00005, 0.0003, 0.00004, 0.00002, 0.00004, 0.0002};
     const std::vector<double> obs = {0.22, 0.24, 0.33};
@@ -773,7 +766,8 @@ void TestGammaPnlControl() {
     const te::Leg legs[] = {{&future, kTick, te::LegKind::Future, 20260615, 0},
                             {&a, kTick, te::LegKind::Call, 20260615, 100},
                             {&b, kTick, te::LegKind::Put, 20260615, 115}};
-    te::Market market{te::BuildChain(legs, true), 100};
+    auto market_chain = te::BuildChain(legs, true);
+    te::Market market{market_chain, 100};
     for (auto book : {&a, &b, &future}) book->bid_time_ns = book->ask_time_ns = 100;
     a.component_id = "A";
     b.component_id = "B";
@@ -806,7 +800,8 @@ void TestSplineHedgesWhenAllOptionsStale() {
     strategy.svi_max_quote_age_ns = 10;
     auto future = MakeBook(100, 100);
     auto call = MakeBook(Premium(.2), Premium(.2));
-    auto market = MakeMarket(future, call);
+    auto market_chain = MakeChain(future, call);
+    te::Market market{market_chain};
     market.time_ns = 80;
     call.bid_time_ns = call.ask_time_ns = future.bid_time_ns = future.ask_time_ns = 80;
     // Observe the held call while its IV can still be measured.
@@ -829,7 +824,8 @@ void TestSplineCloseWithStaleFuture() {
     auto call = MakeBook(Premium(.2), Premium(.2));
     call.component_id = "C100";
     call.asks.front().qty = 2;
-    auto market = MakeMarket(future, call);
+    auto market_chain = MakeChain(future, call);
+    te::Market market{market_chain};
     market.time_ns = 100;
     future.bid_time_ns = future.ask_time_ns = 1;
     call.bid_time_ns = call.ask_time_ns = 100;
@@ -858,13 +854,43 @@ void TestSplineCloseWithStaleFuture() {
                             {&left, kTick, te::LegKind::Call, 20260615, 90},
                             {&call, kTick, te::LegKind::Call, 20260615, 100},
                             {&right, kTick, te::LegKind::Call, 20260615, 110}};
-    market.chain = te::BuildChain(legs);
+    market_chain = te::BuildChain(legs);
     strategy.fair_vol = .2;
     for (bool allow : {false, true}) {
         strategy.allow_reduce_on_invalid_smile = allow;
         const auto target = strategy.OnTick(market, held);
         CHECK(target.option == (allow ? 0 : 2) && target.future == 5);
     }
+}
+
+void TestExpiryRebind() {
+    auto strategy = MakeStrategy();
+    auto old_future = MakeBook(99, 101);
+    auto new_future = MakeBook(199, 201);
+    auto old_option = MakeBook(5, 6);
+    auto new_option = MakeBook(3, 4);
+    const te::Leg legs[] = {
+        {&old_future, kTick, te::LegKind::Future, 20260615, 0},
+        {&old_option, kTick, te::LegKind::Call, 20260615, 100},
+        {&new_future, kTick, te::LegKind::Future, 20260915, 0},
+        {&new_option, kTick, te::LegKind::Put, 20260915, 200},
+    };
+    const auto chain = te::BuildChain(legs);
+    strategy.BindExpiry(chain, 20260615);
+    CHECK(strategy.expiry_date == 20260615);
+    strategy.strike = 100;
+    strategy.fair_vol = 0.3;
+    strategy.filter.level = 0.2;
+    strategy.restricted_ticks = 7;
+
+    // The first expiry drops from the feed while flat.
+    const auto remaining = te::BuildChain(std::span(legs).subspan(2));
+    strategy.BindExpiry(remaining, 20260616);
+    CHECK(strategy.expiry_date == 20260915 && strategy.strike == 0);
+    CHECK(strategy.fair_vol == 0 && strategy.filter.level == 0);
+    CHECK(strategy.restricted_ticks == 7);
+    const auto quote = te::FindQuote(remaining, strategy.expiry_date, 200, false);
+    CHECK(quote.future == &new_future && quote.option == &new_option);
 }
 
 void TestFlattenHedgeAfterOptionFill() {
@@ -883,7 +909,8 @@ void TestFlattenHedgeAfterOptionFill() {
         call.component_id = "C100";
         call.bids.front().qty = 2;
         call.bid_time_ns = call.ask_time_ns = 100;
-        auto market = MakeMarket(future, call);
+        auto market_chain = MakeChain(future, call);
+        te::Market market{market_chain};
         market.time_ns = 100;
         te::Position filled{.option = 2, .future = static_cast<double>(initial_future)};
         std::unordered_map<std::uint64_t, te::LiveOrder> live;
@@ -941,7 +968,8 @@ void TestFlatOptionHedgeGates() {
     auto future = MakeBook(99, 101);
     future.bid_time_ns = future.ask_time_ns = 1;
     const te::Book empty_call;
-    auto market = MakeMarket(future, empty_call);
+    auto market_chain = MakeChain(future, empty_call);
+    te::Market market{market_chain};
     market.time_ns = 100;
     std::vector<te::TouchOrder> orders;
     for (double residual : {5., -5.}) {
@@ -957,6 +985,9 @@ void TestFlatOptionHedgeGates() {
     CHECK(keep.future == 1);
     te::OrdersForTarget(keep, inside, nullptr, &future, orders);
     CHECK(orders.empty());
+    market.option_order_pending = true;
+    CHECK(strategy.OnTick(market, {.future = 2}).future == 2);
+    market.option_order_pending = false;
     // The remaining futures can also be closed with no IV or warmed-up RV.
     CHECK(strategy.OnTick(market, {.future = 2}).future == 0);
 }
@@ -982,7 +1013,8 @@ void TestExpectedPnlEntry() {
                             {&a, kTick, te::LegKind::Call, 20260615, 100},
                             {&b, kTick, te::LegKind::Put, 20260615, 115}};
     future.component_id = "future";
-    te::Market market{te::BuildChain(legs, true), 100};
+    auto market_chain = te::BuildChain(legs, true);
+    te::Market market{market_chain, 100};
     for (auto* book : {&a, &b, &future}) {
         book->bid_time_ns = book->ask_time_ns = market.time_ns;
         book->asks.front().qty = 2;
@@ -1096,7 +1128,7 @@ void TestExpectedPnlEntry() {
     auto tied = legs[2];
     tied.strike = 100;
     const te::Leg tie_legs[] = {legs[0], tied, legs[1]};
-    market.chain = te::BuildChain(tie_legs, true);
+    market_chain = te::BuildChain(tie_legs, true);
     CHECK(enter().size() == 1 && strategy.right == te::OptionRight::Call);
 }
 
@@ -1113,8 +1145,8 @@ void TestFlatScanPicksRicherStrike() {
         {&calm, kTick, te::LegKind::Call, 20260615, 100},
         {&rich, kTick, te::LegKind::Call, 20260615, 110},
     };
-    te::Market market;
-    market.chain = te::BuildChain(legs);
+    auto market_chain = te::BuildChain(legs);
+    te::Market market{market_chain};
     market.time_ns = now;
     const te::Target target = strategy.OnTick(market, {});
     CHECK(strategy.quoted());
@@ -1138,8 +1170,8 @@ void TestOpenPositionDoesNotSwitchStrike() {
         {&held, kTick, te::LegKind::Call, 20260615, 100},
         {&rich, kTick, te::LegKind::Call, 20260615, 110},
     };
-    te::Market market;
-    market.chain = te::BuildChain(legs);
+    auto market_chain = te::BuildChain(legs);
+    te::Market market{market_chain};
     market.time_ns = now;
     const te::Position position{.option = 1, .future = 0};
     const te::Target target = strategy.OnTick(market, position);
@@ -1160,8 +1192,8 @@ void TestSmileRestrictsNewExposure(bool allow_reduce) {
                             {&left, kTick, te::LegKind::Call, 20260615, 90},
                             {&middle, kTick, te::LegKind::Call, 20260615, 100},
                             {&right, kTick, te::LegKind::Call, 20260615, 110}};
-    te::Market market;
-    market.chain = te::BuildChain(legs);
+    auto market_chain = te::BuildChain(legs);
+    te::Market market{market_chain};
     market.time_ns = now;
     CHECK(strategy.OnTick(market, {}).option == 0);
     CHECK(strategy.strike == 100 && strategy.restricted_ticks == 1 && strategy.blocked_option_targets == 1);
@@ -1187,7 +1219,8 @@ void TestSmileRestrictsNewExposure(bool allow_reduce) {
     CHECK(strategy.OnTick(market, {.option = -2}).option == (allow_reduce ? -1 : -2));
     strategy.qty = 2;
     // A fresh valid slice permits new risk immediately.
-    const auto single = MakeMarket(future, middle);
+    auto single_chain = MakeChain(future, middle);
+    te::Market single{single_chain};
     CHECK(strategy.OnTick(single, {}).option == -2);
     CHECK(strategy.OnTick(single, {.option = 1}).option == -2);
     strategy.Reset();
@@ -1209,8 +1242,8 @@ void TestPutSmileRestrictsEntries() {
                             {&middle, kTick, te::LegKind::Call, 20260615, 100},
                             {&put, kTick, te::LegKind::Put, 20260615, 100},
                             {&right, kTick, te::LegKind::Call, 20260615, 110}};
-    te::Market market;
-    market.chain = te::BuildChain(legs);
+    auto market_chain = te::BuildChain(legs);
+    te::Market market{market_chain};
     market.time_ns = now;
     CHECK(strategy.OnTick(market, {}).option == 0);
     CHECK(strategy.right == te::OptionRight::Put);
@@ -1229,7 +1262,8 @@ void TestGammaDuringWarmup() {
     const te::Leg legs[] = {{&future, kTick, te::LegKind::Future, 20260615, 0},
                             {&call, kTick, te::LegKind::Call, 20260612, 100},
                             {&put, kTick, te::LegKind::Put, 20260612, 100}};
-    te::Market market{te::BuildChain(legs), now};
+    auto market_chain = te::BuildChain(legs);
+    te::Market market{market_chain, now};
     CHECK(market.chain.expiries.front().expiry == 20260615);
     CHECK(strategy.OnTick(market, {}).option == 0);
     const double trading_iv = strategy.filter.level;
@@ -1266,7 +1300,8 @@ void TestEntryWithOnlySmileIv() {
         calls[j].ask_time_ns = calls[j].bid_time_ns = now;
         legs.push_back({&calls[j], kTick, te::LegKind::Call, date, strike});
     }
-    const te::Market market{te::BuildChain(legs, true), now};
+    auto market_chain = te::BuildChain(legs, true);
+    const te::Market market{market_chain, now};
     for (const std::string mode : {"market", "svi", "effective"}) {
         auto strategy = MakeStrategy();
         te::SmileSettings settings;
@@ -1362,7 +1397,8 @@ void TestSviStream() {
     strategy.svi_max_quote_age_ns = 100;
     strategy.expiry_date = 20260612;
     strategy.fair_vol = 0.16;
-    te::Market market;
+    te::Chain market_chain;
+    te::Market market{market_chain};
     market.time_ns = static_cast<std::uint64_t>(te::CalendarDays(20260309)) * 86400'000'000'000ULL;
     auto stamp = [&](te::Book& b) { b.bid_time_ns = b.ask_time_ns = market.time_ns; };
     auto future = MakeBook(100, 100);
@@ -1391,7 +1427,7 @@ void TestSviStream() {
     auto atm_put = MakeBook(put_price, put_price);
     stamp(atm_put);
     legs.push_back({&atm_put, kTick, te::LegKind::Put, 20260612, 100});
-    market.chain = te::BuildChain(legs, true);
+    market_chain = te::BuildChain(legs, true);
     CHECK(market.chain.expiries.size() == 2);
     CHECK(strategy.OnTick(market, {}).option == -1);
     const auto& first = strategy.svi_expiries.at(20260612).smile;
@@ -1488,7 +1524,8 @@ void TestMissingBookKeepsPosition() {
     const te::Book future = MakeBook(100, 100);
     te::Book option;
     option.bids.push_back({Grid(1), 1});
-    te::Market market = MakeMarket(future, option);
+    auto market_chain = MakeChain(future, option);
+    te::Market market{market_chain};
     market.time_ns = now;
     const te::Position position{.option = 1, .future = -0.4};
     const te::Target target = strategy.OnTick(market, position);
@@ -1520,6 +1557,7 @@ int main() {
     TestGammaPnlControl();
     TestSplineHedgesWhenAllOptionsStale();
     TestSplineCloseWithStaleFuture();
+    TestExpiryRebind();
     TestFlattenHedgeAfterOptionFill();
     TestFlatOptionHedgeGates();
     TestExpectedPnlEntry();

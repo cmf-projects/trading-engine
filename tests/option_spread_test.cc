@@ -150,10 +150,56 @@ void TestLedger() {
     CHECK(actual.find("\t10\t0\t3\t60\t3\t63\tEUR\n") != actual.npos);
     std::filesystem::remove_all(path.parent_path().parent_path());
 }
+void TestLedgerBatchesAndReversal() {
+    char dir[] = "/tmp/option-ledger-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    te::Config cfg;
+    cfg.dump_dir = dir;
+    cfg.population_id = "reversal";
+    cfg.dump_batch_trades = 1;
+    cfg.option_multiplier = 10;
+    cfg.future_multiplier = 2;
+    cfg.option_entry_commission = 0.5;
+    cfg.option_exit_commission = 1;
+    const auto path = std::filesystem::path(dir) / cfg.population_id / "1";
+    const auto trades = path / "trades_train.tsv";
+    // Let the first write fail and confirm that its fill is written with the next batch.
+    std::filesystem::create_directories(trades);
+    const std::string opt = "EUCO_SI_20260612_PS_EU_C_1p1700_0";
+    const std::string fut = "FCEU_SI_20260615_PS";
+    te::SessionDump dump(cfg, 1);
+    dump.NoteFill(1, 100, 1, opt, 3, {10, 0}, {.option = true, .sign = 1, .decision_mid = 9});
+    std::filesystem::remove(trades);
+    dump.NoteFill(1, 101, 2, fut, 1, {20, 0}, {.sign = 1, .decision_mid = 19});
+    dump.NoteFill(1, 102, 3, opt, 1, {12, 0}, {.option = true, .sign = -1, .decision_mid = 13});
+    dump.NoteFill(1, 103, 4, opt, 3, {8, 0}, {.option = true, .sign = -1});
+    auto mark = MakeBook(8, 10);
+    mark.component_id = opt;
+    dump.NoteBooks(1, {mark});
+    mark.asks.clear();
+    dump.NoteBooks(1, {mark});
+    dump.Finish(te::VolMisprice{});
+
+    const auto summary = Read(path / "summary.txt");
+    CHECK(summary.find("\nfills 4\n") != summary.npos);
+    CHECK(summary.find("\nrealized_pnl -25\n") != summary.npos);
+    CHECK(summary.find("\noption_commission 5\n") != summary.npos);
+    CHECK(summary.find("\npeak_long_option_premium 300\n") != summary.npos);
+    CHECK(summary.find("\npnl -\nnote open_unmarked\n") != summary.npos);
+    const auto option_line = summary.find("open " + opt + " -1 8 9\n");
+    const auto future_line = summary.find("open " + fut + " 1 20 -\n");
+    CHECK(option_line < future_line && future_line != summary.npos);
+    const auto rows = Read(trades);
+    const auto first = rows.find("fill\t100\t1\t");
+    CHECK(first != rows.npos && rows.find("fill\t100\t1\t", first + 1) == rows.npos);
+    CHECK(rows.find("\tnan\t1\t2\tnan\t2.5\tnan\tQUOTE\n") != rows.npos);
+    std::filesystem::remove_all(dir);
+}
 } // namespace
 int main() {
     TestExpected();
     TestFill();
     TestLedger();
+    TestLedgerBatchesAndReversal();
     return failures ? 1 : 0;
 }

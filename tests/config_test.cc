@@ -3,6 +3,7 @@
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 
@@ -37,6 +38,72 @@ void ExpectThrow(const std::string& body, const char* what) {
     }
     CHECK(threw);
     ::unlink(path.c_str());
+}
+
+void TestConfigRoundTrip() {
+    const auto input = WriteTemp(R"toml(
+uds_path = '/tmp/socket "quoted".sock'
+population_id = "replay"
+dataset = 'legacy\path'
+fut_dataset = '/tmp/futures with spaces'
+opt_dataset = '/tmp/options\path'
+class_code = "XEUR"
+sec_code = "EUCO"
+tick_size = "0.0001"
+md_lag_ns = 123456789
+delta_ns = 987654321
+step_ns = 10000000000
+impact_lambda = "1e-9"
+[strategy]
+mode = "frozen"
+entry_mode = "expected_pnl"
+holding_seconds = 123456.78901234567
+hedge_spread_mode = "p90"
+hedge_spread_window_days = 3
+hedge_max_residual_pct = 1.25
+[strategy.dump]
+dir = '/tmp/dump "quoted"'
+diagnostics = "brief"
+futures_fee_per_contract = 0.75
+option_multipliers = { 'opt."1"' = 10.25 }
+option_fx_overrides = { 'opt."1"' = 1.25 }
+option_exit_commissions = { 'opt."1"' = 0.125 }
+[hedge_cost]
+enabled = false
+method = "monte_carlo"
+[hedge_cost.monte_carlo]
+paths = 321
+time_step_seconds = 17
+seed = 1234567890123
+[smile]
+approximation = "svi"
+greeks_mode = "svi"
+svi_grid_points = 51
+[smile.dynamics]
+model_path = '/tmp/model "quoted".json'
+)toml");
+    const auto source = te::LoadConfig(input);
+    std::ostringstream text;
+    te::WriteConfig(text, source);
+    const auto result = te::LoadConfig(WriteTemp(text.str()));
+    CHECK(result.has_strategy && !result.full_diagnostics);
+    CHECK(result.uds_path == source.uds_path && result.dataset == source.dataset);
+    CHECK(result.fut_dataset == source.fut_dataset && result.opt_dataset == source.opt_dataset);
+    CHECK(result.class_code == "XEUR" && result.sec_code == "EUCO" && result.tick_size == "0.0001");
+    CHECK(result.step_ns == 10000000000 && result.md_lag_ns == 123456789 && result.delta_ns == 987654321);
+    CHECK(result.impact_lambda == "1e-9" && result.holding_seconds == source.holding_seconds);
+    CHECK(result.dump_dir == source.dump_dir && result.option_multipliers == source.option_multipliers);
+    CHECK(result.option_fx_overrides == source.option_fx_overrides &&
+          result.option_exit_commissions == source.option_exit_commissions);
+    CHECK(result.smile.svi_grid_points == 51 && result.smile.dynamics.model_path == source.smile.dynamics.model_path);
+    CHECK(result.futures_fee_per_contract == 0.75);
+    CHECK(!result.hedge_cost.enabled && result.hedge_cost.method == te::HedgeCostMethod::MonteCarlo);
+    CHECK(result.hedge_cost.paths == 321 && result.hedge_cost.time_step_seconds == 17 &&
+          result.hedge_cost.seed == 1234567890123);
+    std::ostringstream second;
+    te::WriteConfig(second, result);
+    CHECK(text.str() == second.str());
+    ::unlink(input.c_str());
 }
 
 void TestReadsBothKeys() {
@@ -189,6 +256,7 @@ void TestMissingFile() {
 
 int main() {
     TestReadsBothKeys();
+    TestConfigRoundTrip();
     TestSmileReductionPolicy();
     TestHedgeSpreadMode();
     TestEntryConfig();

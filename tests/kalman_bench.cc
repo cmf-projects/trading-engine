@@ -1,4 +1,4 @@
-#include "strategy/gamma_scalping/vol_misprice.hpp"
+#include "strategy/gamma_scalping/vector_filter.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -35,8 +35,8 @@ namespace {
 
 constexpr int kStrikes = 50;
 
-te::VolMisprice MakeChain() {
-    te::VolMisprice strategy;
+te::VectorFilter MakeChain() {
+    te::VectorFilter strategy;
     strategy.state_x.assign(kStrikes, 0.25);
     strategy.state_p.assign(kStrikes * kStrikes, 0.0);
     strategy.obs_q.assign(kStrikes * kStrikes, 0.0);
@@ -81,17 +81,17 @@ void Time(const char* name, Fn&& fn) {
 }  // namespace
 
 int main() {
-    te::VolMisprice one = MakeChain();
+    te::VectorFilter one = MakeChain();
     Time("correct one", [&] { one.correct(3, 0.27, 0.0001); });
 
-    te::VolMisprice all = MakeChain();
+    te::VectorFilter all = MakeChain();
     Time("correct 50", [&] {
         for (int i = 0; i < kStrikes; ++i) {
             all.correct(static_cast<std::size_t>(i), 0.25 + 0.001 * i, 0.0001);
         }
     });
 
-    te::VolMisprice cycle = MakeChain();
+    te::VectorFilter cycle = MakeChain();
     Time("predict+correct 50", [&] {
         cycle.predict();
         for (int i = 0; i < kStrikes; ++i) {

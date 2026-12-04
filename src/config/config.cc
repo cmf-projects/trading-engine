@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 
@@ -202,6 +203,11 @@ Config LoadConfig(const std::string& path) {
         integer("position_limit", cfg.position_limit);
         integer("rv_bars", cfg.rv_bars);
         if (const toml::table* dump = (*strategy)["dump"].as_table()) {
+            const auto diagnostics = OptionalString(*dump, "diagnostics", "full");
+            if (diagnostics != "full" && diagnostics != "brief") {
+                throw std::runtime_error("toml: diagnostics must be full or brief");
+            }
+            cfg.full_diagnostics = diagnostics == "full";
             cfg.pnl_currency = OptionalString(*dump, "pnl_currency", cfg.pnl_currency);
             if (!IsPopulationId(cfg.pnl_currency)) {
                 throw std::runtime_error("invalid pnl_currency identifier");
@@ -248,6 +254,90 @@ Config LoadConfig(const std::string& path) {
         }
     }
     return cfg;
+}
+
+void WriteConfig(std::ostream& out, const Config& cfg) {
+    toml::table root{
+        {"uds_path", cfg.uds_path},
+        {"population_id", cfg.population_id},
+        {"class_code", cfg.class_code},
+        {"sec_code", cfg.sec_code},
+        {"tick_size", cfg.tick_size},
+        {"step_ns", cfg.step_ns},
+        {"impact_lambda", cfg.impact_lambda},
+        {"md_lag_ns", static_cast<std::int64_t>(cfg.md_lag_ns)},
+        {"delta_ns", static_cast<std::int64_t>(cfg.delta_ns)},
+        {"smile", SmileSettingsTable(cfg.smile)},
+        {"hedge_cost", toml::table{
+            {"enabled", cfg.hedge_cost.enabled},
+            {"method", HedgeCostMethodName(cfg.hedge_cost.method)},
+            {"monte_carlo", toml::table{
+                {"paths", cfg.hedge_cost.paths},
+                {"time_step_seconds", cfg.hedge_cost.time_step_seconds},
+                {"seed", static_cast<std::int64_t>(cfg.hedge_cost.seed)},
+            }},
+        }},
+    };
+    for (const auto& [key, value] : {std::pair{"dataset", &cfg.dataset},
+                                     std::pair{"fut_dataset", &cfg.fut_dataset},
+                                     std::pair{"opt_dataset", &cfg.opt_dataset}}) {
+        if (!value->empty()) {
+            root.insert(key, *value);
+        }
+    }
+
+    if (cfg.has_strategy) {
+        toml::table strategy{
+            {"mode", cfg.strategy_mode},
+            {"entry_mode", cfg.entry_mode == EntryMode::ExpectedPnl ? "expected_pnl" : "iv_gap"},
+            {"q", cfg.strategy_q},
+            {"edge_in", cfg.edge_in},
+            {"edge_out", cfg.edge_out},
+            {"qty", cfg.qty},
+            {"position_limit", cfg.position_limit},
+            {"allow_reduce_on_invalid_smile", cfg.allow_reduce_on_invalid_smile},
+            {"hedge_band", cfg.hedge_band},
+            {"hedge_spread_mode", cfg.hedge_spread_mode},
+            {"hedge_spread_window_days", cfg.hedge_spread_window_days},
+            {"hedge_cost_ticks", cfg.hedge_cost_ticks},
+            {"hedge_multiple", cfg.hedge_multiple},
+            {"rv_bars", cfg.rv_bars},
+        };
+        if (cfg.holding_seconds > 0) {
+            strategy.insert("holding_seconds", cfg.holding_seconds);
+        }
+        if (cfg.hedge_max_residual_pct) {
+            strategy.insert("hedge_max_residual_pct", *cfg.hedge_max_residual_pct);
+        }
+        toml::table dump{
+            {"dir", cfg.dump_dir},
+            {"batch_trades", cfg.dump_batch_trades},
+            {"diagnostics", cfg.full_diagnostics ? "full" : "brief"},
+            {"pnl_currency", cfg.pnl_currency},
+            {"option_multiplier", cfg.option_multiplier},
+            {"option_fx_to_pnl", cfg.option_fx_to_pnl},
+            {"future_fx_to_pnl", cfg.future_fx_to_pnl},
+            {"future_multiplier", cfg.future_multiplier},
+            {"futures_fee_per_contract", cfg.futures_fee_per_contract},
+            {"option_entry_commission", cfg.option_entry_commission},
+            {"option_exit_commission", cfg.option_exit_commission},
+        };
+        const auto insert_overrides = [&](const char* key, const auto& overrides) {
+            if (!overrides.empty()) {
+                toml::table values;
+                for (const auto& [id, amount] : overrides) {
+                    values.insert(id, amount);
+                }
+                dump.insert(key, std::move(values));
+            }
+        };
+        insert_overrides("option_multipliers", cfg.option_multipliers);
+        insert_overrides("option_fx_overrides", cfg.option_fx_overrides);
+        insert_overrides("option_exit_commissions", cfg.option_exit_commissions);
+        strategy.insert("dump", std::move(dump));
+        root.insert("strategy", std::move(strategy));
+    }
+    out << root << '\n';
 }
 
 }  // namespace te

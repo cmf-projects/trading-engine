@@ -5,34 +5,6 @@
 
 // Vol mispricing. One future and one option.
 //
-// Each OnTick with a two-sided future stores implied vol of every strike on
-// that expiry. Call and put are separate. All three vols use that tick's
-// futures mid as the forward. Bid and ask vols come from those premiums.
-// The mid vol is implied from the mid premium, (bid + ask) / 2, not from
-// the average of the bid and ask vols. It is set only when both sides exist.
-// A zero bid, a missing side, or a premium Black-76 cannot solve leaves that
-// vol empty. Empty is not stored as zero.
-//
-// Observation noise of a strike is
-//   R = max(R_min, ((IV_ask - IV_bid) / 2)^2)
-// with vol in absolute units (0.30 is 30%). A wider book is trusted less.
-// R_min keeps a zero-width book from a zero variance. The diagonal of R is
-// obs_r, one entry per strike that has both a bid and an ask vol. The call
-// is used when it has both; otherwise the put. Off-diagonal entries are zero
-// and are not stored. This variance is a heuristic until it is fit on history.
-//
-// Process noise Q is the full symmetric matrix on those same strikes:
-//   Q_ij = q^2 * dt * exp(-(k_i - k_j)^2 / (2 l^2)),  k = ln(K / F).
-// q is the IV standard deviation per second. l is four neighbouring steps of
-// the strike grid, measured in log-moneyness. Closer strikes move together.
-// dt is folded into Q once. predict() adds that Q and does not scale it again.
-// correct() then applies each new mid IV on its own. q and l are provisional.
-//
-// The filter state x starts as those strikes' mid IVs. P starts as R, so the
-// initial errors are independent. The transition is the identity: without an
-// observation the IV has no drift. x and P stay put while the strike set is
-// unchanged. A new set of strikes initializes them again.
-//
 // While the option position is flat, OnTick walks every two-sided call and
 // put on the expiry (expiry_date 0 means the chain has one expiry). Each side
 // keeps its own Kalman level. The side whose level sits farthest outside
@@ -79,32 +51,6 @@
 #include <vector>
 
 namespace te {
-
-// Row-major process-noise matrix. k is log-moneyness ln(K/F).
-// Q_ij = q^2 * dt * exp(-(k_i-k_j)^2 / (2 l^2)). q is the IV std dev per
-// second, dt is the filter step in seconds. Off-diagonal is zero when l is
-// not positive.
-[[nodiscard]] std::vector<double> ProcessNoise(std::span<const double> k, double q, double l,
-                                               double dt);
-
-// Implied vol of one option side. Empty when that premium is missing or
-// Black-76 has no non-negative solution.
-struct QuoteVol {
-    std::optional<double> bid;
-    std::optional<double> ask;
-    std::optional<double> mid;
-    // max(R_min, ((ask - bid) / 2)^2). Empty when either wing vol is missing.
-    std::optional<double> r;
-};
-
-struct StrikeVol {
-    double strike = 0;
-    QuoteVol call;
-    QuoteVol put;
-    // Diagonal entry for this strike: the call noise, or the put if the call
-    // has no spread. Empty when neither side has both wing vols.
-    std::optional<double> r;
-};
 
 struct GammaQuote {
     const Book* book;
@@ -166,49 +112,26 @@ public:
     int expiry_date = 0;
     double expiry = 0;
     double discount = 1;
-    // Floor of the observation variance. A zero bid-ask vol spread still
-    // reports this, not zero.
-    double r_min = 1e-8;
     // Standard deviation of IV per second, in absolute vol. 0.001 is 0.1
     // percentage point per second.
     double q = 0.001;
-    // Fixed filter step in seconds. Folded into Q once, not inside predict().
-    double dt = 1;
     VolFilter filter;
     SmileValidation validation_totals;
     std::uint64_t restricted_ticks = 0;
     std::uint64_t blocked_option_targets = 0;
-    // Rebuilt every OnTick. One row per strike of the active expiry.
-    std::vector<StrikeVol> strike_vols;
-    // Diagonal of R, in strike order, skipping strikes with no noise.
-    std::vector<double> obs_r;
-    // Row-major Q, size N*N, same strike order as obs_r. Symmetric.
-    std::vector<double> obs_q;
-    // Log-moneyness length used for Q this tick. Zero when the grid has one strike.
-    double obs_l = 0;
-    // State x: IV mid of the strikes in obs_r. Kept across ticks.
-    std::vector<double> state_x;
-    // Row-major P. Starts as diag(R). The transition is the identity.
-    std::vector<double> state_p;
-
-    // Clears the accumulated returns, fair_vol, the filter, and strike vols.
+    // Clears the accumulated returns, fair_vol, and the filter.
     void Reset();
+    // Called only after positions and orders on the old expiry are flat.
+    void BindExpiry(const Chain&, int day);
 
     [[nodiscard]] Target OnTick(const Market& market, Position position) override;
-
-    // Random-walk prediction. x stays. P += Q. No market observation is read.
-    void predict();
-
-    // Scalar correction of strike i by one mid IV. r is R_ii. Neighbours move
-    // only through the covariance column. Invalid input leaves x and P as they are.
-    void correct(std::size_t index, double iv, double r);
 
     // True when the last OnTick updated the filter from a two-sided book.
     [[nodiscard]] bool quoted() const noexcept { return quoted_; }
 
 private:
     std::optional<std::pair<double, OptionRight>> ChooseLongOption(const ExpiryNode&, std::uint64_t now,
-            const HedgeForecastMarket&, const RawSviSmile*, bool restricted);
+            const HedgeForecastMarket&, const RawSviSmile*, bool restricted, bool cache_greeks);
     // The historical estimate uses one observation per minute, grouped by UTC hour.
     double EstimateHedgeCostTicks(double current_ticks, const std::string& component, std::uint64_t time_ns);
     struct SpreadSample {
@@ -221,17 +144,6 @@ private:
     std::optional<double> historical_spread_ticks_;
 
     void NoteFuture(double mid, std::uint64_t time_ns);
-    void FillStrikeVols(const ExpiryNode* expiry, double forward);
-    void FillProcessNoise(const ExpiryNode* expiry, double forward);
-    void InitFilter();
-
-    // Strikes currently inside state_x. A change rebuilds x and P.
-    std::vector<double> state_strikes_;
-    // Saved covariance column and Kalman gain. Sized with the state so
-    // correct() does not allocate.
-    std::vector<double> kalman_col_;
-    std::vector<double> kalman_gain_;
-
     // Kalman level of a call or put that is not the contract in `filter`.
     // `filter` itself is the level of strike/right once one has been chosen.
     struct SideLevel {
@@ -242,6 +154,14 @@ private:
     std::vector<SideLevel> sides_;
     // Read by GammaQuotes immediately after this tick. Keys refer to slot-owned books.
     std::unordered_map<const Book*, double> observed_iv_;
+    struct CandidateGreeks {
+        int expiry_date;
+        OptionRight right;
+        Black76 spec;
+        const RawSviSmile* smile;
+        SelectedGreeks greeks;
+    };
+    std::unordered_map<const Book*, CandidateGreeks> candidate_greeks_;
     // Quotes outside the legacy trading filter (warm-up and inactive expiries).
     std::map<int, std::map<std::pair<double, OptionRight>, SviQuoteFilter>> diagnostic_filters_;
     [[nodiscard]] SideLevel& FindSide(double strike, OptionRight side);
