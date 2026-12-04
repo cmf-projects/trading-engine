@@ -20,7 +20,18 @@ struct HedgeBandPolicy {
     double Band(double position_gamma, double option_delta, double tick, double cost_ticks) const;
 };
 
-double FuturesHedgeTarget(double option_delta, double position, double band);
+struct HedgeDecision {
+    double band;
+    double residual;
+    int order;
+};
+
+enum class HedgeAction { Rebalance, Flatten };
+
+// futures_per_delta includes signed option quantity, contract point values and FX.
+[[nodiscard]] HedgeDecision DecideDeltaHedge(const HedgeBandPolicy&, double futures_per_delta,
+                                              DeltaGamma, double filled_futures, double tick,
+                                              double cost_ticks, HedgeAction = HedgeAction::Rebalance);
 
 struct FrozenSmileDynamics {
     RawSvi smile;

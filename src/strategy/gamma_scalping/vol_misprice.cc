@@ -235,12 +235,6 @@ void ApplyGap(VolMisprice& strategy, Target& target, double gap) {
     target.option = std::clamp(target.option, -limit, limit);
 }
 
-void Hedge(VolMisprice& strategy, Target& target, Position position, double tick, double cost_ticks,
-           double option_delta, double gamma) {
-    strategy.live_hedge_band = strategy.Band(position.option * gamma, option_delta, tick, cost_ticks);
-    target.future = FuturesHedgeTarget(option_delta, position.future, strategy.live_hedge_band);
-}
-
 // False when this touch has no usable mid vol. Updates `slot` when it does.
 bool Observe(VolFilter& slot, OptionRight side, double strike_k, const Touch& option, double forward,
              double expiry, double discount, bool initialize_from_mid = false) {
@@ -516,14 +510,14 @@ HedgeContract VolMisprice::MakeHedgeContract(Black76 spec, OptionRight side, int
     return contract;
 }
 
-void VolMisprice::EvaluateLongExit(Target& target, const Market& market, const ChainQuote& quote,
-                                  const HedgeForecastMarket& inputs, const RawSviSmile* smile,
-                                  bool smile_restricted) {
+void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Position filled,
+                                  const ChainQuote& quote, const HedgeForecastMarket& inputs,
+                                  const RawSviSmile* smile, bool smile_restricted) {
     auto& decision = exit_decision.emplace();
     if (quote.option) {
         decision.instrument = quote.option->component_id;
     }
-    const auto first_fill = market.filled.first_long_fill_ns;
+    const auto first_fill = filled.first_long_fill_ns;
     if (!first_fill || *first_fill > market.time_ns) {
         return;
     }
@@ -561,9 +555,13 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, const C
         reduce("close_deadline");
         return;
     }
+    if (market.future_order_pending) {
+        decision.reason = "future_ioc_pending";
+        return;
+    }
     const auto option = OptionSpreadAt(*quote.option, quote.option_tick, market.time_ns, svi_max_quote_age_ns);
     const double scale = entry.OptionPointValue(quote.option->component_id);
-    const auto option_cost = EstimateOptionCost(option, market.filled.option, scale, 0,
+    const auto option_cost = EstimateOptionCost(option, filled.option, scale, 0,
                                                 entry.OptionExitCommission(quote.option->component_id));
     if (!option_cost) {
         decision.reason = option.status == "ok" ? "invalid_option_cost" : option.status;
@@ -581,7 +579,7 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, const C
     const double iv = observed == observed_iv_.end() ? NAN : observed->second;
     const Black76 spec{inputs.forward, strike, iv, expiry, discount};
     const auto greeks = dynamics.Greeks(date, right, spec, smile);
-    const double position_scale = market.filled.option * scale;
+    const double position_scale = filled.option * scale;
     const double years = std::min(decision.remaining_seconds / kSecondsPerYear, expiry);
     const auto option_pnl = greeks.value
         ? PriceLongOption(inputs.forward, greeks.value->gamma * position_scale, greeks.value->theta * position_scale,
@@ -594,9 +592,9 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, const C
     HedgeForecast hedge;
     double unwind = 0;
     if (entry.hedge_cost.enabled) {
-        const double futures_per_delta = market.filled.option * entry.FuturesPerOptionDelta(quote.option->component_id);
+        const double futures_per_delta = filled.option * entry.FuturesPerOptionDelta(quote.option->component_id);
         auto contract = MakeHedgeContract(spec, right, date, futures_per_delta, greeks, smile);
-        contract.starting_position = market.filled.future;
+        contract.starting_position = filled.future;
         auto horizon = inputs;
         horizon.holding_seconds = std::min(decision.remaining_seconds, expiry * kSecondsPerYear);
         const auto forecast = ForecastHedges(std::span(&contract, 1), horizon, *this, entry.hedge_cost);
@@ -606,7 +604,7 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, const C
         }
         hedge = *forecast.front();
         // A buy at ask and a sell at bid cost the same half-spread from mid.
-        unwind = std::abs(market.filled.future) * inputs.cost_per_contract;
+        unwind = std::abs(filled.future) * inputs.cost_per_contract;
     }
     const double liquidation = option_cost->exit_spread + option_cost->exit_commission;
     const OptionExitPnL pnl{option_pnl->gamma_pnl, -option_pnl->theta_pnl, liquidation, unwind,
@@ -630,6 +628,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     observed_iv_.clear();
     quoted_ = false;
     hedge_greeks = {};
+    hedge_residual = position.option == 0 ? position.future : NAN;
     Target target;
     target.option = position.option;
     target.future = position.future;
@@ -638,28 +637,32 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     const ExpiryNode* node = ActiveExpiry(market.chain, expiry_date);
     const bool pnl_entry = entry.entry_mode == EntryMode::ExpectedPnl;
     const bool pnl_exit = pnl_entry && entry.exit_mode == ExitMode::HoldVsClose;
-    const bool evaluate_exit = pnl_exit && market.filled.option > 0;
+    const bool evaluate_exit = pnl_exit && position.option > 0;
     const auto future = node ? Best(node->future, node->future_tick) : std::nullopt;
     const bool fresh_forward = future && node->future->fresh(market.time_ns, svi_max_quote_age_ns);
     const bool update_market = future && (!pnl_entry || fresh_forward);
-    const bool can_choose = position.option == 0 && market.filled.option == 0 && !market.option_order_pending;
-    Position hedge_position = position;
-    if (!pnl_entry && market.option_order_pending) {
-        // Hedge executed options against the futures position including live IOC leaves.
-        hedge_position.option = market.filled.option;
-    }
-    const bool managing = hedge_position.option != 0 && strike > 0.0;
+    const bool can_choose = position.option == 0 && position.future == 0 &&
+                            !market.option_order_pending && !market.future_order_pending;
+    const bool managing = position.option != 0 && strike > 0.0;
     const double forward = future ? 0.5 * (future->bid + future->ask) : 0.0;
     double cost_ticks = hedge_cost_ticks;
+    const auto apply_hedge = [&](double scale, DeltaGamma greeks, HedgeAction action) {
+        const auto decision = DecideDeltaHedge(*this, scale, greeks, position.future,
+                                                node->future_tick, cost_ticks, action);
+        hedge_residual = decision.residual;
+        live_hedge_band = decision.band;
+        if (!market.future_order_pending) {
+            target.future = position.future + decision.order;
+        }
+    };
     if (update_market) {
         if (hedge_spread_mode != HedgeSpreadMode::Fixed && node->future_tick > 0.0) {
             cost_ticks = EstimateHedgeCostTicks((future->ask - future->bid) / node->future_tick,
                                                 node->future->component_id, market.time_ns);
         }
         // A fully closed option contributes zero delta even without an IV or RV estimate.
-        if (pnl_entry && (!use_svi || pnl_exit) && position.option == 0 && position.future != 0 &&
-            !market.option_order_pending) {
-            Hedge(*this, target, position, node->future_tick, cost_ticks, 0.0, 0.0);
+        if (position.option == 0 && position.future != 0 && !market.option_order_pending) {
+            apply_hedge(0, {}, HedgeAction::Flatten);
         }
         NoteFuture(forward, market.time_ns);
     }
@@ -690,7 +693,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     };
     const auto evaluate = [&](const RawSviSmile* smile, bool restricted) {
         if (evaluate_exit) {
-            EvaluateLongExit(target, market, quote, forecast_market(), smile, restricted);
+            EvaluateLongExit(target, market, position, quote, forecast_market(), smile, restricted);
         }
     };
     // A held spline option can use the last two-sided forward to observe its exit signal.
@@ -788,12 +791,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             hedge_greeks.mode = "emergency";
             hedge_greeks.fallback = "last_known_market_iv";
         }
-        if (hedge_greeks.value) {
-            const double scale = pnl_exit && quote.option
-                ? entry.FuturesPerOptionDelta(quote.option->component_id)
-                : 1;
-            Hedge(*this, target, hedge_position, node->future_tick, cost_ticks,
-                  hedge_position.option * hedge_greeks.delta() * scale, hedge_greeks.gamma() * scale);
+        if (hedge_greeks.value && (quote.option || !option_component_id_.empty())) {
+            const auto& component = quote.option ? quote.option->component_id : option_component_id_;
+            const double scale = position.option * entry.FuturesPerOptionDelta(component);
+            apply_hedge(scale, {hedge_greeks.delta(), hedge_greeks.gamma()}, HedgeAction::Rebalance);
         }
     };
     if (active.strikes.empty() && nearby.empty() && !use_svi) {
@@ -871,7 +872,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     if (!winner && !touched_current) {
         // With a missing/stale option touch leave its target alone. The held
         // contract can still be delta-hedged against a fresh futures book.
-        if ((use_svi || pnl_entry || market.option_order_pending) && (managing || position.future != 0) && fresh_forward) {
+        if ((use_svi || pnl_entry || market.option_order_pending) && managing && fresh_forward) {
             hedge(hedge_smile);
         }
         return target;
@@ -892,7 +893,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             blocked_option_targets += target.option != requested;
         }
     }
-    if (!pnl_entry || fresh_forward) {
+    if (managing && (!pnl_entry || fresh_forward)) {
         hedge(hedge_smile);
     }
     return target;

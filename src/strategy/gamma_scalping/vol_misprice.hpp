@@ -23,9 +23,9 @@
 //   |level - fair| <= edge_out -> target flat
 //   otherwise the current option position is kept.
 // The target is clamped to +/- position_limit. edge_out must be below edge_in.
-// Delta of the option already held is hedged with the future: when
-// |option * delta + future| exceeds the hedge band, the future target becomes
-// -option * delta. In Fixed spread mode, a positive hedge_band sets that band
+// Delta of the filled options is converted to futures contracts using both point values.
+// A residual outside the band is hedged with the nearest whole-contract trade.
+// In Fixed spread mode, a positive hedge_band sets that band
 // in futures. Otherwise the band is recomputed each tick as
 //   max(0.5, hedge_multiple * cost_ticks * |option| * gamma * tick)
 // using the configured cost or the selected futures spread in ticks,
@@ -93,6 +93,7 @@ public:
     void InitializeSmile(const SmileSettings&);
     SmileDynamicsModel dynamics;
     SelectedGreeks hedge_greeks;
+    double hedge_residual = NAN;
     // A snapshot immediately after OnTick, independent of order generation.
     std::vector<GammaQuote> GammaQuotes(const Market&);
     SviOptions svi_options;
@@ -149,8 +150,8 @@ private:
             const HedgeForecastMarket&, const RawSviSmile*, bool restricted, bool full_diagnostics);
     HedgeContract MakeHedgeContract(Black76, OptionRight, int date, double futures_per_delta,
                                     const SelectedGreeks&, const RawSviSmile*) const;
-    void EvaluateLongExit(Target&, const Market&, const ChainQuote&, const HedgeForecastMarket&,
-                          const RawSviSmile*, bool smile_restricted);
+    void EvaluateLongExit(Target&, const Market&, Position filled, const ChainQuote&,
+                          const HedgeForecastMarket&, const RawSviSmile*, bool smile_restricted);
     // The historical estimate uses one observation per minute, grouped by UTC hour.
     double EstimateHedgeCostTicks(double current_ticks, const std::string& component, std::uint64_t time_ns);
     struct SpreadSample {

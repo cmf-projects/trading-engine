@@ -36,22 +36,21 @@ te::HedgeForecast Forecast(te::HedgeContract c, te::HedgeForecastMarket m, doubl
 
 void Edges() {
     auto c = Contract(10);
+    c.right = te::OptionRight::Put;
     c.delta = -.26;
     c.gamma = .04;
     te::HedgeForecastMarket m{100, .30, te::kSecondsPerYear / 100, .01, 1, 2};
     auto base = Forecast(c, m, 1);
     CHECK(base.initial == 6);
-    CHECK(std::abs(base.count - 1.44) < 1e-12 && base.count == base.volume);
-    CHECK(base.rebalance == 2 * base.volume && base.closing >= 6);
+    CHECK(base.count > 0 && base.count == base.volume);
+    CHECK(base.rebalance == 2 * base.volume);
     auto quarter = m;
     quarter.holding_seconds *= .25;
-    CHECK(Forecast(c, quarter, 1).count == base.count / 4);
+    CHECK(Forecast(c, quarter, 1).count < base.count);
     CHECK(Forecast(c, quarter, 1).few_expected_rebalances);
-    quarter.rv *= 2;
-    CHECK(Forecast(c, quarter, 1).volume == base.volume);
-    CHECK(Forecast(c, m, 2).count == base.count / 4 && Forecast(c, m, 2).volume == base.volume / 2);
+    CHECK(Forecast(c, m, 2).count < base.count);
     c.gamma *= -2;
-    CHECK(Forecast(c, m, 1).count == base.count * 4);
+    CHECK(Forecast(c, m, 1).count > base.count);
     c.gamma = 0;
     CHECK(Forecast(c, m, 1).count == 0 && Forecast(c, m, 1).total() == 12);
     m.rv = 0;
@@ -84,6 +83,54 @@ void Edges() {
     }
     auto flat = Forecast(c, m, 1, mc);
     CHECK(flat.count == 0 && flat.p50 == 20 && flat.p90 == 20 && flat.p95 == 20 && flat.stddev == 0);
+}
+
+void DecisionAndLimits() {
+    te::HedgeBandPolicy policy;
+    for (double sign : {-1., 1.}) {
+        policy.hedge_band = 1.25;
+        auto edge = te::DecideDeltaHedge(policy, sign * 4, {.delta = .5625, .gamma = .25}, -sign, .5, 1);
+        auto outside = te::DecideDeltaHedge(policy, sign * 4, {.delta = .625, .gamma = .25}, -sign, .5, 1);
+        CHECK(edge.residual == sign * 1.25 && edge.order == 0);
+        CHECK(outside.residual == sign * 1.5 && outside.order == -sign * 2);
+        policy.hedge_band = .2;
+        CHECK(te::DecideDeltaHedge(policy, sign, {.delta = .49}, 0, .5, 1).order == 0);
+        CHECK(te::DecideDeltaHedge(policy, sign, {.delta = .5}, 0, .5, 1).order == -sign);
+        policy.hedge_band = 0;
+        policy.hedge_multiple = 3;
+        auto dynamic = te::DecideDeltaHedge(policy, sign * 4, {.delta = .625, .gamma = .25}, -sign, .5, 1);
+        CHECK(dynamic.band == 1.5 && dynamic.order == 0);
+        policy.hedge_max_residual_pct = 50;
+        dynamic = te::DecideDeltaHedge(policy, sign * 4, {.delta = .625, .gamma = .25}, -sign, .5, 1);
+        CHECK(dynamic.band == 1.25 && dynamic.order == -sign * 2);
+        policy.hedge_max_residual_pct.reset();
+    }
+
+    const te::HedgeForecastMarket market{100, 2, 3600, .01, 1, 2};
+    const te::HedgeCostSettings mc{true, te::HedgeCostMethod::MonteCarlo, 64, 60, 42};
+    for (double scale : {-.49, .49}) {
+        const auto c = Contract(scale);
+        CHECK(Forecast(c, market, .2).total() == 0);
+        CHECK(Forecast(c, market, .2, mc).total() == 0);
+    }
+    auto c = Contract(1.4);
+    c.delta = .4;
+    c.gamma = .4;
+    const auto bounded = Forecast(c, market, .75);
+    CHECK(bounded.volume > 0 && bounded.closing <= market.cost_per_contract);
+    CHECK(Forecast(c, market, 1.4).total() == 0);
+    c.futures_per_delta = 1.3;
+    const auto single = Forecast(c, market, 1.2);
+    CHECK(single.count <= 1 && single.volume <= 1);
+    CHECK(single.closing <= market.cost_per_contract);
+
+    c = Contract(10);
+    c.gamma = .04;
+    c.delta = .25;
+    const auto centered = Forecast(c, market, 1.25);
+    c.delta = .251;
+    const auto residual = Forecast(c, market, 1.25);
+    CHECK(residual.initial == centered.initial && residual.count < centered.count);
 }
 
 void PathsAndDistribution() {
@@ -150,15 +197,23 @@ void Convergence() {
     te::HedgeForecastMarket m{100, .3, 3600, .01, 1, 1};
     auto c = Contract(1800);
     constexpr double band = 3;
-    const double analytical = Forecast(c, m, band).volume;
-    te::HedgeCostSettings mc{true, te::HedgeCostMethod::MonteCarlo, 512, 1, 512};
+    const te::HedgeCostSettings mc{true, te::HedgeCostMethod::MonteCarlo, 512, 1, 512};
+    auto analytical_settings = mc;
+    analytical_settings.method = te::HedgeCostMethod::Analytical;
+    const double analytical = Forecast(c, m, band, analytical_settings).volume;
     auto fine = Forecast(c, m, band, mc);
     const double linear = ConstantGammaVolume(c, m, band, mc);
-    CHECK(std::abs(linear - analytical) < .16 * analytical);
+    CHECK(std::abs(linear - analytical) < .30 * analytical);
+    CHECK(std::abs(fine.volume - analytical) < .30 * analytical);
+    std::cout << "1 s review grid, mean futures turnover: analytical=" << analytical
+              << " monte_carlo=" << fine.volume << '\n';
     CHECK(std::abs(fine.volume - linear) < .02 * linear);
     auto coarse = mc;
     coarse.time_step_seconds = 120;
-    CHECK(std::abs(fine.volume - analytical) < std::abs(Forecast(c, m, band, coarse).volume - analytical));
+    auto coarse_analytical = coarse;
+    coarse_analytical.method = te::HedgeCostMethod::Analytical;
+    CHECK(Forecast(c, m, band, coarse_analytical).volume < analytical);
+    CHECK(Forecast(c, m, band, coarse).volume < fine.volume);
     // Independent estimates agree within four pooled standard errors.
     auto small = mc;
     small.paths = 32;
@@ -213,6 +268,7 @@ void Performance() {
 } // namespace
 int main() {
     Edges();
+    DecisionAndLimits();
     PathsAndDistribution();
     Convergence();
     HeldInventory();

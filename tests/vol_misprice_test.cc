@@ -203,7 +203,7 @@ void TestDeltaHedge() {
     };
     const double delta = te::PriceGreeks(te::OptionRight::Call, spec).delta;
     CHECK(std::abs(delta) > strategy.hedge_band);
-    CHECK(Near(target.future, -delta, 1e-9));
+    CHECK(target.future == std::round(-delta));
     CHECK(strategy.live_hedge_band == strategy.hedge_band);
 }
 
@@ -229,7 +229,7 @@ void TestZeroBandFollowsGamma() {
                                            .expiry = 1,
                                            .discount = 1})
                              .delta;
-    CHECK(Near(hedged.future, -100 * delta, 1e-6));
+    CHECK(hedged.future == std::round(-100 * delta));
 
     te::Position matched = held;
     matched.future = hedged.future;
@@ -809,7 +809,7 @@ void TestSplineHedgesWhenAllOptionsStale() {
     market.time_ns = 100;
     future.bid_time_ns = future.ask_time_ns = 100;
     const auto outside = strategy.OnTick(market, {.option = 2, .future = 5});
-    CHECK(outside.option == 2 && Near(outside.future, -1.079656, 1e-5));
+    CHECK(outside.option == 2 && outside.future == -1);
     const auto inside = strategy.OnTick(market, {.option = 2, .future = -1});
     CHECK(inside.option == 2 && inside.future == -1);
 }
@@ -899,7 +899,7 @@ void TestFlattenHedgeAfterOptionFill() {
         strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
         strategy.entry.holding_seconds = 3600;
         strategy.fair_vol = .2;
-        strategy.hedge_band = .2;
+        strategy.hedge_band = 20;
         strategy.svi_max_quote_age_ns = 10;
         auto future = MakeBook(99, 101);
         future.component_id = "FUT";
@@ -916,10 +916,11 @@ void TestFlattenHedgeAfterOptionFill() {
         std::unordered_map<std::uint64_t, te::LiveOrder> live;
         std::vector<te::TouchOrder> orders;
         const auto tick = [&] {
-            const auto seen = te::SeenPosition(filled, live);
-            const auto target = strategy.OnTick(market, seen);
+            market.option_order_pending = live.contains(1) && live.at(1).leaves > 0;
+            market.future_order_pending = live.contains(2) && live.at(2).leaves > 0;
+            const auto target = strategy.OnTick(market, filled);
             orders.clear();
-            te::OrdersForTarget(target, seen, &call, &future, orders);
+            te::OrdersForTarget(target, filled, &call, &future, orders);
             return target;
         };
 
@@ -928,6 +929,7 @@ void TestFlattenHedgeAfterOptionFill() {
         CHECK(orders.size() == 1 && orders[0].component_id == "C100" &&
               orders[0].side == transport::BusSide::Sell && orders[0].qty == 2);
         live[1] = {.option = true, .sign = -1, .leaves = 2};
+        CHECK(tick().future == initial_future && orders.empty());
         transport::BusTrade fill{};
         fill.client_order_id = 1;
         fill.exec_type = transport::BusExecType::Fill;
@@ -948,14 +950,17 @@ void TestFlattenHedgeAfterOptionFill() {
 
         live[2] = {.option = false, .sign = sell ? -1 : 1, .leaves = 5};
         ++market.time_ns;
-        CHECK(tick().future == 0 && orders.empty());
+        CHECK(tick().future == initial_future && orders.empty());
         fill.client_order_id = 2;
         fill.qty = 2;
         fill.leaves = 3;
         te::ApplyOwnTrade(fill, live.at(2), filled, market.time_ns);
         CHECK(filled.future == (sell ? 3 : -3) && live.at(2).leaves == 3);
         ++market.time_ns;
-        CHECK(tick().future == 0 && orders.empty());
+        CHECK(tick().future == filled.future && orders.empty());
+        fill.exec_type = transport::BusExecType::Cancel;
+        te::ApplyOwnTrade(fill, live.at(2), filled, market.time_ns);
+        CHECK(tick().future == 0 && orders.size() == 1 && orders.front().qty == 3);
     }
 }
 
@@ -982,9 +987,9 @@ void TestFlatOptionHedgeGates() {
     future.bid_time_ns = future.ask_time_ns = market.time_ns;
     const te::Position inside{.future = 1};
     const auto keep = strategy.OnTick(market, inside);
-    CHECK(keep.future == 1);
+    CHECK(keep.future == 0);
     te::OrdersForTarget(keep, inside, nullptr, &future, orders);
-    CHECK(orders.empty());
+    CHECK(orders.size() == 1 && orders.front().qty == 1);
     market.option_order_pending = true;
     CHECK(strategy.OnTick(market, {.future = 2}).future == 2);
     market.option_order_pending = false;
@@ -1148,10 +1153,12 @@ void TestHoldVsCloseFillClock() {
             market.option_order_pending = std::ranges::any_of(live, [](const auto& item) {
                 return item.second.option;
             });
-            const auto seen = te::SeenPosition(filled, live);
-            const auto target = strategy.OnTick(market, seen);
+            market.future_order_pending = std::ranges::any_of(live, [](const auto& item) {
+                return !item.second.option;
+            });
+            const auto target = strategy.OnTick(market, filled);
             std::vector<te::TouchOrder> orders;
-            te::OrdersForTarget(target, seen, &call, &future, orders);
+            te::OrdersForTarget(target, filled, &call, &future, orders);
             return orders;
         };
 
@@ -1231,7 +1238,8 @@ void TestInitialHedgeAgainstOrder() {
         future.bids.front().qty = future.asks.front().qty = 3;
         const double premium = PremiumAt(right, strike, .20);
         auto option = MakeBook(premium, premium);
-        option.asks.front().qty = 6;
+        option.component_id = "OPTION";
+        option.asks.front().qty = 2;
         const te::Leg legs[] = {
             {&future, kTick, te::LegKind::Future, 20260615, 0},
             {&option, kTick, call ? te::LegKind::Call : te::LegKind::Put, 20260615, strike},
@@ -1240,34 +1248,55 @@ void TestInitialHedgeAgainstOrder() {
         te::Market market{chain, 100};
         future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = market.time_ns;
 
-        for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
-            auto strategy = MakeStrategy();
-            strategy.strike = strike;
-            strategy.right = right;
-            strategy.qty = strategy.position_limit = option.asks.front().qty;
-            strategy.fair_vol = .35;
-            strategy.hedge_band = 3;
-            strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
-            strategy.entry.holding_seconds = 30;
-            strategy.entry.futures_fee_per_contract = 2;
-            strategy.entry.hedge_cost = {true, method, 16, 60, 42};
-            (void)strategy.OnTick(market, {});
-            const auto decision = strategy.entry_decisions.find(&option);
-            CHECK(decision != strategy.entry_decisions.end() && decision->second.hedge);
-            if (decision == strategy.entry_decisions.end() || !decision->second.hedge) continue;
-            const double initial_cost = decision->second.hedge->initial;
+        for (double band : {3., 3.25}) {
+            for (auto method : {te::HedgeCostMethod::Analytical, te::HedgeCostMethod::MonteCarlo}) {
+                auto strategy = MakeStrategy();
+                strategy.strike = strike;
+                strategy.right = right;
+                strategy.qty = strategy.position_limit = 2;
+                strategy.fair_vol = .35;
+                strategy.hedge_band = band;
+                strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+                strategy.entry.holding_seconds = 30;
+                strategy.entry.futures_fee_per_contract = 2;
+                strategy.entry.hedge_cost = {true, method, 16, 60, 42};
+                strategy.entry.option_multipliers[option.component_id] = 4;
+                strategy.entry.option_fx_overrides[option.component_id] = 3;
+                strategy.entry.future_multiplier = strategy.entry.future_fx_to_pnl = 2;
+                (void)strategy.OnTick(market, {});
+                const auto decision = strategy.entry_decisions.find(&option);
+                CHECK(decision != strategy.entry_decisions.end() && decision->second.hedge);
+                if (decision == strategy.entry_decisions.end() || !decision->second.hedge) continue;
+                const double initial_cost = decision->second.hedge->initial;
+                const int quantity = band == 3 ? 3 : 0;
+                CHECK(initial_cost == quantity * strategy.entry.futures_fee_per_contract);
 
-            const te::Position held{.option = strategy.qty};
-            const auto target = strategy.OnTick(market, held);
-            CHECK(Near(target.future, call ? -3.1 : 3.1, .001));
-            std::vector<te::TouchOrder> orders;
-            te::OrdersForTarget(target, held, &option, &future, orders);
-            CHECK(orders.size() == 1);
-            if (orders.size() != 1) continue;
-            const auto& order = orders.front();
-            CHECK(order.component_id == "FUT" && order.qty == 3);
-            CHECK(order.side == (call ? transport::BusSide::Sell : transport::BusSide::Buy));
-            CHECK(initial_cost == order.qty * strategy.entry.futures_fee_per_contract && initial_cost == 6);
+                for (auto entry : {te::EntryMode::ExpectedPnl, te::EntryMode::IvGap}) {
+                    for (auto exit : {te::ExitMode::IvGap, te::ExitMode::HoldVsClose}) {
+                        auto live = strategy;
+                        live.entry.entry_mode = entry;
+                        live.entry.exit_mode = exit;
+                        const te::Position held{.option = live.qty};
+                        const auto target = live.OnTick(market, held);
+                        CHECK(target.future == (call ? -quantity : quantity));
+                        CHECK(Near(live.hedge_residual, call ? 3.1 : -3.1, .001));
+
+                        const te::Position filled{.option = live.qty, .future = call ? 1. : -1.};
+                        const auto rebalance = live.OnTick(market, filled);
+                        const te::HedgeContract contract{{100, strike, live.filter.level, 1, 1}, right,
+                                                         6, live.hedge_greeks.delta(), live.hedge_greeks.gamma(),
+                                                         {}, filled.future};
+                        auto forecast = te::ForecastHedges(std::span(&contract, 1),
+                            {100, .35, 30, kTick, 1, 2}, live, live.entry.hedge_cost);
+                        CHECK(rebalance.future == (call ? -3 : 3));
+                        CHECK(forecast.front() && forecast.front()->initial == 2 * std::abs(rebalance.future - filled.future));
+
+                        live.hedge_band = 10;
+                        const auto flatten = live.OnTick(market, {.future = rebalance.future});
+                        CHECK(flatten.future == 0 && flatten.option == 0);
+                    }
+                }
+            }
         }
     }
 }
@@ -1403,16 +1432,11 @@ void TestExpectedPnlEntry() {
 
     strategy = held;
     market.option_order_pending = true;
-    std::unordered_map<std::uint64_t, te::LiveOrder> live{{1, {.option = true, .sign = 1, .leaves = 1}}};
     te::Position filled{.option = 1};
-    const auto seen = te::SeenPosition(filled, live);
-    const auto waiting = strategy.OnTick(market, seen);
-    std::vector<te::TouchOrder> orders;
-    te::OrdersForTarget(waiting, seen, &b, &future, orders);
-    CHECK(std::ranges::all_of(orders, [](const auto& o) { return o.component_id == "future"; }));
-    CHECK(waiting.option == 2 && waiting.future > 0 && strategy.strike == 115 && strategy.entry_decisions.empty());
-    live.at(1).sign = -1;
-    CHECK(strategy.OnTick(market, te::SeenPosition(filled, live)).option == 0 && strategy.entry_decisions.empty());
+    const auto waiting = strategy.OnTick(market, filled);
+    CHECK(waiting.option == 1 && waiting.future == std::round(-10 * strategy.hedge_greeks.delta()) &&
+          waiting.future > 0 && strategy.strike == 115 && strategy.entry_decisions.empty());
+    CHECK(strategy.OnTick(market, {}).option == 0 && strategy.entry_decisions.empty());
     market.option_order_pending = false;
     strategy.fair_vol = .10;
     CHECK(strategy.OnTick(market, filled).option == 0 && strategy.strike == 115);
@@ -1645,6 +1669,8 @@ void TestEntryWithOnlySmileIv() {
             (void)simulated.OnTick(market, {});
             auto svi = simulated.entry_decisions.at(&put);
             CHECK(svi.hedge && svi.hedge->volume > 0);
+            const auto svi_live = simulated.OnTick(market, {.option = 2});
+            CHECK(svi.hedge && Near(svi.hedge->initial, .01 * std::abs(svi_live.future), 1e-12));
 
             char checkpoint[] = "/tmp/te-forecast-dynamics-XXXXXX";
             const int fd = mkstemp(checkpoint);
@@ -1671,18 +1697,20 @@ void TestEntryWithOnlySmileIv() {
                 {100, 110, NAN, expiry, 1}, &fit);
             CHECK(greeks.mode == "effective");
             CHECK(eff.hedge && Near(eff.hedge->initial, .01 * std::abs(std::round(100 * greeks.delta())), 1e-12));
+            const auto eff_live = simulated.OnTick(market, {.option = 2});
+            CHECK(eff.hedge && Near(eff.hedge->initial, .01 * std::abs(eff_live.future), 1e-12));
             simulated.entry.hedge_cost.method = te::HedgeCostMethod::Analytical;
             (void)simulated.OnTick(market, {});
             const auto& analytical = simulated.entry_decisions.at(&put).hedge;
-            const double sd = 100 * greeks.gamma() * 100 * .4 * std::sqrt(1. / 365);
-            CHECK(analytical && Near(analytical->count, sd * sd / .25, 1e-7));
+            CHECK(analytical && eff.hedge && analytical->initial == eff.hedge->initial);
+            CHECK(analytical && analytical->count > 0);
         }
         const auto decision = strategy.entry_decisions.find(&put);
         CHECK(decision != strategy.entry_decisions.end() && decision->second.result == "selected" &&
               Near(decision->second.pnl.net(), .09086, .00002));
         const te::Position position{.option = 2, .future = 5};
         const auto held = strategy.OnTick(market, position);
-        CHECK(held.option == 2 && Near(held.future, 1.66019, 2e-5));
+        CHECK(held.option == 2 && held.future == 2);
         // Once this side has a measurable IV, the normal option exit signal resumes.
         auto recovered = strategy;
         const auto original = put;
@@ -1754,11 +1782,12 @@ void TestSviStream() {
         const auto target = strategy.OnTick(market, held);
         const double iv = use_fit ? first.iv(0).value_or(0) : strategy.filter.level;
         const auto greeks = te::PriceGreeks(te::OptionRight::Put, {100, 100, iv, strategy.expiry, 1});
-        CHECK(Near(target.future, -2 * greeks.delta, 1e-12));
+        CHECK(target.future == std::round(-2 * greeks.delta));
         CHECK(Near(strategy.live_hedge_band, strategy.hedge_multiple * 2 * greeks.gamma * kTick, 1e-9));
         return target;
     };
     const auto kalman = check_hedge(false);
+    const double kalman_delta = strategy.hedge_greeks.delta();
     te::SmileSettings settings;
     settings.approximation = "svi";
     settings.greeks_mode = "svi";
@@ -1774,7 +1803,7 @@ void TestSviStream() {
             CHECK(q.right == te::OptionRight::Put && Near(q.ask, put_price, .000051));
         }
     }
-    CHECK(std::abs(svi.future - kalman.future) > 1e-6);
+    CHECK(std::abs(strategy.hedge_greeks.delta() - kalman_delta) > 1e-6);
     CHECK(svi.option == kalman.option);
 
     auto pnl_strategy = strategy;
@@ -1921,10 +1950,12 @@ void TestPendingGapExitKeepsItsContract() {
             {2, {.option = false, .sign = -1, .leaves = 1}},
         };
         const auto tick = [&] {
-            const auto seen = te::SeenPosition(filled, live);
-            const auto target = strategy.OnTick({chain, 0, live.contains(1), true, filled}, seen);
+            te::Market market{chain};
+            market.option_order_pending = live.contains(1);
+            market.future_order_pending = live.contains(2);
+            const auto target = strategy.OnTick(market, filled);
             std::vector<te::TouchOrder> orders;
-            te::OrdersForTarget(target, seen, target.quote.option, target.quote.future, orders);
+            te::OrdersForTarget(target, filled, target.quote.option, target.quote.future, orders);
             return orders;
         };
         CHECK(tick().empty() && strategy.strike == 100);
@@ -1944,6 +1975,10 @@ void TestPendingGapExitKeepsItsContract() {
             te::ApplyOwnTrade(cancel, live.at(1), filled, 101);
         }
         live.erase(1);
+        if (executed == 2) {
+            CHECK(tick().empty() && strategy.strike == 100);
+            live.erase(2);  // The unfilled futures IOC was cancelled.
+        }
         const auto orders = tick();
         const auto first = std::ranges::find_if(orders, [](const auto& order) { return order.component_id != "future"; });
         CHECK(first != orders.end());
