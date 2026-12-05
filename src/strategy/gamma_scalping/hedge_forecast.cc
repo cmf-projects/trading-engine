@@ -592,9 +592,37 @@ bool PriceFixedCell(double left_delta, double right_delta, double band, const In
     return true;
 }
 
+std::optional<GreekBounds> BoundContractGreeks(const HedgeContract& contract, double forward,
+                                                double log_strike, double years, Range moves) {
+    const double remaining = contract.option.expiry - years;
+    auto discount = contract.option.discount;
+    if (discount != 1) discount = std::pow(discount, remaining / contract.option.expiry);
+    if (contract.dynamics) {
+        return BoundEffectiveGreeks(contract, forward, log_strike, remaining, discount, moves);
+    }
+    const auto at = [&](double move) {
+        return ReviewGreeks(contract, log_strike, {forward * std::exp(move), move, years});
+    };
+    const auto left = at(moves.low);
+    const auto right = at(moves.high);
+    auto gamma = Between(left.gamma, right.gamma);
+    // At fixed IV Black-76 delta is monotone and gamma has one maximum.
+    const double peak = log_strike - 1.5 * contract.option.vol * contract.option.vol * remaining;
+    if (moves.low < peak && peak < moves.high) gamma.high = std::max(gamma.high, at(peak).gamma);
+    if (!Finite(left.delta, right.delta, gamma.low, gamma.high)) return {};
+    return GreekBounds{Between(left.delta, right.delta), gamma};
+}
+
 bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, const HedgeBandPolicy& policy,
                      std::span<const double> reviews, double diffusion, double opening, double log_strike,
-                     HedgeForecast& out) {
+                     HedgeForecast& out, std::span<const HedgeContract> additional = {}) {
+    const bool portfolio = !additional.empty();
+    const double scale = portfolio ? 1 : c.futures_per_delta;
+    const bool monotone_delta = !c.dynamics && std::ranges::all_of(additional, [&](const auto& leg) {
+        return !leg.dynamics && std::signbit(leg.futures_per_delta) == std::signbit(c.futures_per_delta);
+    });
+    std::vector<double> additional_strikes;
+    for (const auto& leg : additional) additional_strikes.push_back(std::log(leg.option.strike / market.forward));
     const double drift = -.5 * diffusion * diffusion;
     const double width = kCellWidth * diffusion;
     if (!Finite(drift))
@@ -604,6 +632,7 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
     if (cells_per_side >= std::numeric_limits<int>::max() / 2)
         return false;
     const int extent = static_cast<int>(cells_per_side);
+    out.analytical_grid_width = 2 * extent + 1;
     std::vector<PriceCell> current(2 * extent + 1), next(current.size());
     IncomingCell incoming;
     std::vector<OrderBoundary> boundaries;
@@ -625,20 +654,29 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
         const double remaining = c.option.expiry - years;
         const double discount = c.dynamics && c.option.discount != 1
             ? std::pow(c.option.discount, remaining / c.option.expiry) : c.option.discount;
-        const double gamma_peak = jump > 0 && !c.dynamics && !policy.UsesFixedHedgeBand()
+        const double gamma_peak = jump > 0 && !portfolio && !c.dynamics && !policy.UsesFixedHedgeBand()
             ? (log_strike - 1.5 * c.option.vol * c.option.vol * remaining - log_mean) / width
             : NAN;
         const int radius = jump == 0 ? 0 :
             static_cast<int>(std::ceil(kTailStddev * std::sqrt(review_number) / kCellWidth));
         const auto greeks_at = [&](double grid_point) {
             const double log_return = log_mean + grid_point * width;
-            const auto greeks = ReviewGreeks(c, log_strike,
-                {market.forward * std::exp(log_return), log_return, years});
-            valid &= Finite(greeks.delta * c.futures_per_delta, greeks.gamma * c.futures_per_delta);
+            const ReviewPoint point{market.forward * std::exp(log_return), log_return, years};
+            auto greeks = ReviewGreeks(c, log_strike, point);
+            if (portfolio) {
+                greeks.delta *= c.futures_per_delta;
+                greeks.gamma *= c.futures_per_delta;
+                for (std::size_t j = 0; j < additional.size(); ++j) {
+                    const auto& leg = additional[j];
+                    const auto next = ReviewGreeks(leg, additional_strikes[j], point);
+                    greeks.delta += leg.futures_per_delta * next.delta;
+                    greeks.gamma += leg.futures_per_delta * next.gamma;
+                }
+            }
+            valid &= Finite(greeks.delta * scale, greeks.gamma * scale);
             return greeks;
         };
         const double peak_gamma = std::abs(gamma_peak) <= radius + .5 ? greeks_at(gamma_peak).gamma : 0.;
-        const double scale = c.futures_per_delta;
         auto left = greeks_at(-radius - .5);
         double review_mass = 0;
         for (int i = -radius; i <= radius; ++i) {
@@ -667,6 +705,7 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
             incoming.clear();
             for (int j = first_source; j <= last_source; ++j) {
                 const double weight = upper_cdf(j) - lower_cdf(j);
+                if (weight <= 0) continue;
                 for (const auto& [position, probability] : current[j + extent]) {
                     if (weight * probability > 0) {
                         auto& mass = incoming[position];
@@ -675,6 +714,10 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
                     }
                 }
             }
+            if (incoming.empty()) {
+                left = right;
+                continue;
+            }
             auto& priced = next[i + extent];
             // Every integer inventory shares its rounding thresholds with
             // neighbouring inventories. Reuse greeks and CDFs on the dyadic grid.
@@ -682,8 +725,21 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
             std::map<std::pair<double, double>, std::optional<GreekBounds>> effective_bounds;
             const auto bound_effective = [&](double a, double b) {
                 return BoundaryValue(effective_bounds, std::pair{a, b}, [&] {
-                    return BoundEffectiveGreeks(c, market.forward, log_strike, remaining, discount,
-                        {log_mean + (i + a) * width, log_mean + (i + b) * width});
+                    const Range moves{log_mean + (i + a) * width, log_mean + (i + b) * width};
+                    if (!portfolio) {
+                        return BoundEffectiveGreeks(c, market.forward, log_strike, remaining, discount, moves);
+                    }
+                    const auto first = BoundContractGreeks(c, market.forward, log_strike, years, moves);
+                    if (!first) return std::optional<GreekBounds>{};
+                    GreekBounds total{first->delta * c.futures_per_delta, first->gamma * c.futures_per_delta};
+                    for (std::size_t j = 0; j < additional.size(); ++j) {
+                        const auto& leg = additional[j];
+                        const auto bounds = BoundContractGreeks(leg, market.forward, additional_strikes[j], years, moves);
+                        if (!bounds) return std::optional<GreekBounds>{};
+                        total.delta = total.delta + bounds->delta * leg.futures_per_delta;
+                        total.gamma = total.gamma + bounds->gamma * leg.futures_per_delta;
+                    }
+                    return std::optional{total};
                 });
             };
             std::map<double, SourceWeights> boundary_weights;
@@ -706,7 +762,7 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
             };
             const int sources = last_source - first_source + 1;
             const double band = std::max(.5, policy.Band(0, 0, market.tick, market.cost_ticks));
-            const bool fixed_cell_priced = !c.dynamics && policy.UsesFixedHedgeBand() && incoming.size() >= 16 &&
+            const bool fixed_cell_priced = monotone_delta && policy.UsesFixedHedgeBand() && incoming.size() >= 16 &&
                 PriceFixedCell(scale * left.delta, scale * right.delta, band, incoming, sources,
                                [&](double offset) { return scale * sample(offset).delta; },
                                weights_below, priced, out);
@@ -733,7 +789,7 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
                     // down to 2^-23 of a cell on the first review and 2^-14 later.
                     const int depth = first ? 22 : 13;
                     const auto constant = [&](double a, double b, DeltaGamma ga, DeltaGamma gb, int order) {
-                        if (c.dynamics) {
+                        if (portfolio || c.dynamics) {
                             const auto bounds = bound_effective(a, b);
                             return bounds && ConstantEffectiveOrder(*bounds, position, scale, policy, market, order);
                         }
@@ -799,6 +855,11 @@ bool CanSkipFreeHedge(const HedgeContract& c, const HedgeForecastMarket& m, doub
            log_discount + log_scale < 600;
 }
 
+void NoteDeterministicCosts(HedgeForecast& forecast) {
+    forecast.stddev = 0;
+    forecast.p50 = forecast.p90 = forecast.p95 = forecast.total();
+}
+
 double Quantile(std::span<const double> sorted, double q) {
     const double i = (sorted.size() - 1) * q;
     return std::lerp(sorted[static_cast<size_t>(i)], sorted[static_cast<size_t>(std::ceil(i))],
@@ -862,10 +923,7 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
         if (years.empty() || NoFutureTrade(c, opening, policy)) {
             out.closing = std::abs(opening) * m.cost_per_contract;
             out.few_expected_rebalances = true;
-            if (mc) {
-                out.stddev = 0;
-                out.p50 = out.p90 = out.p95 = out.total();
-            }
+            if (mc) NoteDeterministicCosts(out);
         } else if (analytical && diffusion > 0 && Finite(1 / diffusion, log_strike, diffusion * diffusion * years.size(),
                                                   c.option.vol * c.option.vol * c.option.expiry) &&
                    (opening == 0 || opening == -std::copysign(1., c.futures_per_delta) * static_cast<int>(c.right)) &&
@@ -983,6 +1041,241 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
         });
     }
     return result;
+}
+
+namespace {
+
+DeltaGamma SumGreeks(std::span<const DeltaGamma> units, std::span<const HedgeLegQuantity> legs) {
+    DeltaGamma result{};
+    for (const auto [leg, qty] : legs) {
+        result.delta += units[leg].delta * qty;
+        result.gamma += units[leg].gamma * qty;
+    }
+    return result;
+}
+
+struct PortfolioSimulation {
+    double opening = 0;
+    double position = 0;
+    double path_turnover = 0;
+    double pair_turnover = 0;
+    double pair_closing = 0;
+    int traded_pairs = 0;
+    Moments turnover, liquidation;
+    std::vector<double> totals;
+};
+
+} // namespace
+
+std::vector<std::optional<HedgeForecast>> ForecastPortfolioHedges(
+    std::span<const HedgeContract> legs, std::span<const std::vector<HedgeLegQuantity>> alternatives,
+    double starting, const HedgeForecastMarket& market, const HedgeBandPolicy& policy,
+    const HedgeCostSettings& cfg, HedgeForecastDetail detail) {
+    std::vector<std::optional<HedgeForecast>> results(alternatives.size());
+    if (!cfg.enabled) {
+        std::ranges::fill(results, HedgeForecast{});
+        return results;
+    }
+    if (!Pos(market.forward, market.holding_seconds, market.tick) ||
+        !NonNeg(market.rv, market.cost_ticks, market.cost_per_contract) ||
+        !Finite(starting) || starting != std::trunc(starting) || cfg.time_step_seconds < 1 ||
+        (cfg.method == HedgeCostMethod::MonteCarlo && cfg.paths < 1)) {
+        return results;
+    }
+    const bool analytical = cfg.method == HedgeCostMethod::Analytical;
+    const bool paired_fast = cfg.method == HedgeCostMethod::FastMonteCarlo &&
+                             alternatives.size() > 1 && !alternatives.front().empty();
+    const bool independent = !paired_fast && std::ranges::all_of(alternatives, [](const auto& alternative) {
+        return alternative.size() <= 1;
+    });
+    if (analytical || independent) {
+        // A single-leg analytical forecast keeps its exact threshold cases and
+        // shortcuts, independent of the other alternatives in the batch.
+        std::vector<HedgeContract> single;
+        std::vector<std::size_t> indices;
+        for (std::size_t i = 0; i < alternatives.size(); ++i) {
+            const auto& alternative = alternatives[i];
+            if (alternative.empty()) {
+                const double cost = std::abs(starting) * market.cost_per_contract;
+                if (!Finite(cost)) continue;
+                auto& out = results[i].emplace();
+                out.initial = cost;
+                out.few_expected_rebalances = true;
+                if (cfg.method == HedgeCostMethod::MonteCarlo) NoteDeterministicCosts(out);
+            } else if (alternative.size() == 1) {
+                const auto [leg, quantity] = alternative.front();
+                if (leg >= legs.size() || quantity <= 0) continue;
+                auto contract = legs[leg];
+                contract.futures_per_delta *= quantity;
+                contract.starting_position = starting;
+                single.push_back(contract);
+                indices.push_back(i);
+            }
+        }
+        const auto forecasts = ForecastHedges(single, market, policy, cfg, detail);
+        for (std::size_t j = 0; j < indices.size(); ++j) results[indices[j]] = forecasts[j];
+        if (independent) return results;
+    }
+    const auto start = Clock::now();
+    auto years = HedgeReviewTimes(market, cfg.time_step_seconds);
+    for (auto& year : years) year /= kSecondsPerYear;
+    const double annual = market.clock ? market.clock->AnnualTradingSeconds() : kSecondsPerYear;
+    const double diffusion = market.rv * std::sqrt(cfg.time_step_seconds / annual);
+    if (!Finite(diffusion * diffusion)) return results;
+
+    std::vector<DeltaGamma> units;
+    std::vector<bool> valid;
+    for (const auto& leg : legs) {
+        units.push_back({leg.futures_per_delta * leg.delta, leg.futures_per_delta * leg.gamma});
+        valid.push_back(leg.futures_per_delta != 0 && Pos(leg.option.strike, leg.option.expiry,
+                        leg.option.discount, leg.option.vol) && Finite(units.back().delta, units.back().gamma) &&
+                        market.holding_seconds <= leg.option.expiry * kSecondsPerYear);
+    }
+    std::vector<PortfolioSimulation> simulations(alternatives.size());
+    std::vector<std::size_t> active;
+    for (std::size_t i = 0; i < alternatives.size(); ++i) {
+        const auto& legs_in_position = alternatives[i];
+        if (analytical && legs_in_position.size() <= 1) continue;
+        if (!std::ranges::all_of(legs_in_position, [&](auto leg) {
+                return leg.leg < valid.size() && valid[leg.leg] && leg.quantity > 0;
+            })) continue;
+        auto& out = results[i].emplace();
+        const auto exposure = SumGreeks(units, legs_in_position);
+        if (!Finite(exposure.delta, exposure.gamma)) {
+            results[i].reset();
+            continue;
+        }
+        const int order = DecideDeltaHedge(policy, 1, exposure, starting, market.tick, market.cost_ticks,
+            legs_in_position.empty() ? HedgeAction::Flatten : HedgeAction::Rebalance).order;
+        out.initial = std::abs(order) * market.cost_per_contract;
+        auto& sim = simulations[i];
+        sim.opening = starting + order;
+        if (years.empty() || legs_in_position.empty()) {
+            out.closing = std::abs(sim.opening) * market.cost_per_contract;
+            out.few_expected_rebalances = true;
+            if (!Finite(out.total())) {
+                results[i].reset();
+            } else if (cfg.method == HedgeCostMethod::MonteCarlo) {
+                NoteDeterministicCosts(out);
+            }
+        } else {
+            active.push_back(i);
+        }
+    }
+    if (active.empty()) return results;
+    if (analytical) {
+        // All legs see the same forward in each grid cell. The transition
+        // applies one rounded order to their combined delta and gamma.
+        std::vector<HedgeContract> weighted;
+        for (const auto i : active) {
+            weighted.clear();
+            for (const auto [leg, qty] : alternatives[i]) {
+                auto& contract = weighted.emplace_back(legs[leg]);
+                contract.futures_per_delta *= qty;
+                contract.starting_position = starting;
+            }
+            const auto& first = weighted.front();
+            if (!PriceAnalytical(first, market, policy, years, diffusion, simulations[i].opening,
+                                 std::log(first.option.strike / market.forward), *results[i],
+                                 std::span(weighted).subspan(1))) {
+                results[i].reset();
+            }
+        }
+    } else {
+        const bool mc = cfg.method == HedgeCostMethod::MonteCarlo;
+        constexpr int min_pairs = 32, max_pairs = 256;
+        const int max_batches = market.rv == 0 ? 1 : mc ? cfg.paths :
+            std::clamp(static_cast<int>(max_pairs * 144. / years.size()), min_pairs, max_pairs);
+        const int paths = !mc && market.rv > 0 ? 2 : 1;
+        const double drift = -.5 * diffusion * diffusion;
+        std::mt19937_64 rng(cfg.seed);
+        std::normal_distribution<double> normal;
+        std::vector<double> shocks(years.size()), log_strikes;
+        for (const auto& leg : legs) log_strikes.push_back(std::log(leg.option.strike / market.forward));
+        int batches = 0;
+        while (batches < max_batches && !active.empty()) {
+            ++batches;
+            for (auto& shock : shocks) shock = diffusion * normal(rng);
+            for (const auto i : active) {
+                simulations[i].pair_turnover = 0;
+                simulations[i].pair_closing = 0;
+            }
+            for (int path = 0; path < paths; ++path) {
+                for (const auto i : active) {
+                    simulations[i].position = simulations[i].opening;
+                    simulations[i].path_turnover = 0;
+                }
+                double move = 0;
+                for (std::size_t review = 0; review < years.size(); ++review) {
+                    move += drift + (path == 0 ? shocks[review] : -shocks[review]);
+                    const ReviewPoint point{market.forward * std::exp(move), move, years[review]};
+                    for (std::size_t j = 0; j < legs.size(); ++j) {
+                        if (!valid[j]) continue;
+                        const auto g = ReviewGreeks(legs[j], log_strikes[j], point);
+                        units[j] = {legs[j].futures_per_delta * g.delta, legs[j].futures_per_delta * g.gamma};
+                    }
+                    std::erase_if(active, [&](auto i) {
+                        const auto exposure = SumGreeks(units, alternatives[i]);
+                        if (!Finite(exposure.delta, exposure.gamma)) {
+                            results[i].reset();
+                            return true;
+                        }
+                        auto& sim = simulations[i];
+                        const int order = DecideDeltaHedge(policy, 1, exposure, sim.position,
+                                                           market.tick, market.cost_ticks).order;
+                        sim.position += order;
+                        sim.path_turnover += std::abs(order);
+                        results[i]->count += order != 0;
+                        return false;
+                    });
+                }
+                for (const auto i : active) {
+                    auto& sim = simulations[i];
+                    sim.pair_turnover += sim.path_turnover;
+                    sim.pair_closing += std::abs(sim.position);
+                    if (mc && detail == HedgeForecastDetail::Full) {
+                        sim.totals.push_back(results[i]->initial +
+                            (sim.path_turnover + std::abs(sim.position)) * market.cost_per_contract);
+                    }
+                }
+            }
+            for (const auto i : active) {
+                auto& sim = simulations[i];
+                sim.turnover.Add(sim.pair_turnover / paths, batches);
+                sim.liquidation.Add(sim.pair_closing / paths, batches);
+                sim.traded_pairs += sim.pair_turnover > 0;
+            }
+            // Stop at a common prefix so estimated cost differences use paired paths.
+            if (!mc && batches % min_pairs == 0 && std::ranges::all_of(active, [&](auto i) {
+                    const auto& sim = simulations[i];
+                    return sim.traded_pairs >= 8 && sim.turnover.WithinCostTolerance(batches) &&
+                           sim.liquidation.WithinCostTolerance(batches);
+                })) break;
+        }
+        for (const auto i : active) {
+            auto& out = *results[i];
+            auto& sim = simulations[i];
+            out.count /= static_cast<double>(batches) * paths;
+            out.volume = sim.turnover.mean;
+            out.rebalance = out.volume * market.cost_per_contract;
+            out.closing = sim.liquidation.mean * market.cost_per_contract;
+            out.few_expected_rebalances = out.count < 1;
+            if (!sim.totals.empty()) {
+                double squared = 0;
+                for (double total : sim.totals) squared += std::pow(total - out.total(), 2);
+                out.stddev = std::sqrt(squared / sim.totals.size());
+                std::ranges::sort(sim.totals);
+                out.p50 = Quantile(sim.totals, .50);
+                out.p90 = Quantile(sim.totals, .90);
+                out.p95 = Quantile(sim.totals, .95);
+            }
+        }
+    }
+    for (auto& out : results) {
+        if (out && !Finite(out->total())) out.reset();
+        if (out) out->elapsed_us = Micros(start) / results.size();
+    }
+    return results;
 }
 
 } // namespace te

@@ -197,10 +197,11 @@ void Books::DropMany(const std::unordered_set<std::string>& component_ids) {
     }
 }
 
-void Books::Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry) {
+void Books::Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry,
+                 const HedgeFutureBinding* hedge) {
     for (SlotBooks& slot : slots_) {
         if (slot.slot_id == slot_id) {
-            slot.chain = BindChain(*this, slot_id, legs, by_option_expiry);
+            slot.chain = BindChain(*this, slot_id, legs, by_option_expiry, hedge);
             return;
         }
     }

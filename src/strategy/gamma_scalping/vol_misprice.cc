@@ -132,6 +132,7 @@ void VolMisprice::Reset() {
     gap_close_sign_ = 0;
     option_component_id_.clear();
     staged_entry_.reset();
+    ResetPortfolio();
     diagnostic_filters_.clear();
     exit_decision.reset();
     entry_decisions.clear();
@@ -173,6 +174,7 @@ void VolMisprice::BindExpiry(const Chain& chain, int day, std::uint64_t now) {
         strike = 0;
         option_component_id_.clear();
         staged_entry_.reset();
+        ResetPortfolio();
         right = OptionRight::Call;
         filter = {};
         sides_.clear();
@@ -498,7 +500,7 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
         }
         const auto consider = [&](OptionRight side, const Book* book, double tick) {
             if (!book || book->asks.empty() || book->asks.front().qty == 0 ||
-                (!entry.staged_entry && book->asks.front().qty < static_cast<unsigned>(size))) {
+                (entry.entry_allocation != EntryAllocation::Staged && book->asks.front().qty < static_cast<unsigned>(size))) {
                 return;
             }
             const auto quote = OptionSpreadAt(*book, tick, now, svi_max_quote_age_ns);
@@ -792,6 +794,8 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
                                    node ? node->future_tick : NAN, cost_ticks, trade ? trade->cost_per_contract : NAN,
                                    &clock, market.time_ns};
     };
+    const bool portfolio = entry.entry_allocation == EntryAllocation::Portfolio;
+    const bool portfolio_market_ready = !portfolio || (node && fresh_forward && fair_vol > 0);
     const auto evaluate = [&](const RawSviSmile* smile, bool restricted) {
         if (evaluate_exit) {
             EvaluateLongExit(target, market, position, quote, forecast_market(), smile, restricted);
@@ -801,7 +805,11 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
     };
     // A held spline option can use the last two-sided forward to observe its exit signal.
-    if (!future || !(fair_vol > 0.0) || (!update_market && (use_svi || !managing))) {
+    if (!future || !(fair_vol > 0.0) || !portfolio_market_ready || (!update_market && (use_svi || !managing))) {
+        if (portfolio) {
+            ManagePortfolio(target, market, position, node, forecast_market(), nullptr, true);
+            return target;
+        }
         evaluate(nullptr, true);
         return target;
     }
@@ -897,7 +905,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             apply_hedge(futures_per_delta, {hedge_greeks.delta(), hedge_greeks.gamma()}, HedgeAction::Rebalance);
         }
     };
-    if (active.strikes.empty() && nearby.empty() && !use_svi) {
+    if (active.strikes.empty() && nearby.empty() && !use_svi && !portfolio) {
         evaluate(nullptr, true);
         if ((pnl_entry || market.option_order_pending) && managing && fresh_forward) {
             hedge(nullptr);
@@ -941,6 +949,12 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         ++restricted_ticks;
     }
 
+    if (portfolio) {
+        ManagePortfolio(target, market, position, node, forecast_market(),
+                        slice && !restricted ? &slice->smile : nullptr, restricted);
+        return target;
+    }
+
     if (pnl_entry && can_choose) {
         winner = ChooseLongOption(*node, market.time_ns, forecast_market(),
                                   slice ? &slice->smile : nullptr, restricted, market.full_diagnostics);
@@ -981,7 +995,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     if (pnl_entry && winner) {
         target.option = EntryQuantity();
         target.entry_horizon = entry_decisions.at(winner->book).horizon;
-        if (entry.staged_entry) {
+        if (entry.entry_allocation == EntryAllocation::Staged) {
             const auto& book = *winner->book;
             target.option = QuantityAtAsk(book, target.option);
             staged_entry_ = StagedEntry{*TopPrice(book.asks, quote.option_tick), *book.ask_time_ns};

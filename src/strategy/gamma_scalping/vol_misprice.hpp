@@ -91,6 +91,20 @@ public:
         std::optional<OptionExitPnL> pnl;
     };
     std::optional<ExitDecision> exit_decision;
+    struct PortfolioDecision {
+        const Book* buy;
+        const Book* sell;
+        int buy_qty, sell_qty;
+        double ask, bid, holding_seconds;
+        double option_pnl, execution_cost;
+        double hedge_before, hedge_after, improvement, buffer;
+        std::string_view result;
+        std::uint64_t replacement_ns;
+    };
+    std::vector<PortfolioDecision> portfolio_decisions;
+    std::string_view portfolio_status;
+    std::uint64_t portfolio_replacement_ns = 0;
+    std::optional<std::uint64_t> portfolio_deadline_ns;
     [[nodiscard]] int EntryQuantity() const { return std::max(0, std::min(qty, position_limit)); }
     bool use_svi = false;
     void InitializeSmile(const SmileSettings&);
@@ -157,6 +171,22 @@ private:
                                     const SelectedGreeks&, const RawSviSmile*) const;
     void EvaluateLongExit(Target&, const Market&, Position filled, const ChainQuote&,
                           const HedgeForecastMarket&, const RawSviSmile*, bool smile_restricted);
+    void ManagePortfolio(Target&, const Market&, const Position&, const ExpiryNode*,
+                         HedgeForecastMarket, const RawSviSmile*, bool restricted);
+    void ResetPortfolio();
+
+    struct PortfolioQuoteState {
+        std::optional<std::uint64_t> bought_ask, sold_bid;
+        double last_iv = NAN;
+    };
+    std::unordered_map<std::string, PortfolioQuoteState> portfolio_quotes_;
+    std::string_view portfolio_close_reason_;
+    struct Replacement {
+        std::string sold;
+        int quantity_before;
+        std::uint64_t decision_ns;
+    };
+    std::optional<Replacement> replacement_;
     // The historical estimate uses one observation per minute, grouped by UTC hour.
     double EstimateHedgeCostTicks(double current_ticks, const std::string& component, std::uint64_t time_ns);
     struct SpreadSample {

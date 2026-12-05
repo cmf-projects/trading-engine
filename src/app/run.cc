@@ -133,12 +133,14 @@ struct OrderState {
     std::unordered_map<std::uint64_t, LiveOrder> live;
     std::uint64_t next_id = 1;
     int option_expiry = 0, future_expiry = 0;
+    std::optional<HedgeFutureBinding> portfolio_hedge;
     std::vector<TouchOrder> intentions;
 
     [[nodiscard]] Status ApplyFills(const transport::BusTick&, SessionDump&);
     [[nodiscard]] int ExpiredExposure(int active_expiry, bool option_maturity, std::uint64_t now,
                                       const MarketTime&) const;
-    [[nodiscard]] Status Send(FeedLink&, FeedResult&, std::uint64_t time_ns, const MarketTime&, std::uint64_t delay);
+    [[nodiscard]] Status Send(FeedLink&, FeedResult&, std::uint64_t time_ns, const MarketTime&,
+                              std::uint64_t delay, bool portfolio, SessionDump&);
 };
 
 Status OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump) {
@@ -149,12 +151,18 @@ Status OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump)
             if (it == live.end()) {
                 continue;
             }
+            if (slot.slot_id != it->second.slot_id) {
+                return Err("own-order report on the wrong slot for order " + std::to_string(trade.client_order_id));
+            }
             const auto applied = ApplyOwnTrade(trade, it->second, filled, tick.pop_ts_ns);
             if (applied == TradeApplication::Invalid) {
-                return Err("inconsistent Fill quantities for order " + std::to_string(trade.client_order_id));
+                return Err("inconsistent own-order report for order " + std::to_string(trade.client_order_id));
             }
             if (applied == TradeApplication::Ignored) {
                 continue;
+            }
+            if (trade.exec_type == transport::BusExecType::Cancel && it->second.portfolio) {
+                dump.NotePortfolioCancel(slot.slot_id, tick.pop_ts_ns, trade.client_order_id, it->second);
             }
             if (trade.exec_type == transport::BusExecType::Fill) {
                 LOG_INFO("fill pop_ts={} id={} {} {} qty={} leaves={} px={}+{}", tick.pop_ts_ns,
@@ -171,6 +179,11 @@ Status OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump)
                 live.erase(it);
             }
         }
+    }
+    if (filled.option == 0 && filled.future == 0 && live.empty()) {
+        filled.first_long_fill_ns.reset();
+        filled.entry_horizon.reset();
+        portfolio_hedge.reset();
     }
     if (!late_fill.empty()) {
         return Err("fill at or after last trading time for " + late_fill);
@@ -200,13 +213,17 @@ int OrderState::ExpiredExposure(int active_expiry, bool option_maturity, std::ui
 }
 
 Status OrderState::Send(FeedLink& link, FeedResult& result, std::uint64_t time_ns,
-                        const MarketTime& clock, std::uint64_t delay) {
+                        const MarketTime& clock, std::uint64_t delay, bool portfolio, SessionDump& dump) {
     if (intentions.empty()) {
         return {};
     }
     transport::BusOrderBatch batch;
     batch.orders.reserve(intentions.size());
     for (const TouchOrder& intention : intentions) {
+        if (portfolio && !intention.option &&
+            (!portfolio_hedge || intention.component_id != portfolio_hedge->component_id)) {
+            return Err("portfolio futures order must use the episode hedge");
+        }
         const auto leg = DescribeEncoded(intention.component_id, 1.0);
         if (leg && !clock.CanTrade(leg->expiry, intention.option, time_ns, delay)) {
             continue;
@@ -226,7 +243,15 @@ Status OrderState::Send(FeedLink& link, FeedResult& result, std::uint64_t time_n
                                                       .decision_mid = intention.decision_mid,
                                                       .decision_time_ns = time_ns,
                                                       .last_trade_ns = leg ? clock.LastTrade(leg->expiry, intention.option) : 0,
-                                                      .entry_horizon = intention.entry_horizon});
+                                                      .entry_horizon = intention.entry_horizon,
+                                                      .component_id = intention.component_id,
+                                                      .slot_id = intention.slot_id,
+                                                      .portfolio = portfolio,
+                                                      .reason = intention.reason,
+                                                      .replacement_ns = intention.replacement_ns});
+        if (portfolio) {
+            dump.NotePortfolioOrder(time_ns, order.client_order_id, intention);
+        }
         (intention.option ? option_expiry : future_expiry) = leg ? leg->expiry : 0;
         LOG_INFO("order id={} {} {} qty={} px={}+{}", order.client_order_id, order.component_id,
                  sign > 0 ? "buy" : "sell", order.qty, order.price.whole, order.price.frac);
@@ -265,7 +290,7 @@ struct InstrumentState {
     int last_day = 0;
 
     void Update(Books&, const transport::BusTick&, VolMisprice&, int day, double tick_size, bool new_books,
-                bool keep_expiry);
+                bool keep_expiry, const HedgeFutureBinding* hedge);
 
 private:
     [[nodiscard]] bool NoteInstrument(const std::string&, double tick_size);
@@ -328,7 +353,8 @@ bool InstrumentState::DropExpired(Books& books, const MarketTime& clock, std::ui
 }
 
 void InstrumentState::Update(Books& books, const transport::BusTick& tick, VolMisprice& strategy,
-                             int day, double tick_size, bool new_books, bool keep_expiry) {
+                             int day, double tick_size, bool new_books, bool keep_expiry,
+                             const HedgeFutureBinding* hedge) {
     bool changed = NoteArrivals(tick, tick_size);
     const bool past_active_expiry = strategy.expiry_date != 0 &&
                                     tick.pop_ts_ns >= strategy.clock.Expiry(strategy.expiry_date, strategy.UsesOptionExpiry());
@@ -338,7 +364,7 @@ void InstrumentState::Update(Books& books, const transport::BusTick& tick, VolMi
     last_day = day;
     if (changed || new_books) {
         for (const SlotBooks& slot : books.slots()) {
-            books.Bind(slot.slot_id, legs, strategy.UsesOptionExpiry());
+            books.Bind(slot.slot_id, legs, strategy.UsesOptionExpiry(), hedge);
         }
     }
     // RunFeed opens one slot. Its chain owns the contract currently bound to this strategy.
@@ -363,12 +389,15 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         market.accounted_position = seen;
         market.option_order_pending = pending.option;
         market.option_sell_pending = pending.option_sell;
+        market.option_sell_leaves = pending.option_sell_leaves;
         market.future_order_pending = pending.future;
         const double strike_before = strategy.strike;
         const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, orders.filled);
         const auto& quote = target.quote;
+        const bool portfolio = strategy.entry.entry_allocation == EntryAllocation::Portfolio;
         if (market.full_diagnostics) {
+            if (portfolio) dump.NotePortfolioDecision(slot.slot_id, time_ns, strategy);
             dump.NoteExit(slot.slot_id, market, seen, strategy);
             dump.NoteOptionSpreads(slot, time_ns);
             dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market), strategy);
@@ -388,11 +417,18 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         for (std::size_t i = from; i < intentions.size(); ++i) {
             TouchOrder& order = intentions[i];
             order.slot_id = slot.slot_id;
-            order.option = quote.option != nullptr && quote.option->component_id == order.component_id;
             if (order.option) {
-                order.decision_mid =
-                    OptionSpreadAt(*quote.option, quote.option_tick, time_ns, strategy.svi_max_quote_age_ns)
-                        .mid.value_or(NAN);
+                if (portfolio && !orders.portfolio_hedge && order.side == transport::BusSide::Buy && quote.future) {
+                    const auto future = DescribeEncoded(quote.future->component_id, quote.future_tick);
+                    orders.portfolio_hedge.emplace(quote.future->component_id, quote.option_expiry,
+                                                   future ? future->expiry : 0);
+                }
+                continue;
+            }
+            if (quote.option && quote.option->component_id == order.component_id) {
+                order.option = true;
+                order.decision_mid = OptionSpreadAt(*quote.option, quote.option_tick, time_ns, strategy.svi_max_quote_age_ns)
+                    .mid.value_or(NAN);
             } else if (quote.future && !quote.future->bids.empty() && !quote.future->asks.empty()) {
                 const auto bid = PriceToDouble(quote.future->bids.front().price, quote.future_tick);
                 const auto ask = PriceToDouble(quote.future->asks.front().price, quote.future_tick);
@@ -413,6 +449,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
     const int trades = CountTrades(tick);
     const auto previous_books = result.books.slots().empty() ? 0 : result.books.slots().front().books.size();
     result.books.Apply(tick);
+    const bool had_portfolio_hedge = orders.portfolio_hedge.has_value();
     if (Status status = orders.ApplyFills(tick, dump); !status) {
         return status;
     }
@@ -432,15 +469,19 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         !strategy.clock.CanTrade(orders.future_expiry, false, tick.pop_ts_ns)) {
         return Err("last trading time passed with an open futures hedge");
     }
-    const bool keep_expiry = pnl_exit && strategy.expiry_date != 0 &&
+    const bool portfolio = strategy.entry.entry_allocation == EntryAllocation::Portfolio;
+    const bool keep_expiry = (pnl_exit || portfolio) && strategy.expiry_date != 0 &&
                              (orders.filled.option != 0 || orders.filled.future != 0 || !orders.live.empty());
-    if (const int expired = orders.ExpiredExposure(keep_expiry ? 0 : strategy.expiry_date, strategy.UsesOptionExpiry(),
+    const int expiration_to_check = keep_expiry && !portfolio ? 0 : strategy.expiry_date;
+    if (const int expired = orders.ExpiredExposure(expiration_to_check, strategy.UsesOptionExpiry(),
                                                    tick.pop_ts_ns, strategy.clock);
         expired != 0) {
         return Err("expiry " + std::to_string(expired) + " passed with open positions or unresolved IOC orders");
     }
     const bool new_books = result.books.slots().front().books.size() != previous_books;
-    instruments.Update(result.books, tick, strategy, day, tick_size, new_books, keep_expiry);
+    const auto* hedge = orders.portfolio_hedge ? &*orders.portfolio_hedge : nullptr;
+    const bool hedge_released = had_portfolio_hedge && !hedge;
+    instruments.Update(result.books, tick, strategy, day, tick_size, new_books || hedge_released, keep_expiry, hedge);
     result.trades += trades;
     ++result.ticks;
     if (result.ticks <= 1 || result.ticks % 5000 == 0) {
@@ -458,7 +499,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         return Err("last executable option close was missed");
     }
     if (Status status = orders.Send(link, result, tick.pop_ts_ns, strategy.clock,
-                                    strategy.ioc_timing.match_delay_ns); !status) {
+                                    strategy.ioc_timing.match_delay_ns, portfolio, dump); !status) {
         return status;
     }
     transport::EncodeBusAdvanceInto(link.encode_buf);
@@ -514,9 +555,17 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
             const bool option_exposure = orders.filled.option != 0 || pending.option;
             const bool future_exposure = orders.filled.future != 0 || pending.future;
             const int future_expiry = future_exposure ? orders.future_expiry : 0;
-            const auto close_deadline = strategy.CloseDeadline(orders.option_expiry, future_expiry);
+            auto close_deadline = orders.filled.LimitCloseDeadline(
+                strategy.CloseDeadline(orders.option_expiry, future_expiry));
+            if (strategy.entry.entry_allocation == EntryAllocation::Portfolio) {
+                for (const auto& [id, order] : orders.live) {
+                    if (order.entry_horizon) {
+                        close_deadline = std::min(close_deadline, order.entry_horizon->close_deadline_ns);
+                    }
+                }
+            }
             if (strategy.entry.exit_mode == ExitMode::HoldVsClose && (option_exposure || future_exposure) &&
-                tick.pop_ts_ns >= orders.filled.LimitCloseDeadline(close_deadline)) {
+                tick.pop_ts_ns >= close_deadline) {
                 return Err("feed ended during final trading window with an open position or unresolved IOC");
             }
             return {};

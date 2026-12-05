@@ -72,6 +72,40 @@ void Benchmark(double holding_seconds, int repetitions, std::initializer_list<in
     }
 }
 
+void BenchmarkPortfolioGrid() {
+    const te::HedgeCostSettings settings{true, te::HedgeCostMethod::Analytical, 1, 60, 42};
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = .55;
+    auto legs = Contracts(2);
+    for (std::size_t i = 0; i < legs.size(); ++i) {
+        auto& leg = legs[i];
+        leg.option.strike = 100 + 2 * i;
+        leg.futures_per_delta = 20;
+        const auto greeks = te::PriceDeltaGamma(leg.right, leg.option);
+        leg.delta = greeks.delta;
+        leg.gamma = greeks.gamma;
+    }
+    const std::vector<std::vector<te::HedgeLegQuantity>> alternatives{{{0, 1}, {1, 1}}, {{0, 2}, {1, 1}}};
+    std::cout << "reviews\twidth\tp50_ms\tbase_rebalance\tbase_closing\tcandidate_rebalance\tcandidate_closing\n";
+    for (const int reviews : {60, 240}) {
+        const te::HedgeForecastMarket market{100, .30, 60. * reviews + 1., .01, 1, .10};
+        const auto predict = [&] { return te::ForecastPortfolioHedges(legs, alternatives, -2, market, policy, settings); };
+        const auto reference = predict();
+        if (!reference.front() || !reference.back()) throw std::runtime_error("unpriceable portfolio benchmark");
+        std::vector<double> times;
+        for (int rep = 0; rep < 11; ++rep) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto forecasts = predict();
+            times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            if (!forecasts.front() || !forecasts.back()) throw std::runtime_error("unpriceable portfolio benchmark");
+        }
+        std::ranges::sort(times);
+        std::cout << reviews << '\t' << reference.front()->analytical_grid_width << '\t' << Percentile(times, .50)
+                  << '\t' << reference.front()->rebalance << '\t' << reference.front()->closing << '\t'
+                  << reference.back()->rebalance << '\t' << reference.back()->closing << '\n';
+    }
+}
+
 struct ObservedDelta {
     double elapsed, option_delta;
 };
@@ -186,7 +220,9 @@ int main(int argc, char** argv) {
     else if (argc == 3 && std::string_view(argv[1]) == "--replay") {
         const auto cfg = te::LoadConfig(argv[2]);
         ReplayForecasts(&cfg);
-    } else if (argc == 2 && std::string_view(argv[1]) == "--long")
+    } else if (argc == 2 && std::string_view(argv[1]) == "--portfolio-grid")
+        BenchmarkPortfolioGrid();
+    else if (argc == 2 && std::string_view(argv[1]) == "--long")
         Benchmark(72. * 3600, 11, {1});
     else
         Benchmark(3600, 101, {30, 40, 50});

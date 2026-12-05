@@ -101,7 +101,7 @@ model_path = '/tmp/model "quoted".json'
     CHECK(result.has_strategy && !result.full_diagnostics);
     CHECK(source.kalman_r_floor == 0.000004 && result.kalman_r_floor == source.kalman_r_floor);
     CHECK(result.exit_mode == te::ExitMode::HoldVsClose && result.exit_pnl_buffer == 1.25);
-    CHECK(result.staged_entry);
+    CHECK(result.entry_allocation == te::EntryAllocation::Staged);
     CHECK(result.uds_path == source.uds_path && result.dataset == source.dataset);
     CHECK(result.fut_dataset == source.fut_dataset && result.opt_dataset == source.opt_dataset);
     CHECK(result.class_code == "XEUR" && result.sec_code == "EUCO" && result.tick_size == "0.0001");
@@ -233,7 +233,7 @@ void TestEntryConfig() {
     CHECK(cfg.entry_mode == te::EntryMode::ExpectedPnl && cfg.holding_seconds == 3600);
     CHECK(cfg.OptionExitCommission("A") == .5 && cfg.OptionExitCommission("B") == 0);
     CHECK(cfg.exit_mode == te::ExitMode::IvGap && cfg.exit_pnl_buffer == 0);
-    CHECK(!cfg.staged_entry);
+    CHECK(cfg.entry_allocation == te::EntryAllocation::Single);
     const std::string hold = "entry_mode='expected_pnl'\nholding_seconds=3600\nexit_mode='hold_vs_close'\n";
     const auto exit = load(hold + "exit_pnl_buffer=1.25");
     CHECK(exit.exit_mode == te::ExitMode::HoldVsClose && exit.exit_pnl_buffer == 1.25);
@@ -250,6 +250,43 @@ void TestEntryConfig() {
         ExpectThrow(base + "entry_mode='expected_pnl'" + suffix, "holding_seconds");
     }
 }
+
+void TestPortfolioConfig() {
+    const std::string base = "uds_path='/tmp/x'\npopulation_id='test'\n[strategy]\n";
+    const std::string pnl = base + "entry_mode='expected_pnl'\nholding_seconds=3600\n";
+    const auto load = [](const std::string& body) {
+        const auto path = WriteTemp(body);
+        auto cfg = te::LoadConfig(path);
+        ::unlink(path.c_str());
+        return cfg;
+    };
+    const auto legacy = load(pnl + "staged_entry=true\n");
+    CHECK(legacy.entry_allocation == te::EntryAllocation::Staged);
+    const auto staged = load(pnl + "entry_allocation='staged'\n");
+    CHECK(staged.entry_allocation == legacy.entry_allocation);
+    const std::string portfolio = pnl + "entry_allocation='portfolio'\n";
+    CHECK(load(portfolio).portfolio_management == te::PortfolioManagement::Episode);
+    const auto rebalance = load(portfolio + "exit_mode='hold_vs_close'\nportfolio_management='rebalance'\n"
+                                          "portfolio_allow_replacement=false\n");
+    CHECK(rebalance.portfolio_management == te::PortfolioManagement::Rebalance);
+    CHECK(!rebalance.portfolio_allow_replacement);
+    for (const auto* original : {&legacy, &staged, &rebalance}) {
+        std::ostringstream serialized;
+        te::WriteConfig(serialized, *original);
+        const auto roundtrip = load(serialized.str());
+        CHECK(roundtrip.entry_allocation == original->entry_allocation);
+        CHECK(roundtrip.portfolio_management == original->portfolio_management);
+        CHECK(roundtrip.portfolio_allow_replacement == original->portfolio_allow_replacement);
+    }
+    ExpectThrow(pnl + "entry_allocation='unknown'\n", "entry_allocation");
+    ExpectThrow(base + "entry_allocation='portfolio'\n", "expected_pnl");
+    ExpectThrow(base + "entry_allocation='staged'\n", "expected_pnl");
+    ExpectThrow(portfolio + "staged_entry=false\n", "staged_entry");
+    ExpectThrow(portfolio + "portfolio_management='rebalance'\n", "hold_vs_close");
+    ExpectThrow(portfolio + "portfolio_management='unknown'\n", "portfolio_management");
+    ExpectThrow(pnl + "portfolio_management='episode'\n", "portfolio");
+}
+
 
 void TestSviConfig() {
     const std::string hdr = "uds_path = '/tmp/x.sock'\npopulation_id = 'test'\n[strategy]\n";
@@ -331,6 +368,7 @@ int main() {
     TestSmileReductionPolicy();
     TestHedgeSpreadMode();
     TestEntryConfig();
+    TestPortfolioConfig();
     TestMarketTime();
     TestSviConfig();
     TestSmileCombinations();

@@ -14,6 +14,21 @@ inline constexpr double kDefaultKalmanRFloor = 1e-14;
 
 enum class EntryMode { IvGap, ExpectedPnl };
 enum class ExitMode { IvGap, HoldVsClose };
+enum class EntryAllocation { Single, Staged, Portfolio };
+enum class PortfolioManagement { Episode, Rebalance };
+
+inline const char* EntryAllocationName(EntryAllocation allocation) {
+    switch (allocation) {
+        case EntryAllocation::Single: return "single";
+        case EntryAllocation::Staged: return "staged";
+        case EntryAllocation::Portfolio: return "portfolio";
+    }
+    return "unknown";
+}
+
+inline const char* PortfolioManagementName(PortfolioManagement management) {
+    return management == PortfolioManagement::Rebalance ? "rebalance" : "episode";
+}
 
 enum class HedgeCostMethod { Analytical, FastMonteCarlo, MonteCarlo };
 
@@ -40,7 +55,9 @@ struct OptionEntrySettings {
     double futures_fee_per_contract = 0;
     EntryMode entry_mode = EntryMode::IvGap;
     ExitMode exit_mode = ExitMode::IvGap;
-    bool staged_entry = false;
+    EntryAllocation entry_allocation = EntryAllocation::Single;
+    PortfolioManagement portfolio_management = PortfolioManagement::Episode;
+    bool portfolio_allow_replacement = true;
     double holding_seconds = 0;
     double exit_pnl_buffer = 0;
     double option_multiplier = 1;

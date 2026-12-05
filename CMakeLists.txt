@@ -79,6 +79,7 @@ add_library(te_strategy
   src/strategy/gamma_scalping/black76.cc
   src/strategy/gamma_scalping/filter.cc
   src/strategy/gamma_scalping/vol_misprice.cc
+  src/strategy/gamma_scalping/portfolio_entry.cc
   src/strategy/gamma_scalping/smile_dynamics.cc
   src/strategy/gamma_scalping/dynamics_checkpoint.cc
   src/strategy/gamma_scalping/svi.cc

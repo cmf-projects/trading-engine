@@ -26,6 +26,8 @@ struct TouchOrder {
     transport::BusPrice price;
     std::uint64_t qty = 0;
     std::optional<EntryHorizon> entry_horizon{};
+    std::string_view reason{};
+    std::uint64_t replacement_ns = 0;
 };
 
 struct LiveOrder {
@@ -36,6 +38,11 @@ struct LiveOrder {
     std::uint64_t decision_time_ns = 0;
     std::uint64_t last_trade_ns = 0;
     std::optional<EntryHorizon> entry_horizon{};
+    std::string component_id{};
+    std::uint32_t slot_id = 0;
+    bool portfolio = false;
+    std::string_view reason{};
+    std::uint64_t replacement_ns = 0;
 };
 
 void OrdersForTarget(const Target& want, const Position& have, const Book* option, const Book* future,
@@ -53,6 +60,7 @@ struct PendingOrders {
     bool option = false;
     bool option_sell = false;
     bool future = false;
+    std::map<std::string, std::uint64_t, std::less<>> option_sell_leaves{};
 };
 
 [[nodiscard]] PendingOrders SummarizePendingOrders(const Position& filled,

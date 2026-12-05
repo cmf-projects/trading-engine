@@ -36,9 +36,12 @@ public:
     void NoteOptionSpreads(const SlotBooks&, std::uint64_t now);
     void NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows,
                    const VolMisprice& strategy);
+    void NotePortfolioDecision(std::uint32_t slot_id, std::uint64_t now, const VolMisprice&);
+    void NotePortfolioOrder(std::uint64_t now, std::uint64_t id, const TouchOrder&);
+    void NotePortfolioCancel(std::uint32_t slot_id, std::uint64_t now, std::uint64_t id, const LiveOrder&);
     void NoteExit(std::uint32_t slot_id, const Market&, Position seen, const VolMisprice&);
     void NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy);
-    void NoteRisk(const SlotBooks&, std::uint64_t, const VolMisprice&, Position, const ChainQuote&);
+    void NoteRisk(const SlotBooks&, std::uint64_t, const VolMisprice&, const Position&, const ChainQuote&);
     [[nodiscard]] std::expected<void, std::string> Finish(const VolMisprice& strategy);
 
 private:
@@ -59,7 +62,7 @@ private:
     };
     struct Slot {
         int directory_fd = -1;
-        std::ofstream svi_log, risk_log, gamma_log, spread_log, exit_log;
+        std::ofstream svi_log, risk_log, gamma_log, spread_log, exit_log, portfolio_log, portfolio_order_log;
         struct LastSpread {
             OptionSpreadQuote quote;
             std::uint64_t seen;
@@ -105,8 +108,11 @@ private:
         DiagnosticLog{"gamma_scores.tsv", &Slot::gamma_log},
         DiagnosticLog{"option_spread_estimates.tsv", &Slot::spread_log},
         DiagnosticLog{"gamma_exit.tsv", &Slot::exit_log},
+        DiagnosticLog{"portfolio_decisions.tsv", &Slot::portfolio_log},
+        DiagnosticLog{"portfolio_orders.tsv", &Slot::portfolio_order_log},
     };
 
+    std::ofstream& PortfolioOrders(std::uint32_t slot_id);
     [[nodiscard]] std::string LogPath(std::uint32_t slot_id, std::ofstream Slot::*stream) const;
     [[nodiscard]] std::expected<void, std::string> BeginSlot(std::uint32_t slot_id, Slot&);
     Slot& SlotFor(std::uint32_t slot_id);

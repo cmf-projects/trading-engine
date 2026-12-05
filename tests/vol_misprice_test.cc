@@ -2287,6 +2287,36 @@ void TestEntryWithOnlySmileIv() {
             CHECK(eff.hedge && Near(eff.hedge->initial, .01 * std::abs(std::round(100 * greeks.delta())), 1e-12));
             const auto eff_live = simulated.OnTick(market, {.option = 2});
             CHECK(eff.hedge && Near(eff.hedge->initial, .01 * std::abs(eff_live.future), 1e-12));
+            // The option contribution uses Black-76 gamma and theta at the
+            // selected IV. Only the futures forecast and live hedge use smile dynamics.
+            CHECK(greeks.value && std::abs(greeks.value->gamma - greeks.gamma()) > 1e-5);
+            if (!greeks.value) return;
+            for (bool forecast_cost : {false, true}) {
+                auto portfolio = simulated;
+                portfolio.entry.entry_allocation = te::EntryAllocation::Portfolio;
+                portfolio.entry.hedge_cost.enabled = forecast_cost;
+                portfolio.entry.hedge_cost.time_step_seconds = 100000;
+                (void)portfolio.OnTick(market, {});
+                const auto row = std::ranges::find_if(portfolio.portfolio_decisions,
+                    [&](const auto& candidate) { return candidate.buy == &put && candidate.buy_qty == 2; });
+                CHECK(row != portfolio.portfolio_decisions.end());
+                if (row == portfolio.portfolio_decisions.end()) continue;
+                const double risk = portfolio.clock.TradingSeconds(now, row->holding_seconds) /
+                                    portfolio.clock.AnnualTradingSeconds();
+                const double expected = 400 * (.5 * greeks.value->gamma * 100 * 100 * .4 * .4 * risk +
+                    greeks.value->theta * row->holding_seconds / te::kSecondsPerYear - .0001);
+                if (!Near(row->option_pnl, expected, 1e-8)) {
+                    std::cerr << "portfolio option PnL=" << row->option_pnl << " standard=" << expected
+                              << " hedge_forecast=" << forecast_cost << '\n';
+                }
+                CHECK(Near(row->option_pnl, expected, 1e-8));
+                const double forecast_hedge = row->hedge_after;
+                const auto live = portfolio.OnTick(market, {.option = 2, .option_legs = {{"P110", 2}}});
+                const double wanted = -std::round(100 * greeks.delta());
+                CHECK(live.future == wanted);
+                CHECK(wanted != -std::round(100 * greeks.value->delta));
+                CHECK(Near(forecast_hedge, forecast_cost ? .02 * std::abs(wanted) : 0., 1e-12));
+            }
             simulated.entry.hedge_cost.method = te::HedgeCostMethod::Analytical;
             (void)simulated.OnTick(market, {});
             const auto& analytical = simulated.entry_decisions.at(&put).hedge;
@@ -2655,7 +2685,7 @@ void TestStagedLongEntry() {
     strategy.qty = strategy.position_limit = 100;
     strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
     strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
-    strategy.entry.staged_entry = true;
+    strategy.entry.entry_allocation = te::EntryAllocation::Staged;
     strategy.entry.holding_seconds = 3600;
     strategy.entry.hedge_cost.enabled = false;
     strategy.fair_vol = .30;
@@ -2725,6 +2755,198 @@ void TestStagedLongEntry() {
     CHECK(strategy.OnTick(market, filled).option == 100);
 }
 
+
+void TestPortfolioRebalance() {
+    auto strategy = MakeStrategy();
+    strategy.strike = 0;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+    strategy.entry.entry_allocation = te::EntryAllocation::Portfolio;
+    strategy.entry.portfolio_management = te::PortfolioManagement::Rebalance;
+    strategy.entry.holding_seconds = 3600;
+    strategy.entry.hedge_cost.enabled = false;
+    strategy.fair_vol = .50;
+    strategy.hedge_band = 100;
+    strategy.expiry_date = 20260615;
+    strategy.ioc_timing = te::IocTiming::ForFeed(100'000'000, 30'000'000);
+    constexpr auto put = te::OptionRight::Put;
+    auto future = MakeBook(100, 100);
+    auto a = MakeBook(Premium(.20), Premium(.20));
+    auto b = MakeBook(PremiumAt(put, 100, .13), PremiumAt(put, 100, .13));
+    future.component_id = "FUT";
+    a.component_id = "A";
+    b.component_id = "B";
+    const te::Leg legs[] = {{&future, kTick, te::LegKind::Future, 20260615, 0},
+                            {&a, kTick, te::LegKind::Call, 20260615, 100},
+                            {&b, kTick, te::LegKind::Put, 20260615, 100}};
+    const auto chain = te::BuildChain(legs, true);
+    const auto deadline = strategy.CloseDeadline(20260615, 20260615);
+    constexpr auto hour = 3'600 * te::kNanosecondsPerSecond;
+    te::Market market{chain, deadline - 2 * hour};
+    const auto refresh = [&] {
+        for (auto* book : {&future, &a, &b}) book->bid_time_ns = book->ask_time_ns = market.time_ns;
+    };
+    refresh();
+    te::Position held{.option = 1, .first_long_fill_ns = market.time_ns - 2 * hour,
+                      .entry_horizon = te::EntryHorizon{hour, deadline}, .option_legs = {{"A", 1}}};
+    const auto is_order = [&](const te::Target& target, const te::Book& book, int qty, std::string_view reason) {
+        CHECK(target.option_orders.size() == 1);
+        if (target.option_orders.size() != 1) {
+            std::cerr << "expected portfolio action " << reason << " for " << book.component_id << '\n';
+            return;
+        }
+        const auto& order = target.option_orders.front();
+        if (order.book != &book || order.quantity != qty || order.reason != reason) {
+            std::cerr << "expected " << reason << ' ' << book.component_id
+                      << ", received " << order.reason << ' ' << order.book->component_id << '\n';
+        }
+        CHECK(order.book == &book && order.quantity == qty && order.reason == reason);
+    };
+
+    auto free_limit = strategy;
+    free_limit.qty = free_limit.position_limit = 2;
+    is_order(free_limit.OnTick(market, held), b, 1, "buy");
+    auto no_replacement = strategy;
+    no_replacement.entry.portfolio_allow_replacement = false;
+    CHECK(no_replacement.OnTick(market, held).option_orders.empty());
+    auto trial = strategy;
+    is_order(trial.OnTick(market, held), a, -1, "replacement_sell");
+    const auto candidate = std::ranges::find(trial.portfolio_decisions, "replacement_sell",
+                                             &te::VolMisprice::PortfolioDecision::result);
+    if (candidate == trial.portfolio_decisions.end()) return;
+    const double replacement_gain = candidate->improvement;
+    CHECK(replacement_gain > 0);
+    auto buffered = strategy;
+    buffered.entry.exit_pnl_buffer = replacement_gain;
+    CHECK(buffered.OnTick(market, held).option_orders.empty());
+    auto charged = strategy;
+    charged.entry.option_entry_commission = replacement_gain * .6;
+    charged.entry.option_exit_commission = replacement_gain * .6;
+    CHECK(charged.OnTick(market, held).option_orders.empty());
+
+    // A canceled sale keeps A in the limit and consumes only its bid.
+    ++market.time_ns;
+    CHECK(trial.OnTick(market, held).option_orders.empty());
+    ++market.time_ns;
+    refresh();
+    is_order(trial.OnTick(market, held), a, -1, "replacement_sell");
+
+    te::LiveOrder sell{.option = true, .sign = -1, .leaves = 1, .component_id = "A", .portfolio = true};
+    transport::BusTrade fill{.exec_type = transport::BusExecType::Fill, .component_id = "A", .price = {}, .qty = 1};
+    auto sold = held;
+    CHECK(te::ApplyOwnTrade(fill, sell, sold, ++market.time_ns) == te::TradeApplication::Applied);
+    CHECK(te::ApplyOwnTrade(fill, sell, sold, market.time_ns) == te::TradeApplication::Ignored);
+    auto worse_ask = trial;
+    refresh();
+    is_order(trial.OnTick(market, sold), b, 1, "replacement_buy");
+
+    // The replacement bid has filled, but the ask has widened since the sale.
+    b.asks.front().price = Grid(PremiumAt(put, 100, .30));
+    CHECK(worse_ask.OnTick(market, sold).option_orders.empty());
+
+    auto sell_only = strategy;
+    sell_only.qty = sell_only.position_limit = 2;
+    sell_only.entry.portfolio_allow_replacement = false;
+    const double variance_years = sell_only.clock.TradingSeconds(market.time_ns, 3600) /
+                                  sell_only.clock.AnnualTradingSeconds();
+    sell_only.fair_vol = .165 * std::sqrt((3600 / te::kSecondsPerYear) / variance_years);
+    te::Position two = held;
+    two.option = 2;
+    two.option_legs["B"] = 1;
+    b.asks.front().price = b.bids.front().price;
+    is_order(sell_only.OnTick(market, two), a, -1, "sell");
+    auto iv_gap = strategy;
+    iv_gap.entry.portfolio_management = te::PortfolioManagement::Episode;
+    iv_gap.entry.exit_mode = te::ExitMode::IvGap;
+    iv_gap.qty = iv_gap.position_limit = 2;
+    iv_gap.fair_vol = .18;
+    auto accumulating = held;
+    accumulating.first_long_fill_ns = market.time_ns - 1;
+    is_order(iv_gap.OnTick(market, accumulating), a, -1, "close_iv_gap");
+    // A fresh, attractive ask arrives while the exit is still working.
+    iv_gap.fair_vol = .50;
+    ++market.time_ns;
+    refresh();
+    is_order(iv_gap.OnTick(market, accumulating), a, -1, "close_iv_gap");
+
+    market.time_ns = deadline;
+    refresh();
+    const auto mandatory = strategy.OnTick(market, two);
+    CHECK(mandatory.option_orders.size() == 2);
+    CHECK(std::ranges::all_of(mandatory.option_orders, [](const auto& order) {
+        return order.quantity < 0 && order.reason == "close_deadline";
+    }));
+}
+
+void TestPortfolioExitOnInvalidSmile() {
+    auto strategy = MakeStrategy();
+    strategy.strike = 0;
+    strategy.expiry_date = 20260615;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.entry_allocation = te::EntryAllocation::Portfolio;
+    strategy.entry.holding_seconds = 3600;
+    strategy.entry.hedge_cost.enabled = false;
+    strategy.allow_reduce_on_invalid_smile = false;
+    strategy.hedge_band = 100;
+    strategy.ioc_timing = te::IocTiming::ForFeed(100'000'000, 30'000'000);
+    auto future = MakeBook(100, 100);
+    auto held_option = MakeBook(Premium(.20), Premium(.20));
+    held_option.component_id = "A";
+    auto bad_option = MakeBook(20, 20);
+    bad_option.component_id = "B";
+    const std::array<te::Leg, 3> legs{{
+        {&future, kTick, te::LegKind::Future, 20260615, 0},
+        {&held_option, kTick, te::LegKind::Call, 20260615, 100},
+        {&bad_option, kTick, te::LegKind::Call, 20260615, 105},
+    }};
+    const auto chain = te::BuildChain(legs, true);
+    const auto deadline = strategy.CloseDeadline(20260615, 20260615);
+    constexpr auto hour = 3'600 * te::kNanosecondsPerSecond;
+    const auto refresh = [&](std::uint64_t now, bool invalid) {
+        for (auto* book : {&future, &held_option, &bad_option}) book->bid_time_ns = book->ask_time_ns = now;
+        if (!invalid) bad_option.ask_time_ns.reset();
+    };
+    const auto is_sale = [&](const te::Target& target, std::string_view reason) {
+        return target.option_orders.size() == 1 && target.option_orders.front().book == &held_option &&
+               target.option_orders.front().quantity == -1 && target.option_orders.front().reason == reason;
+    };
+
+    for (const auto exit : {te::ExitMode::IvGap, te::ExitMode::HoldVsClose}) {
+        for (bool signal_persists : {false, true}) {
+            auto episode = strategy;
+            episode.entry.exit_mode = exit;
+            episode.fair_vol = .05;
+            const auto now = deadline - 2 * hour;
+            const te::Position filled{.option = 1, .first_long_fill_ns = now - 1,
+                .entry_horizon = te::EntryHorizon{hour, deadline}, .option_legs = {{"A", 1}}};
+            refresh(now, true);
+            CHECK(episode.OnTick({chain, now}, filled).option_orders.empty());
+            CHECK(episode.restricted_ticks == 1);
+            if (!signal_persists) episode.fair_vol = .50;
+            refresh(now + 1, false);
+            const auto result = episode.OnTick({chain, now + 1}, filled);
+            CHECK(episode.restricted_ticks == 1);
+            if (signal_persists) {
+                CHECK(is_sale(result, exit == te::ExitMode::IvGap ? "close_iv_gap" : "close_pnl"));
+            } else {
+                if (!result.option_orders.empty()) {
+                    std::cerr << "stale voluntary exit reason=" << result.option_orders.front().reason << '\n';
+                }
+                CHECK(result.option_orders.empty());
+            }
+        }
+        auto episode = strategy;
+        episode.entry.exit_mode = exit;
+        episode.fair_vol = .50;
+        const te::Position filled{.option = 1, .first_long_fill_ns = deadline - hour,
+            .entry_horizon = te::EntryHorizon{hour, deadline}, .option_legs = {{"A", 1}}};
+        refresh(deadline, true);
+        CHECK(episode.OnTick({chain, deadline}, filled).option_orders.empty());
+        refresh(deadline + 1, false);
+        CHECK(is_sale(episode.OnTick({chain, deadline + 1}, filled), "close_deadline"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2767,6 +2989,8 @@ int main() {
     TestHedgePointValues();
     TestExpectedPnlEntry();
     TestStagedLongEntry();
+    TestPortfolioRebalance();
+    TestPortfolioExitOnInvalidSmile();
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();
     TestIocUsesTheSelectedMaturity();

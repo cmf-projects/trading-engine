@@ -76,7 +76,8 @@ public:
     void Prepare(std::uint32_t slot_id, std::span<const std::string> component_ids);
 
     // Groups the prepared books of this slot. Call once after Prepare.
-    void Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry = false);
+    void Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry = false,
+              const HedgeFutureBinding* hedge = nullptr);
     // Removes one book. The chain is stale until the next Bind.
     bool Drop(std::uint32_t slot_id, const std::string& component_id);
     // Removes these books from every slot. Rebind the chains before using them.
@@ -97,6 +98,6 @@ private:
 
 // Prepared books of the slot. Pointers address those shells.
 [[nodiscard]] Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDesc> legs,
-                              bool by_option_expiry = false);
+                              bool by_option_expiry = false, const HedgeFutureBinding* hedge = nullptr);
 
 }  // namespace te

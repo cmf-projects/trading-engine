@@ -64,6 +64,13 @@ struct Chain {
     std::vector<ExpiryNode> expiries;
 };
 
+// The future selected when the portfolio first sent an opening IOC.
+struct HedgeFutureBinding {
+    std::string component_id;
+    int option_expiry;
+    int future_expiry;
+};
+
 struct ChainQuote {
     const Book* future = nullptr;
     double future_tick = 0;

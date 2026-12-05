@@ -125,6 +125,43 @@ void TestEqualPartialFillsAndLateReports() {
     CHECK(position.option == 0 && !position.first_long_fill_ns && !position.entry_horizon);
 }
 
+
+void TestPortfolioOrdersByInstrument() {
+    using enum te::TradeApplication;
+    using transport::BusExecType;
+    te::Position filled;
+    std::unordered_map<std::uint64_t, te::LiveOrder> live{
+        {1, {.option = true, .sign = 1, .leaves = 60, .entry_horizon = te::EntryHorizon{400, 500},
+             .component_id = "A", .portfolio = true}},
+    };
+    transport::BusTrade fill{.client_order_id = 1, .exec_type = BusExecType::Fill, .component_id = "B",
+                             .price = {.whole = 2}, .qty = 40, .leaves = 20};
+    CHECK(te::ApplyOwnTrade(fill, live.at(1), filled, 10) == Invalid);
+    CHECK(filled.option == 0 && live.at(1).leaves == 60);
+    fill.component_id = "A";
+    CHECK(te::ApplyOwnTrade(fill, live.at(1), filled, 10) == Applied);
+    CHECK(te::ApplyOwnTrade(fill, live.at(1), filled, 11) == Ignored);
+    CHECK(filled.option == 40 && filled.OptionQuantity("A") == 40);
+    CHECK(te::SeenPosition(filled, live).OptionQuantity("A") == 60);
+    auto cancel = fill;
+    cancel.exec_type = BusExecType::Cancel;
+    CHECK(te::ApplyOwnTrade(cancel, live.at(1), filled, 12) == Applied);
+    CHECK(te::SeenPosition(filled, live).option == 40);
+    CHECK(te::ApplyOwnTrade(fill, live.at(1), filled, 13) == Ignored);
+
+    te::LiveOrder next{.option = true, .sign = 1, .leaves = 20, .component_id = "B", .portfolio = true};
+    fill = {.client_order_id = 2, .exec_type = BusExecType::Fill, .component_id = "B",
+            .price = {.whole = 2}, .qty = 20, .leaves = 0};
+    CHECK(te::ApplyOwnTrade(fill, next, filled, 20) == Applied);
+    CHECK(filled.option == 60 && filled.OptionQuantity("B") == 20);
+    te::LiveOrder sell{.option = true, .sign = -1, .leaves = 40, .component_id = "A", .portfolio = true};
+    fill = {.client_order_id = 3, .exec_type = BusExecType::Fill, .component_id = "A",
+            .price = {.whole = 2}, .qty = 40, .leaves = 0};
+    CHECK(te::ApplyOwnTrade(fill, sell, filled, 30) == Applied);
+    CHECK(filled.option == 20 && filled.OptionQuantity("A") == 0 && filled.OptionQuantity("B") == 20);
+    CHECK(filled.first_long_fill_ns == 10 && filled.entry_horizon && filled.entry_horizon->holding_ns == 400);
+}
+
 }  // namespace
 
 int main() {
@@ -132,6 +169,7 @@ int main() {
     TestSkipsEmptyTouchAndTinyHedge();
     TestFillThenCancelRestoresSeenPosition();
     TestEqualPartialFillsAndLateReports();
+    TestPortfolioOrdersByInstrument();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

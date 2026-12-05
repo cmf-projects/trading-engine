@@ -219,12 +219,28 @@ Config LoadConfig(const std::string& path) {
         } else if (entry != "iv_gap") {
             throw std::runtime_error("toml: entry_mode must be iv_gap or expected_pnl");
         }
+        if (strategy->contains("entry_allocation") && strategy->contains("staged_entry")) {
+            throw std::runtime_error("toml: entry_allocation and staged_entry cannot be used together");
+        }
+        const auto allocation = OptionalString(*strategy, "entry_allocation", "single");
+        if (allocation == "staged") {
+            cfg.entry_allocation = EntryAllocation::Staged;
+        } else if (allocation == "portfolio") {
+            cfg.entry_allocation = EntryAllocation::Portfolio;
+        } else if (allocation != "single") {
+            throw std::runtime_error("toml: entry_allocation must be single, staged, or portfolio");
+        }
         if (const auto setting = (*strategy)["staged_entry"]; setting) {
             const auto* enabled = setting.as_boolean();
             if (!enabled || (enabled->get() && cfg.entry_mode != EntryMode::ExpectedPnl)) {
                 throw std::runtime_error("toml: staged_entry must be a boolean and requires expected_pnl when enabled");
             }
-            cfg.staged_entry = enabled->get();
+            if (enabled->get()) {
+                cfg.entry_allocation = EntryAllocation::Staged;
+            }
+        }
+        if (cfg.entry_allocation != EntryAllocation::Single && cfg.entry_mode != EntryMode::ExpectedPnl) {
+            throw std::runtime_error("toml: entry_allocation staged or portfolio requires entry_mode expected_pnl");
         }
         if (strategy->contains("holding_seconds") || cfg.entry_mode == EntryMode::ExpectedPnl) {
             number("holding_seconds", cfg.holding_seconds);
@@ -239,6 +255,26 @@ Config LoadConfig(const std::string& path) {
             throw std::runtime_error("toml: exit_mode hold_vs_close requires entry_mode expected_pnl");
         } else if (exit != "iv_gap") {
             throw std::runtime_error("toml: exit_mode must be iv_gap or hold_vs_close");
+        }
+        if (strategy->contains("portfolio_management")) {
+            const auto management = OptionalString(*strategy, "portfolio_management", "episode");
+            if (cfg.entry_allocation != EntryAllocation::Portfolio) {
+                throw std::runtime_error("toml: portfolio_management requires entry_allocation portfolio");
+            }
+            if (management == "rebalance" && cfg.exit_mode == ExitMode::HoldVsClose) {
+                cfg.portfolio_management = PortfolioManagement::Rebalance;
+            } else if (management == "rebalance") {
+                throw std::runtime_error("toml: portfolio_management rebalance requires exit_mode hold_vs_close");
+            } else if (management != "episode") {
+                throw std::runtime_error("toml: portfolio_management must be episode or rebalance");
+            }
+        }
+        if (const auto setting = (*strategy)["portfolio_allow_replacement"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || cfg.portfolio_management != PortfolioManagement::Rebalance) {
+                throw std::runtime_error("toml: portfolio_allow_replacement must be a boolean and requires portfolio_management rebalance");
+            }
+            cfg.portfolio_allow_replacement = enabled->get();
         }
         if (strategy->contains("exit_pnl_buffer")) {
             cfg.exit_pnl_buffer = -1;
@@ -404,6 +440,7 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
         toml::table strategy{
             {"mode", cfg.strategy_mode},
             {"entry_mode", cfg.entry_mode == EntryMode::ExpectedPnl ? "expected_pnl" : "iv_gap"},
+            {"entry_allocation", EntryAllocationName(cfg.entry_allocation)},
             {"exit_mode", cfg.exit_mode == ExitMode::HoldVsClose ? "hold_vs_close" : "iv_gap"},
             {"exit_pnl_buffer", cfg.exit_pnl_buffer},
             {"q", cfg.strategy_q},
@@ -423,8 +460,11 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
         if (cfg.holding_seconds > 0) {
             strategy.insert("holding_seconds", cfg.holding_seconds);
         }
-        if (cfg.staged_entry) {
-            strategy.insert("staged_entry", true);
+        if (cfg.entry_allocation == EntryAllocation::Portfolio) {
+            strategy.insert("portfolio_management", PortfolioManagementName(cfg.portfolio_management));
+            if (cfg.portfolio_management == PortfolioManagement::Rebalance) {
+                strategy.insert("portfolio_allow_replacement", cfg.portfolio_allow_replacement);
+            }
         }
         if (cfg.hedge_max_residual_pct) {
             strategy.insert("hedge_max_residual_pct", *cfg.hedge_max_residual_pct);

@@ -62,8 +62,15 @@ edge_out = 0.003
 # Положительные значения разрешают сделки, ноль задаёт нулевую целевую позицию.
 qty = 1
 position_limit = 1
-# Для expected_pnl: набирать целевой объём IOC по доступному ask в пределах исходной цены.
-staged_entry = false
+# single — вся позиция на одном инструменте. Старый staged_entry = false эквивалентен single.
+# staged — добор на первом инструменте по исходному лимиту цены. Требует expected_pnl.
+# portfolio — новый выбор ноги для каждого добора. Требует expected_pnl.
+entry_allocation = "single"
+# Только для portfolio. episode удерживает набранные ноги до общего выхода.
+# rebalance принимает отдельные решения по ногам и требует exit_mode = "hold_vs_close".
+# portfolio_management = "episode"
+# Только для rebalance. false отключает парные замены при заполненном лимите.
+# portfolio_allow_replacement = true
 # При нарушении улыбки true разрешает сокращение и закрытие опциона.
 # При false стратегия удерживает опцион и продолжает дельта-хедж фьючерсом.
 allow_reduce_on_invalid_smile = true

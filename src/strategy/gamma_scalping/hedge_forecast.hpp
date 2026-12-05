@@ -65,6 +65,7 @@ struct HedgeForecast {
     double stddev = NAN, p50 = NAN, p90 = NAN, p95 = NAN;
     double elapsed_us = 0;
     bool few_expected_rebalances = false;
+    std::size_t analytical_grid_width = 0;
     double total() const { return initial + rebalance + closing; }
 };
 
@@ -75,5 +76,18 @@ enum class HedgeForecastDetail { Full, CostsOnly };
 std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeContract>,
                                                          const HedgeForecastMarket&, const HedgeBandPolicy&,
                                                          const HedgeCostSettings&, HedgeForecastDetail = HedgeForecastDetail::Full);
+
+struct HedgeLegQuantity {
+    std::size_t leg;
+    int quantity;
+};
+
+// Alternatives share a table of per-contract exposures and the actual futures
+// inventory. Every review applies the hedge policy to the combined exposure.
+std::vector<std::optional<HedgeForecast>> ForecastPortfolioHedges(
+    std::span<const HedgeContract> unit_legs,
+    std::span<const std::vector<HedgeLegQuantity>> alternatives, double starting_position,
+    const HedgeForecastMarket&, const HedgeBandPolicy&, const HedgeCostSettings&,
+    HedgeForecastDetail = HedgeForecastDetail::CostsOnly);
 
 } // namespace te

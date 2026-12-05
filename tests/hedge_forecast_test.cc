@@ -238,6 +238,29 @@ void AnalyticalSplitsCellsAtHedgeBoundary() {
             const auto g = te::PriceDeltaGamma(right, option);
             const te::HedgeContract contract{option, right, 1, g.delta, g.gamma, {}};
             const auto forecast = Forecast(contract, market, band, analytical);
+            auto other = contract;
+            other.right = right == te::OptionRight::Call ? te::OptionRight::Put : te::OptionRight::Call;
+            other.delta = te::PriceDeltaGamma(other.right, option).delta;
+            const std::array legs{contract, other};
+            const std::vector<std::vector<te::HedgeLegQuantity>> portfolios{{{0, 1}}, {{0, 1}, {1, 1}}};
+            te::HedgeBandPolicy policy;
+            policy.hedge_band = band;
+            const auto alone = te::ForecastPortfolioHedges(legs, std::span(portfolios).first(1), 0,
+                                                           market, policy, analytical);
+            const auto batch = te::ForecastPortfolioHedges(legs, portfolios, 0, market, policy, analytical);
+            CHECK(alone.front() && batch.front() && batch.back());
+            if (alone.front() && batch.front()) {
+                CHECK(alone.front()->initial == forecast.initial);
+                CHECK(alone.front()->rebalance == forecast.rebalance && alone.front()->closing == forecast.closing);
+                CHECK(batch.front()->initial == forecast.initial);
+                if (std::abs(batch.front()->rebalance - forecast.rebalance) >= 1e-7) {
+                    std::cerr << "batch " << static_cast<int>(right) << " offset=" << offset
+                              << " rebalance=" << batch.front()->rebalance
+                              << " reference=" << forecast.rebalance << '\n';
+                }
+                CHECK(std::abs(batch.front()->rebalance - forecast.rebalance) < 1e-7);
+                CHECK(std::abs(batch.front()->closing - forecast.closing) < 1e-7);
+            }
             if (std::abs(g.delta) > band) {
                 // The started hedge can unwind only when abs(delta) falls below 0.45.
                 const double cut = std::log(strike / market.forward) - z * review_width
@@ -257,6 +280,33 @@ void AnalyticalSplitsCellsAtHedgeBoundary() {
                 CHECK(std::abs(forecast.closing - probability) < 1e-7);
             }
         }
+    }
+    // 0.75 Call + 0.25 Put on the same strike has delta Phi(d1) - 0.25.
+    // The exact Gaussian boundary for a one-lot trade is therefore Phi(d1) = 0.80.
+    constexpr double z80 = .8416212335729143;
+    const double strike = market.forward * std::exp(.5 * initial_width * initial_width
+                                                   - (z80 - 2.53e-5) * initial_width);
+    const te::Black76 option{market.forward, strike, .2, tenor, 1};
+    const auto c = te::PriceDeltaGamma(te::OptionRight::Call, option);
+    const auto p = te::PriceDeltaGamma(te::OptionRight::Put, option);
+    const std::array legs{
+        te::HedgeContract{option, te::OptionRight::Call, .75, c.delta, c.gamma, {}},
+        te::HedgeContract{option, te::OptionRight::Put, .25, p.delta, p.gamma, {}},
+    };
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = band;
+    const std::vector<std::vector<te::HedgeLegQuantity>> paired{{{0, 1}, {1, 1}}};
+    const auto result = te::ForecastPortfolioHedges(legs, paired, 0, market, policy, analytical);
+    const double cut = std::log(strike / market.forward) + z80 * review_width - .5 * review_width * review_width;
+    const double probability = .5 * std::erfc((cut + .5 * diffusion * diffusion) / (std::sqrt(2.) * diffusion));
+    CHECK(result.front());
+    if (result.front()) {
+        if (std::abs(result.front()->rebalance - probability) >= 1e-7) {
+            std::cerr << "two legs rebalance=" << result.front()->rebalance << " reference=" << probability << '\n';
+        }
+        CHECK(result.front()->initial == 0);
+        CHECK(std::abs(result.front()->rebalance - probability) < 1e-7);
+        CHECK(std::abs(result.front()->closing - probability) < 1e-7);
     }
 }
 
@@ -722,6 +772,155 @@ void ReachableLiquidation() {
     }
 }
 
+
+void PortfolioHedgeForecast() {
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = .5;
+    auto c = Contract(1, 100 * std::exp(.5 * .2 * .2));
+    c.delta = .5;
+    auto p = c;
+    p.right = te::OptionRight::Put;
+    p.delta = -.5;
+    p.futures_per_delta = 2; // Different option multiplier and FX against the same future.
+    const std::array legs{c, p};
+    const std::vector<std::vector<te::HedgeLegQuantity>> alternatives{
+        {{0, 4}}, {{0, 4}, {1, 2}}, {{0, 4}, {1, 1}}, {},
+    };
+    const te::HedgeForecastMarket market{100, 0, 180, .01, 1, 2};
+    for (auto method : kForecastMethods) {
+        te::HedgeCostSettings settings;
+        settings.method = method;
+        settings.seed = 42;
+        settings.paths = 2048;
+        settings.time_step_seconds = 60;
+        const auto at_zero = te::ForecastPortfolioHedges(legs, alternatives, 0, market, policy, settings);
+        CHECK(at_zero[1] && at_zero[1]->initial == 0 && at_zero[1]->total() == 0);
+        CHECK(at_zero[0] && at_zero[1] && -1 - (at_zero[1]->total() - at_zero[0]->total()) > 0);
+        const auto result = te::ForecastPortfolioHedges(legs, alternatives, -2, market, policy, settings);
+        auto one = c;
+        one.futures_per_delta = 4;
+        one.starting_position = -2;
+        const auto oracle = te::ForecastHedges(std::span(&one, 1), market, policy, settings);
+        CHECK(oracle[0] && result[0] && oracle[0]->total() == result[0]->total());
+        CHECK(result[1] && result[1]->initial == 4 && result[1]->closing == 0);
+        CHECK(result[2] && result[2]->initial == 2 && result[2]->closing == 2);
+        CHECK(result[3] && result[3]->initial == 4 && result[3]->closing == 0);
+        const auto balance = te::DecideDeltaHedge(policy, 1, {0, 4 * c.gamma + 4 * p.gamma}, 0, .01, 1);
+        CHECK(balance.order == 0 && c.gamma + p.gamma > 0);
+
+        auto stochastic = market;
+        stochastic.rv = .3;
+        const std::vector<std::vector<te::HedgeLegQuantity>> single{{{0, 4}}};
+        const auto single_portfolio = te::ForecastPortfolioHedges(legs, single, -2, stochastic, policy, settings);
+        const auto single_legacy = te::ForecastHedges(std::span(&one, 1), stochastic, policy, settings);
+        CHECK(single_portfolio[0] && single_legacy[0] &&
+              std::abs(single_portfolio[0]->total() - single_legacy[0]->total()) < 1e-12);
+        auto invalid = legs;
+        invalid[1].option.vol = NAN;
+        const auto rejected = te::ForecastPortfolioHedges(invalid, alternatives, -2, market, policy, settings);
+        CHECK(rejected[0] && !rejected[1] && !rejected[2] && rejected[3]);
+        settings.enabled = false;
+        const auto disabled = te::ForecastPortfolioHedges(invalid, alternatives, -2, market, policy, settings);
+        CHECK(disabled[1] && disabled[1]->total() == 0);
+    }
+}
+
+
+void PortfolioHedgeOnTwoReviews() {
+    constexpr int step = 12'000;
+    const te::HedgeForecastMarket market{100, .5, 3 * step, .01, 1, 2};
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = .5;
+    auto c = Contract(1);
+    c.option = {100, 100, .2, .01, 1};
+    auto p = c;
+    p.right = te::OptionRight::Put;
+    c.delta = te::PriceDeltaGamma(c.right, c.option).delta;
+    p.delta = te::PriceDeltaGamma(p.right, p.option).delta;
+    p.futures_per_delta = 2;
+    const std::array legs{c, p};
+    const std::vector<std::vector<te::HedgeLegQuantity>> alternatives{{{0, 50}, {1, 10}}};
+    te::HedgeCostSettings cfg;
+    cfg.method = te::HedgeCostMethod::MonteCarlo;
+    cfg.seed = 42;
+    cfg.paths = 1;
+    cfg.time_step_seconds = step;
+    constexpr double actual = -5;
+    const auto forecast = te::ForecastPortfolioHedges(legs, alternatives, actual, market, policy, cfg);
+    CHECK(forecast[0]);
+    if (!forecast[0]) return;
+
+    const auto threshold_order = [](double delta, double position) {
+        const double residual = delta + position;
+        return std::abs(residual) > .5 ? std::llround(-residual) : 0;
+    };
+    const auto opening_order = threshold_order(50 * c.delta + 20 * p.delta, actual);
+    double position = actual + opening_order;
+    double log_move = 0, volume = 0;
+    int count = 0;
+    const double sigma = market.rv * std::sqrt(step / te::kSecondsPerYear);
+    std::mt19937_64 rng(cfg.seed);
+    std::normal_distribution<double> normal;
+    for (int review : {1, 2}) {
+        log_move += -.5 * sigma * sigma + sigma * normal(rng);
+        const te::Black76 spec{100 * std::exp(log_move), 100, .2, .01 - review * step / te::kSecondsPerYear, 1};
+        const double delta = 50 * te::PriceDeltaGamma(c.right, spec).delta +
+                             20 * te::PriceDeltaGamma(p.right, spec).delta;
+        const auto order = threshold_order(delta, position);
+        position += order;
+        volume += std::abs(order);
+        count += order != 0;
+    }
+    CHECK(forecast[0]->initial == 2 * std::abs(opening_order));
+    CHECK(forecast[0]->volume == volume && forecast[0]->count == count);
+    CHECK(forecast[0]->rebalance == 2 * volume && forecast[0]->closing == 2 * std::abs(position));
+}
+
+void PortfolioDeterministicMonteCarlo() {
+    auto call = Contract(1);
+    call.delta = .8;
+    auto put = call;
+    put.right = te::OptionRight::Put;
+    put.delta = -.2;
+    const std::array legs{call, put};
+    const std::vector<std::vector<te::HedgeLegQuantity>> positions{{{0, 3}, {1, 1}}};
+    const te::HedgeForecastMarket market{100, .30, 59, .01, 1, 2};
+    const te::HedgeCostSettings settings{true, te::HedgeCostMethod::MonteCarlo, 64, 60, 42};
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = .5;
+    const auto forecasts = te::ForecastPortfolioHedges(legs, positions, 1, market, policy, settings,
+                                                      te::HedgeForecastDetail::Full);
+    CHECK(forecasts.front());
+    if (!forecasts.front()) return;
+    const auto& result = *forecasts.front();
+    // Delta 3*0.8 - 0.2 = 2.2 plus one actual future requires selling three lots.
+    // Liquidation buys the resulting two short lots. The schedule has no reviews.
+    CHECK(result.initial == 6 && result.rebalance == 0 && result.closing == 4 && result.total() == 10);
+    CHECK(result.stddev == 0);
+    CHECK(result.p50 == 10 && result.p90 == 10 && result.p95 == 10);
+}
+
+void EmptyPortfolioMonteCarloIsIndependentOfAlternatives() {
+    const std::array legs{Contract(1, 99), Contract(1, 101)};
+    const te::HedgeForecastMarket market{100, .30, 59, .01, 1, 2};
+    const te::HedgeCostSettings settings{true, te::HedgeCostMethod::MonteCarlo, 64, 60, 42};
+    std::vector<std::vector<te::HedgeLegQuantity>> alternatives{{}, {{0, 1}}};
+
+    const auto check_empty = [&] {
+        const auto results = te::ForecastPortfolioHedges(legs, alternatives, 1, market, {}, settings,
+                                                         te::HedgeForecastDetail::Full);
+        CHECK(results.front());
+        if (!results.front()) return;
+        const auto& empty = *results.front();
+        // Flattening the one existing futures lot costs 2 in every path.
+        CHECK(empty.initial == 2 && empty.total() == 2);
+        CHECK(empty.stddev == 0 && empty.p50 == 2 && empty.p90 == 2 && empty.p95 == 2);
+    };
+    check_empty();
+    alternatives.push_back({{0, 1}, {1, 1}});
+    check_empty();
+}
+
 } // namespace
 int main() {
     Edges();
@@ -740,5 +939,9 @@ int main() {
     HeldInventory();
     TradingClockAndAnchorIv();
     ReachableLiquidation();
+    PortfolioHedgeForecast();
+    PortfolioHedgeOnTwoReviews();
+    PortfolioDeterministicMonteCarlo();
+    EmptyPortfolioMonteCarloIsIndependentOfAlternatives();
     return failures != 0;
 }
