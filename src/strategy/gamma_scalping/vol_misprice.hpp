@@ -89,6 +89,7 @@ public:
         std::optional<std::uint64_t> deadline_ns;
         double remaining_seconds = NAN;
         std::optional<OptionExitPnL> pnl;
+        bool shortened_horizon_due = false;
     };
     std::optional<ExitDecision> exit_decision;
     [[nodiscard]] int EntryQuantity() const { return std::max(0, std::min(qty, position_limit)); }

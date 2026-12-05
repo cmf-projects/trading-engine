@@ -587,10 +587,13 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     const int date = node ? node->expiry : expiry_date;
     const int maturity = quote.option_expiry ? quote.option_expiry : date;
     const int future_maturity = node && (filled.future != 0 || market.future_order_pending) ? node->future_expiry : 0;
-    const auto holding_ns = filled.entry_holding_ns.value_or(HoldingNanoseconds(entry.holding_seconds));
+    const auto requested_ns = HoldingNanoseconds(entry.holding_seconds);
+    const auto holding_ns = filled.entry_holding_ns.value_or(requested_ns);
     const auto horizon_end = *first_fill + std::min(holding_ns, std::numeric_limits<std::uint64_t>::max() - *first_fill);
     decision.deadline_ns = std::min(horizon_end, CloseDeadline(maturity, future_maturity));
     const bool due = market.time_ns >= *decision.deadline_ns;
+    // The entry horizon reserves time for a hedge unwind even if no hedge was opened.
+    decision.shortened_horizon_due = due && holding_ns < requested_ns;
     decision.remaining_seconds = due ? 0 : (*decision.deadline_ns - market.time_ns) / 1e9;
     if (market.option_order_pending) {
         decision.reason = "option_ioc_pending";

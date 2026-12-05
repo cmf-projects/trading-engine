@@ -514,8 +514,9 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
             const bool option_exposure = orders.filled.option != 0 || pending.option;
             const bool future_exposure = orders.filled.future != 0 || pending.future;
             const int future_expiry = future_exposure ? orders.future_expiry : 0;
+            const bool shortened_horizon_due = strategy.exit_decision && strategy.exit_decision->shortened_horizon_due;
             if (strategy.entry.exit_mode == ExitMode::HoldVsClose && (option_exposure || future_exposure) &&
-                tick.pop_ts_ns >= strategy.CloseDeadline(orders.option_expiry, future_expiry)) {
+                (shortened_horizon_due || tick.pop_ts_ns >= strategy.CloseDeadline(orders.option_expiry, future_expiry))) {
                 return Err("feed ended during final trading window with an open position or unresolved IOC");
             }
             return {};
