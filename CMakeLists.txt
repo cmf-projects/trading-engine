@@ -161,6 +161,8 @@ function(te_bench target)
 endfunction()
 
 te_test(control te_control)
+te_test(feed_exit te_app)
+set_tests_properties(feed_exit PROPERTIES TIMEOUT 15)
 te_test(config te_config)
 te_test(black76 te_strategy)
 te_test(vol_filter te_strategy)
@@ -198,7 +200,7 @@ find_package(Python3 3.11 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME compare_hedge_replay
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_hedge_replay_test.py
-            $<TARGET_FILE:hedge_forecast_bench>)
+            $<TARGET_FILE:hedge_forecast_bench> $<TARGET_FILE:feed_exit_test>)
 else()
   message(STATUS "Skipping compare_hedge_replay test (requires Python 3.11+)")
 endif()

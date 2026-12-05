@@ -1,4 +1,4 @@
-"""Run with python3 tests/compare_hedge_replay_test.py [build/hedge_forecast_bench]."""
+"""Run with python3 tests/compare_hedge_replay_test.py [build/hedge_forecast_bench] [build/feed_exit_test]."""
 
 import csv
 import importlib.util
@@ -11,6 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else ROOT / "build/hedge_forecast_bench"
+FEED_BINARY = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else None
 NS = 10**9
 EXPIRY = 1767312000  # 2026-01-02 UTC
 
@@ -105,7 +106,7 @@ class ReplayTest(unittest.TestCase):
                 '[strategy]\nqty=1\nmode="train"\nholding_seconds=2\nhedge_cost_ticks=1\n'
                 '[strategy.dump]\n[smile]\ngreeks_mode="market"\n')
             t = EXPIRY + 13 * 3600
-            write_tsv(slot / "trades_train.tsv", [fill(t, 1, "C", t - 1, 5), fill(t + 2, -1, "C", t + 2, 5)],
+            write_tsv(slot / "trades_train.tsv", [fill(t, 1, "C", t - 1, 5), fill(t + 3, -1, "C", t + 2, 5)],
                       "mode\ttrain\npopulation\tsample\nslot\t1\n")
             write_tsv(slot / "gamma_scores.tsv", [{
                 "time_ns": (t - 1) * NS, "instrument": "O", "expiry": "20260102", "strike": 99, "right": "C",
@@ -122,11 +123,21 @@ class ReplayTest(unittest.TestCase):
         self.assertIn("monte_carlo\ttotal\t1\t0\t0\t0\t0\t1\t1\t0\t1\t1", result)
 
     def test_original_windows_follow_venue_clocks_and_exact_horizons(self):
-        t = (EXPIRY - 60) * NS
+        t = (EXPIRY - 10_800) * NS
+        gap = 7_200 * NS
         cases = (
             ("fixed delayed", NS, 1_500_000_000, "3", None, 3 * NS, 2 * NS, (), "comparable"),
             ("fixed late fill", NS, 1_500_000_000, "3", None, 3 * NS, 3 * NS, (), "late_exit"),
-            ("event at deadline", -1, 30_000_000, "3", None, 3 * NS, 600_000_000, (), "comparable"),
+            ("event at deadline", -1, 30_000_000, "3", None, 3 * NS, 600_000_000, (0, 3 * NS), "comparable"),
+            ("fixed gap after decision", NS, 1_500_000_000, "3", None, 3 * NS, gap, (0, NS, 2 * NS, 3 * NS), "market_gap"),
+            ("event gap after decision", -1, 1_500_000_000, "3", None, 3 * NS, gap, (0, NS, 2 * NS, 3 * NS), "market_gap"),
+            ("fixed gap before decision", NS, 1_500_000_000, "3", None, gap, 2 * NS, (0, NS, gap), "market_gap"),
+            ("event gap before decision", -1, 1_500_000_000, "3", None, gap, 2 * NS, (0, NS, gap), "market_gap"),
+            ("fixed missed decision before gap", NS, 1_500_000_000, "3", None, gap, 2 * NS, (0, NS, 2 * NS, 3 * NS, gap), "late_exit"),
+            ("fixed missed match before gap", NS, 1_500_000_000, "3", None, 3 * NS, gap, (0, NS, 2 * NS, 3 * NS, 5 * NS), "late_exit"),
+            ("event missed match before gap", -1, 1_500_000_000, "3", None, 3 * NS, gap, (0, NS, 2 * NS, 3 * NS, 5 * NS), "late_exit"),
+            ("fixed gap unknown", NS, 1_500_000_000, "3", None, 3 * NS, gap, (), "unknown_timing"),
+            ("event gap unknown", -1, 1_500_000_000, "3", None, 3 * NS, gap, (), "unknown_timing"),
             ("first event after deadline", -1, 30_000_000, "3", None, 4 * NS, NS, (0, NS, 4 * NS), "comparable"),
             ("missed event", -1, 30_000_000, "3", None, 4 * NS, NS, (0, 3 * NS, 4 * NS), "late_exit"),
             ("first event unknown", -1, 30_000_000, "3", None, 4 * NS, NS, (), "unknown_timing"),
@@ -167,6 +178,21 @@ class ReplayTest(unittest.TestCase):
                 self.assertIn(f"{expected}=1", windows)
                 self.assertEqual("monte_carlo\ttotal\t1\t0\t0\t0\t0\t1\t1\t0\t1\t1" in result,
                                  expected == "comparable")
+
+    @unittest.skipUnless(FEED_BINARY, "requires the feed exit test executable")
+    def test_shortened_entry_is_comparable_after_actual_strategy_exit(self):
+        with TemporaryDirectory() as path:
+            subprocess.run([str(FEED_BINARY), path], text=True, capture_output=True, check=True)
+            slot = Path(path) / "unhedged" / "1"
+            with (slot / "gamma_scores.tsv").open() as stream:
+                snapshot = next(row for row in csv.DictReader(stream, delimiter="\t")
+                                if row["entry_result"] == "selected")
+            self.assertEqual(snapshot["holding_ns"], str(8 * NS))
+            result = subprocess.run([sys.executable, str(ROOT / "scripts/compare_hedge_replay.py"),
+                                     str(slot), "--binary", str(BINARY)],
+                                    text=True, capture_output=True, check=True).stdout
+            self.assertIn("entry_windows comparable=1 early_exit=0 late_exit=0", result)
+            self.assertIn("monte_carlo\ttotal\t1\t0\t0\t0\t0\t1\t1\t0\t1\t1", result)
 
     def test_unpriceable_episode_does_not_interrupt_benchmark(self):
         result = subprocess.run([str(BINARY), "--replay"], text=True, capture_output=True, check=True, input=(

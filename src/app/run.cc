@@ -225,7 +225,8 @@ Status OrderState::Send(FeedLink& link, FeedResult& result, std::uint64_t time_n
                                                       .leaves = order.qty,
                                                       .decision_mid = intention.decision_mid,
                                                       .decision_time_ns = time_ns,
-                                                      .last_trade_ns = leg ? clock.LastTrade(leg->expiry, intention.option) : 0});
+                                                      .last_trade_ns = leg ? clock.LastTrade(leg->expiry, intention.option) : 0,
+                                                      .entry_holding_ns = intention.entry_holding_ns});
         (intention.option ? option_expiry : future_expiry) = leg ? leg->expiry : 0;
         LOG_INFO("order id={} {} {} qty={} px={}+{}", order.client_order_id, order.component_id,
                  sign > 0 ? "buy" : "sell", order.qty, order.price.whole, order.price.frac);
@@ -510,11 +511,12 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
                 dump.NoteBooks(slot);
             }
             const auto pending = SummarizePendingOrders(orders.filled, orders.live);
-            const int future_expiry = orders.filled.future != 0 || pending.future ? orders.future_expiry : 0;
-            if (strategy.entry.exit_mode == ExitMode::HoldVsClose && orders.option_expiry &&
-                tick.pop_ts_ns >= strategy.CloseDeadline(orders.option_expiry, future_expiry) &&
-                (orders.filled.option != 0 || pending.option)) {
-                return Err("feed ended during final trading window with an open option or unresolved option IOC");
+            const bool option_exposure = orders.filled.option != 0 || pending.option;
+            const bool future_exposure = orders.filled.future != 0 || pending.future;
+            const int future_expiry = future_exposure ? orders.future_expiry : 0;
+            if (strategy.entry.exit_mode == ExitMode::HoldVsClose && (option_exposure || future_exposure) &&
+                tick.pop_ts_ns >= strategy.CloseDeadline(orders.option_expiry, future_expiry)) {
+                return Err("feed ended during final trading window with an open position or unresolved IOC");
             }
             return {};
         }
