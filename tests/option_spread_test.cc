@@ -149,7 +149,7 @@ void TestLedger() {
     const auto summary = Read(path / "summary.txt");
     CHECK(summary.find("actual_option_spread_cost 120\n") != summary.npos);
     CHECK(summary.find("option_commission 4.5\n") != summary.npos);
-    for (auto key : {"cash", "realized_pnl", "pnl"}) {
+    for (auto key : {"cash", "realized_pnl", "pnl", "hypothetical_close_pnl"}) {
         CHECK(summary.find(std::string("\n") + key + " -167.5\n") != summary.npos);
     }
     const auto gamma = Read(path / "gamma_scores.tsv");
@@ -201,6 +201,7 @@ void TestLedgerBatchesAndReversal() {
     CHECK(summary.find("\noption_commission 5\n") != summary.npos);
     CHECK(summary.find("\npeak_long_option_premium 300\n") != summary.npos);
     CHECK(summary.find("\npnl -\nnote open_unmarked\n") != summary.npos);
+    CHECK(summary.find("\nhypothetical_close_pnl -\n") != summary.npos);
     const auto option_line = summary.find("open " + opt + " -1 8 9\n");
     const auto future_line = summary.find("open " + fut + " 1 20 -\n");
     CHECK(option_line < future_line && future_line != summary.npos);
@@ -232,7 +233,54 @@ void TestFlatInstrumentKeepsUpdatingItsMark() {
     const auto summary = Read(std::filesystem::path(dir) / cfg.population_id / "1" / "summary.txt");
     CHECK(summary.find("\nrealized_pnl 1\n") != summary.npos);
     CHECK(summary.find("\npnl 0\n") != summary.npos);
+    CHECK(summary.find("\nhypothetical_close_pnl -1\n") != summary.npos);
     CHECK(summary.find("open FUT -1 109 110\n") != summary.npos);
+    std::filesystem::remove_all(dir);
+}
+
+void TestHypotheticalCloseUsesAvailableDepth() {
+    char dir[] = "/tmp/close-pnl-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    te::Config cfg;
+    cfg.dump_dir = dir;
+    cfg.full_diagnostics = false;
+    cfg.option_multiplier = 5;
+    cfg.option_fx_to_pnl = 2;
+    cfg.option_entry_commission = .5;
+    cfg.option_exit_commissions["call"] = 1.5;
+    cfg.future_multiplier = 5;
+    cfg.futures_fee_per_contract = .25;
+
+    for (bool thin : {false, true}) {
+        cfg.population_id = thin ? "thin" : "full-depth";
+        te::SessionDump dump(cfg, 1);
+        dump.NoteFill(1, 100, 1, "call", 3, {10, 0}, {.option = true, .sign = 1});
+        dump.NoteFill(1, 100, 2, "future", 2, {100, 0}, {.sign = -1});
+        te::Books books;
+        transport::BusTick tick;
+        tick.pop_ts_ns = 101;
+        tick.slots.push_back({.slot_id = 1, .n_books = 2, .books = {
+            {.component_id = "call", .kind = transport::BusBookPatchKind::Keyframe,
+             .bids = {{{9, 0}, 1}, {{8, 0}, 2}}, .asks = {}},
+            {.component_id = "future", .kind = transport::BusBookPatchKind::Keyframe,
+             .bids = {}, .asks = {{{101, 0}, 2}}},
+        }, .trades = {}});
+        books.Apply(tick);
+        dump.NoteBooks(books.slots().front());
+        if (thin) {
+            // A newer side supersedes the old depth even when it cannot fill the holding.
+            UpdateBook(books, "call", 11, 0, 102);
+            dump.NoteBooks(books.slots().front());
+        }
+        CHECK(dump.Finish(te::VolMisprice{}));
+        const auto summary = Read(std::filesystem::path(dir) / cfg.population_id / "1" / "summary.txt");
+        CHECK(summary.find("\nfills 2\n") != summary.npos);
+        CHECK(summary.find("\nopen_positions 2\n") != summary.npos);
+        CHECK(summary.find("\npnl -\n") != summary.npos);
+        // Cash 698, option sale +245.5, futures buyback -1010.5.
+        CHECK(summary.find(thin ? "\nhypothetical_close_pnl -\n" : "\nhypothetical_close_pnl -67\n")
+              != summary.npos);
+    }
     std::filesystem::remove_all(dir);
 }
 
@@ -386,6 +434,7 @@ int main() {
     TestLedger();
     TestLedgerBatchesAndReversal();
     TestFlatInstrumentKeepsUpdatingItsMark();
+    TestHypotheticalCloseUsesAvailableDepth();
     TestHedgeRiskUsesExecutedPosition();
     TestDeltaPnlIncludesUnchangedMid();
     TestDumpReuseAndFinalFailure();

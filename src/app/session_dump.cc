@@ -32,6 +32,26 @@ std::unexpected<std::string> DumpError(std::string_view operation, const std::st
     return std::unexpected(std::string(operation) + " " + path + ": " + error.message());
 }
 
+// Signed cash flow from closing the entire holding against one visible side.
+std::optional<double> CloseCashFlow(double position, const std::vector<Level>& side,
+                                    double tick_size, double scale, double fee, bool option) {
+    double remaining = std::abs(position);
+    double value = 0;
+    for (const auto& level : side) {
+        const auto price = PriceToDouble(level.price, tick_size);
+        if (!price || (option && *price < 0)) {
+            return std::nullopt;
+        }
+        const double lots = std::min(remaining, static_cast<double>(level.qty));
+        value += lots * *price;
+        remaining -= lots;
+        if (remaining == 0) {
+            return (position > 0 ? value : -value) * scale - std::abs(position) * fee;
+        }
+    }
+    return std::nullopt;
+}
+
 std::error_code FileError() {
     return {errno, std::generic_category()};
 }
@@ -363,6 +383,7 @@ void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::ui
     auto& holding = it->second;
     if (first_instrument_fill) {
         slot.first_fill_order.push_back(fill.instrument);
+        holding.option = order.option;
     }
     holding.scale = fill.scale;
     slot.unit_scale &= fill.scale == 1;
@@ -420,13 +441,22 @@ void SessionDump::NoteBooks(const SlotBooks& books) {
     // Even while flat, refresh the mark for a later fill on a one-sided book.
     for (auto& [instrument, holding] : slot->second.positions) {
         const Book* book = books.Find(instrument);
-        if (!book || book->bids.empty() || book->asks.empty()) {
+        if (!book) {
             continue;
         }
-        const auto bid = PriceToDouble(book->bids.front().price, tick_size_);
-        const auto ask = PriceToDouble(book->asks.front().price, tick_size_);
-        if (bid && ask && *ask >= *bid) {
+        if (!book->bids.empty() && !book->asks.empty()) {
+            const auto bid = PriceToDouble(book->bids.front().price, tick_size_);
+            const auto ask = PriceToDouble(book->asks.front().price, tick_size_);
+            if (!bid || !ask || *ask < *bid) {
+                continue;
+            }
             holding.mark = 0.5 * (*bid + *ask);
+        }
+        if (!book->bids.empty()) {
+            holding.last_bids = book->bids;
+        }
+        if (!book->asks.empty()) {
+            holding.last_asks = book->asks;
         }
     }
 }
@@ -604,6 +634,7 @@ std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id
     double realized = 0;
     double pnl = 0;
     bool marked = true;
+    std::optional<double> close_cash_flow = 0.0;
     int open_positions = 0;
     for (const auto& id : slot.first_fill_order) {
         const auto& holding = slot.positions.at(id);
@@ -613,6 +644,16 @@ std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id
             continue;
         }
         ++open_positions;
+        if (close_cash_flow) {
+            const auto& side = holding.qty > 0 ? holding.last_bids : holding.last_asks;
+            const double fee = holding.option ? cfg_.OptionExitCommission(id) : cfg_.futures_fee_per_contract;
+            const auto flow = CloseCashFlow(holding.qty, side, tick_size_, holding.scale, fee, holding.option);
+            if (flow) {
+                *close_cash_flow += *flow;
+            } else {
+                close_cash_flow.reset();
+            }
+        }
         if (!holding.mark) {
             marked = false;
             continue;
@@ -639,6 +680,11 @@ std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id
     } else {
         out << "pnl -\n";
         out << "note open_unmarked\n";
+    }
+    if (close_cash_flow) {
+        out << "hypothetical_close_pnl " << cash + *close_cash_flow << "\n";
+    } else {
+        out << "hypothetical_close_pnl -\n";
     }
     out << "peak_long_option_premium_quote " << slot.peak_long_premium << "\n";
     out << "peak_long_option_premium " << slot.peak_premium_pnl << "\n";

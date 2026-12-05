@@ -30,7 +30,7 @@ public:
     [[nodiscard]] std::expected<void, std::string> Begin(std::uint32_t slot_id);
     void NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::uint64_t order_id, std::string instrument,
                   std::uint64_t qty, transport::BusPrice price, const LiveOrder& order);
-    // Last two-sided mid of an instrument that already has a fill. Empty sides keep the previous mid.
+    // Retain the last two-sided mid and the last nonempty side books for traded instruments.
     void NoteBooks(const SlotBooks& books);
     [[nodiscard]] bool FullDiagnostics() const { return cfg_.full_diagnostics; }
     void NoteOptionSpreads(const SlotBooks&, std::uint64_t now);
@@ -68,6 +68,8 @@ private:
         struct Holding {
             double qty = 0, avg = 0, scale = 1, realized = 0, cash = 0;
             std::optional<double> mark;
+            bool option = false;
+            std::vector<Level> last_bids, last_asks;
         };
         std::unordered_map<std::string, Holding> positions;
         std::vector<std::string> first_fill_order;
