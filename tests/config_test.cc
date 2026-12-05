@@ -155,6 +155,30 @@ void TestHedgeSpreadMode() {
     ExpectThrow(base + "hedge_max_residual_pct = nan\n", "hedge_max_residual_pct");
 }
 
+void TestMarketTime() {
+    using namespace std::chrono;
+    const auto path = WriteTemp("uds_path='/tmp/x'\npopulation_id='test'\nclass_code='XEUR'\n"
+                                "sec_code='FCEU'\n[market_time]\nclosed_dates=[20260615]\n");
+    const auto config = te::LoadConfig(path);
+    ::unlink(path.c_str());
+    te::MarketTime clock;
+    clock.Configure(config.market_time);
+    const auto timestamp = [](int date, int hour) {
+        const auto day = sys_days{year{2026} / June / date};
+        return static_cast<std::uint64_t>(duration_cast<nanoseconds>((day + hours{hour}).time_since_epoch()).count());
+    };
+    CHECK(clock.Expiry(20260612) == timestamp(12, 13));
+    CHECK(std::abs(clock.Tenor(20260612, timestamp(12, 12)) * te::kSecondsPerYear - 3600) < 1e-9);
+    CHECK(!clock.SameSession(timestamp(12, 20), timestamp(15, 0)));
+    CHECK(clock.TradingSeconds(timestamp(12, 20), 53 * 3600.) == 3600);
+    CHECK(clock.AnnualTradingSeconds() == 252 * 22 * 3600);
+    std::ostringstream serialized;
+    te::WriteConfig(serialized, config);
+    const auto saved = WriteTemp(serialized.str());
+    CHECK(te::LoadConfig(saved).market_time.closed_dates == std::vector<int>{20260615});
+    ::unlink(saved.c_str());
+}
+
 void TestEntryConfig() {
     const std::string base = "uds_path='/tmp/x'\npopulation_id='test'\n[strategy]\n";
     const auto load = [&](const std::string& extra) {
@@ -281,6 +305,7 @@ int main() {
     TestSmileReductionPolicy();
     TestHedgeSpreadMode();
     TestEntryConfig();
+    TestMarketTime();
     TestSviConfig();
     TestSmileCombinations();
     TestMissingFile();

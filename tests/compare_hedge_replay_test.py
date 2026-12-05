@@ -78,6 +78,32 @@ class ReplayTest(unittest.TestCase):
         self.assertIn("actual_cost=2 actual_lots=4", result)
         self.assertIn("600\tanalytical\t2\t0\t6\t3\t2", result)
 
+    def test_market_time_cutoff_and_forecast_clock(self):
+        with TemporaryDirectory() as path:
+            slot = Path(path)
+            (slot / "config.toml").write_text(
+                'uds_path="/tmp/unused"\npopulation_id="test"\nstep_ns=1000000000\ntick_size="0.01"\n'
+                '[market_time]\ntimezone="Europe/Berlin"\nopen_minute=60\nclose_minute=1380\n'
+                'option_expiry_minute=900\nweekdays_only=true\nsessions_per_year=252\n'
+                '[strategy]\nqty=1\nmode="train"\nholding_seconds=2\nhedge_cost_ticks=1\n'
+                '[strategy.dump]\n[smile]\ngreeks_mode="market"\n')
+            t = EXPIRY + 13 * 3600
+            write_tsv(slot / "trades_train.tsv", [fill(t, 1, "C", t - 1, 5), fill(t + 2, -1, "C", t + 2, 5)],
+                      "mode\ttrain\npopulation\tsample\nslot\t1\n")
+            write_tsv(slot / "gamma_scores.tsv", [{
+                "time_ns": (t - 1) * NS, "instrument": "O", "expiry": "20260102", "strike": 99, "right": "C",
+                "iv": .2, "forecast_rv": .3, "multiplier": 1, "forward": 100, "holding_seconds": 2,
+                "hedge_cost_method": "monte_carlo", "hedge_cost_per_contract": 0,
+                "initial_hedge_cost": 0, "expected_rebalance_cost": 0, "expected_closing_hedge_cost": 0,
+                "expected_hedge_cost": 0, "hedge_cost_p90": 0, "hedge_cost_p95": 0,
+            }])
+            result = subprocess.run([sys.executable, str(ROOT / "scripts/compare_hedge_replay.py"),
+                                     path, "--binary", str(BINARY)],
+                                    text=True, capture_output=True, check=True).stdout
+        self.assertIn("entry_windows comparable=1", result)
+        self.assertIn("episodes=1 excluded=0", result)
+        self.assertIn("monte_carlo\ttotal\t1\t0\t0\t0\t0\t1\t1\t0\t1\t1", result)
+
     def test_unpriceable_episode_does_not_interrupt_benchmark(self):
         result = subprocess.run([str(BINARY), "--replay"], text=True, capture_output=True, check=True, input=(
             "expired C 99.44 .2 .0000019 1 .55 100 .3 61 .01 1 0\n"

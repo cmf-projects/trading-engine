@@ -15,8 +15,10 @@ struct HedgeBandPolicy {
     HedgeSpreadMode hedge_spread_mode = HedgeSpreadMode::Fixed;
     double hedge_multiple = 12;
     std::optional<double> hedge_max_residual_pct;
+    std::optional<double> hedge_max_residual_delta;
 
     bool UsesFixedHedgeBand() const { return hedge_spread_mode == HedgeSpreadMode::Fixed && hedge_band > 0; }
+    std::optional<double> ResidualLimit(double option_delta) const;
     double Band(double position_gamma, double option_delta, double tick, double cost_ticks) const;
 };
 
@@ -50,7 +52,12 @@ struct HedgeContract {
 
 struct HedgeForecastMarket {
     double forward, rv, holding_seconds, tick, cost_ticks, cost_per_contract;
+    const MarketTime* clock = nullptr;
+    std::uint64_t time_ns = 0;
 };
+
+// Elapsed calendar seconds of reviews spaced evenly in trading time.
+[[nodiscard]] std::vector<double> HedgeReviewTimes(const HedgeForecastMarket&, double step);
 
 struct HedgeForecast {
     double count = 0, volume = 0; // rebalances only

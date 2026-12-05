@@ -18,6 +18,7 @@
 #include <ctime>
 #include <unordered_set>
 #include <expected>
+#include <limits>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -134,16 +135,24 @@ struct OrderState {
     int option_expiry = 0, future_expiry = 0;
     std::vector<TouchOrder> intentions;
 
-    void ApplyFills(const transport::BusTick&, SessionDump&);
-    [[nodiscard]] int ExpiredExposure(int active_expiry, int day, bool pnl_exit) const;
+    [[nodiscard]] Status ApplyFills(const transport::BusTick&, SessionDump&);
+    [[nodiscard]] int ExpiredExposure(int active_expiry, bool option_maturity, std::uint64_t now,
+                                      bool pnl_exit, const MarketTime&) const;
     [[nodiscard]] Status Send(FeedLink&, FeedResult&, std::uint64_t time_ns);
 };
 
-void OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump) {
+Status OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump) {
     for (const transport::BusSlotTick& slot : tick.slots) {
         for (const transport::BusTrade& trade : slot.trades) {
             const auto it = live.find(trade.client_order_id);
             if (it == live.end()) {
+                continue;
+            }
+            const auto applied = ApplyOwnTrade(trade, it->second, filled, tick.pop_ts_ns);
+            if (applied == TradeApplication::Invalid) {
+                return Err("inconsistent Fill quantities for order " + std::to_string(trade.client_order_id));
+            }
+            if (applied == TradeApplication::Ignored) {
                 continue;
             }
             if (trade.exec_type == transport::BusExecType::Fill) {
@@ -154,17 +163,20 @@ void OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump) {
                 dump.NoteFill(slot.slot_id, tick.pop_ts_ns, trade.client_order_id, trade.component_id, trade.qty,
                               trade.price, it->second);
             }
-            ApplyOwnTrade(trade, it->second, filled, tick.pop_ts_ns);
             if (it->second.leaves == 0) {
                 live.erase(it);
             }
         }
     }
+    return {};
 }
 
-int OrderState::ExpiredExposure(int active_expiry, int day, bool pnl_exit) const {
-    const auto passed = [day](int expiry) { return expiry > 0 && day > expiry; };
-    if (passed(active_expiry) && (filled.option != 0 || filled.future != 0 || !live.empty())) {
+int OrderState::ExpiredExposure(int active_expiry, bool option_maturity, std::uint64_t now,
+                                bool pnl_exit, const MarketTime& clock) const {
+    const auto passed = [&](int expiry, bool option = true) {
+        return expiry > 0 && now >= clock.Expiry(expiry, option);
+    };
+    if (passed(active_expiry, option_maturity) && (filled.option != 0 || filled.future != 0 || !live.empty())) {
         return active_expiry;
     }
     if (!pnl_exit && passed(option_expiry) && (filled.option != 0 || std::ranges::any_of(live, [](const auto& item) {
@@ -172,7 +184,7 @@ int OrderState::ExpiredExposure(int active_expiry, int day, bool pnl_exit) const
         }))) {
         return option_expiry;
     }
-    if (passed(future_expiry) && (filled.future != 0 || std::ranges::any_of(live, [](const auto& item) {
+    if (passed(future_expiry, false) && (filled.future != 0 || std::ranges::any_of(live, [](const auto& item) {
             return !item.second.option;
         }))) {
         return future_expiry;
@@ -242,7 +254,7 @@ struct InstrumentState {
 private:
     [[nodiscard]] bool NoteInstrument(const std::string&, double tick_size);
     [[nodiscard]] bool NoteArrivals(const transport::BusTick&, double tick_size);
-    [[nodiscard]] bool DropExpired(Books&, int day);
+    [[nodiscard]] bool DropExpired(Books&, const MarketTime&, std::uint64_t now);
 };
 
 // First time this component id is a real leg. Directory names and ids already
@@ -278,10 +290,10 @@ bool InstrumentState::NoteArrivals(const transport::BusTick& tick, double tick_s
     return changed;
 }
 
-bool InstrumentState::DropExpired(Books& books, int day) {
+bool InstrumentState::DropExpired(Books& books, const MarketTime& clock, std::uint64_t now) {
     std::unordered_set<std::string> expired;
     for (const auto& leg : legs) {
-        if (leg.expiry > 0 && day > leg.expiry) {
+        if (leg.expiry > 0 && now >= clock.Expiry(leg.expiry, leg.kind != LegKind::Future)) {
             expired.insert(leg.component_id);
 #if CMF_HOT_LOG
             LOG_INFO("instrument drop {}", leg.component_id);
@@ -302,19 +314,20 @@ bool InstrumentState::DropExpired(Books& books, int day) {
 void InstrumentState::Update(Books& books, const transport::BusTick& tick, VolMisprice& strategy,
                              int day, double tick_size, bool new_books, bool keep_expiry) {
     bool changed = NoteArrivals(tick, tick_size);
-    const bool past_active_expiry = strategy.expiry_date != 0 && day > strategy.expiry_date;
+    const bool past_active_expiry = strategy.expiry_date != 0 &&
+                                    tick.pop_ts_ns >= strategy.clock.Expiry(strategy.expiry_date, strategy.UsesOptionExpiry());
     if ((changed || day != last_day || past_active_expiry) && !(keep_expiry && past_active_expiry)) {
-        changed = DropExpired(books, day) || changed;
+        changed = DropExpired(books, strategy.clock, tick.pop_ts_ns) || changed;
     }
     last_day = day;
     if (changed || new_books) {
         for (const SlotBooks& slot : books.slots()) {
-            books.Bind(slot.slot_id, legs, strategy.use_svi || strategy.entry.entry_mode == EntryMode::ExpectedPnl);
+            books.Bind(slot.slot_id, legs, strategy.UsesOptionExpiry());
         }
     }
     // RunFeed opens one slot. Its chain owns the contract currently bound to this strategy.
     if (!keep_expiry) {
-        strategy.BindExpiry(books.slots().front().chain, day);
+        strategy.BindExpiry(books.slots().front().chain, day, tick.pop_ts_ns);
     }
 }
 
@@ -326,7 +339,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
     const Position& seen = pending.accounted;
     for (const SlotBooks& slot : books.slots()) {
         if (strategy.expiry_date != 0) {
-            strategy.expiry = YearFraction(strategy.expiry_date, time_ns);
+            strategy.expiry = strategy.clock.Tenor(strategy.expiry_date, time_ns, strategy.UsesOptionExpiry());
         }
         Market market{slot.chain, time_ns};
         market.full_diagnostics = dump.FullDiagnostics();
@@ -343,13 +356,11 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
             dump.NoteExit(slot.slot_id, market, seen, strategy);
             dump.NoteOptionSpreads(slot, time_ns);
             dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market), strategy);
-            dump.NoteRisk(slot, time_ns, strategy, orders.filled, quote);
             if (strategy.use_svi) {
                 dump.NoteSvi(slot.slot_id, time_ns, strategy);
             }
-        } else {
-            dump.NoteBooks(slot);
         }
+        dump.NoteRisk(slot, time_ns, strategy, orders.filled, quote);
         if (strategy.strike > 0.0 &&
             (strategy.strike != strike_before || strategy.right != right_before)) {
             LOG_INFO("strategy strike={} expiry={} right={}", strategy.strike, quote.option_expiry,
@@ -386,7 +397,9 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
     const int trades = CountTrades(tick);
     const auto previous_books = result.books.slots().empty() ? 0 : result.books.slots().front().books.size();
     result.books.Apply(tick);
-    orders.ApplyFills(tick, dump);
+    if (Status status = orders.ApplyFills(tick, dump); !status) {
+        return status;
+    }
     if (result.books.slots().empty()) {
         return Err("tick has no slots");
     }
@@ -397,7 +410,8 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
     const bool pnl_exit = strategy.entry.exit_mode == ExitMode::HoldVsClose;
     const bool keep_expiry = pnl_exit && strategy.expiry_date != 0 &&
                              (orders.filled.option != 0 || orders.filled.future != 0 || !orders.live.empty());
-    if (const int expired = orders.ExpiredExposure(keep_expiry ? 0 : strategy.expiry_date, day, pnl_exit);
+    if (const int expired = orders.ExpiredExposure(keep_expiry ? 0 : strategy.expiry_date, strategy.UsesOptionExpiry(),
+                                                   tick.pop_ts_ns, pnl_exit, strategy.clock);
         expired != 0) {
         return Err("expiry " + std::to_string(expired) + " passed with open positions or unresolved IOC orders");
     }
@@ -539,6 +553,9 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     VolMisprice strategy;
     strategy.Reset();
     strategy.InitializeSmile(cfg.smile);
+    strategy.clock.Configure(cfg.market_time);
+    const auto step_ns = static_cast<std::uint64_t>(std::max<std::int64_t>(0, cfg.step_ns));
+    strategy.expiry_order_lead_ns = step_ns + std::min(cfg.delta_ns, std::numeric_limits<std::uint64_t>::max() - step_ns);
     strategy.entry = cfg;
     strategy.edge_in = cfg.edge_in;
     strategy.edge_out = cfg.edge_out;
@@ -549,6 +566,7 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     strategy.hedge_cost_ticks = cfg.hedge_cost_ticks;
     strategy.hedge_multiple = cfg.hedge_multiple;
     strategy.hedge_max_residual_pct = cfg.hedge_max_residual_pct;
+    strategy.hedge_max_residual_delta = cfg.hedge_max_residual_delta;
     strategy.hedge_spread_window_days = cfg.hedge_spread_window_days;
     if (cfg.hedge_spread_mode == "current") {
         strategy.hedge_spread_mode = HedgeSpreadMode::Current;

@@ -29,7 +29,7 @@ std::string_view Evaluate(DynamicsSlice& slice, const SmileSettings& settings, s
         prev.reset();
         return "invalid_smile";
     }
-    const DynamicsSlice::Anchor current{*smile, data.forward, time};
+    const DynamicsSlice::Anchor current{*smile, data.forward, data.expiry, time};
     if (!prev) {
         prev = current;
         return "initial";
@@ -62,10 +62,9 @@ std::string_view Evaluate(DynamicsSlice& slice, const SmileSettings& settings, s
     for (std::size_t j = 0; j < indices.size(); ++j) {
         const auto i = indices[j];
         const double k = std::log(data.strikes[i] / prev->forward);
-        // Evaluate the previous total variance at the current tenor for all forecasts.
-        const auto vol = [&](double z) { return prev->smile.impliedVolatility(z, data.expiry); };
+        const auto vol = [&](double z) { return prev->smile.impliedVolatility(z, prev->expiry); };
         const double base = vol(k);
-        const double slope = prev->smile.firstDerivative(k) / (2 * data.expiry * base);
+        const double slope = prev->smile.firstDerivative(k) / (2 * prev->expiry * base);
         const auto [alpha, beta] = std::pair{state.coefficients[0], state.coefficients[1]};
         const Eigen::Vector3d predictions{vol(k - alpha * r) + beta * r, base, vol(k - r)};
         if (!predictions.allFinite() || !Finite(slope)) {
@@ -130,7 +129,7 @@ std::string_view Evaluate(DynamicsSlice& slice, const SmileSettings& settings, s
     }
     state.coefficients << std::clamp(coeff[0], opt.alpha_min, opt.alpha_max),
         std::clamp(coeff[1], opt.beta_min, opt.beta_max);
-    state.covariance = cov;
+    state.covariance = .5 * (cov + cov.transpose());
     state.observations += indices.size();
     state.trained = Ready(state, opt);
     return "updated";

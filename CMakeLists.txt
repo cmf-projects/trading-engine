@@ -61,6 +61,7 @@ target_compile_options(te_control PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_control PUBLIC cmf_wire Threads::Threads)
 
 add_library(te_config
+  src/config/market_time.cc
   src/config/smile_settings.cc
   src/config/config.cc)
 target_include_directories(te_config PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

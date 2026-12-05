@@ -434,6 +434,54 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
                            Position filled, const ChainQuote& quote) {
     auto& slot = SlotFor(books.slot_id);
     NoteBooks(books);
+    const bool active = filled.option != 0 || filled.future != 0;
+    auto& risk = slot.risk;
+    if (!cfg_.full_diagnostics && !active && !std::isfinite(risk.residual)) {
+        return;
+    }
+    double forward = NAN;
+    const std::string_view future = quote.future ? quote.future->component_id : std::string_view{};
+    if (quote.future && !quote.future->asks.empty() && !quote.future->bids.empty() &&
+        quote.future->fresh(now, strategy.svi_max_quote_age_ns)) {
+        const auto bid = PriceToDouble(quote.future->bids.front().price, quote.future_tick);
+        const auto ask = PriceToDouble(quote.future->asks.front().price, quote.future_tick);
+        if (bid && ask) {
+            forward = (*bid + *ask) / 2;
+        }
+    }
+    const double residual = strategy.hedge_residual;
+    const auto limit = strategy.ResidualLimit(residual - filled.future);
+    double delta_pnl = NAN;
+    if (active && std::isfinite(residual)) {
+        risk.maximum = std::max(risk.maximum, std::abs(residual));
+    }
+    if (std::isfinite(risk.residual) && std::isfinite(residual) && now > risk.time_ns &&
+        now - risk.time_ns <= strategy.svi_max_quote_age_ns && future == risk.future) {
+        const double elapsed = static_cast<double>(now - risk.time_ns) / kNanosecondsPerSecond;
+        risk.seconds += elapsed;
+        risk.absolute += std::abs(risk.residual) * elapsed;
+        risk.squared += risk.residual * risk.residual * elapsed;
+        if (risk.above_limit) {
+            risk.above_seconds += elapsed;
+        }
+        if (Finite(forward, risk.forward) && forward != risk.forward) {
+            delta_pnl = risk.residual * (forward - risk.forward) * cfg_.FuturePointValue();
+            risk.delta_pnl += delta_pnl;
+            const double error = delta_pnl - risk.increment_mean;
+            risk.increment_mean += error / ++risk.increments;
+            risk.increment_m2 += error * (delta_pnl - risk.increment_mean);
+        }
+    }
+    risk.time_ns = now;
+    if (risk.future != future) {
+        risk.future = future;
+    }
+    risk.residual = active ? residual : NAN;
+    risk.forward = forward;
+    risk.above_limit = limit && std::abs(residual) > *limit;
+    if (!cfg_.full_diagnostics) {
+        return;
+    }
     auto& out = slot.risk_log;
     if (!out.is_open()) {
         out.open(LogPath(books.slot_id, &Slot::risk_log));
@@ -443,7 +491,7 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
         out << std::setprecision(17)
             << "time_ns\trequested\tactual\tfallback\tgreeks_us\toption_qty\tfuture_qty\tresidual_"
                "delta\tequity\thedge_cost\thedge_fills\thedge_"
-               "volume\tforward\tstrike\tright\texpiry\ttenor\tmarket_iv\tquote_ns\n";
+               "volume\tforward\tstrike\tright\texpiry\ttenor\tmarket_iv\tquote_ns\tresidual_delta_limit\tdelta_pnl_increment\n";
     }
     double equity = slot.cash;
     for (const auto& [id, pos] : slot.positions) {
@@ -457,25 +505,14 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
         equity += pos.qty * *pos.mark * pos.scale;
     }
     const auto& g = strategy.hedge_greeks;
-    double forward = NAN;
-    std::uint64_t quote_ns = 0;
-    if (strategy.quoted() && quote.future && quote.option && !quote.future->asks.empty() &&
-        !quote.future->bids.empty() && quote.future->fresh(now, strategy.svi_max_quote_age_ns) &&
-        quote.option->fresh(now, strategy.svi_max_quote_age_ns)) {
-        const auto bid = PriceToDouble(quote.future->bids.front().price, quote.future_tick);
-        const auto ask = PriceToDouble(quote.future->asks.front().price, quote.future_tick);
-        if (bid && ask) {
-            forward = (*bid + *ask) / 2;
-            quote_ns = std::max(*quote.option->bid_time_ns, *quote.option->ask_time_ns);
-        }
-    }
-    const double residual = strategy.hedge_residual;
+    const auto quote_ns = strategy.quoted() && quote.option && quote.option->fresh(now, strategy.svi_max_quote_age_ns)
+        ? std::max(*quote.option->bid_time_ns, *quote.option->ask_time_ns) : 0;
     out << now << '\t' << strategy.dynamics.settings().greeks_mode << '\t' << g.mode << '\t' << g.fallback << '\t'
         << g.elapsed_us << '\t' << filled.option << '\t' << filled.future << '\t' << residual << '\t' << equity
         << '\t' << slot.hedge_cost << '\t' << slot.hedge_fills << '\t' << slot.hedge_volume << '\t' << forward
         << '\t' << strategy.strike << '\t' << static_cast<int>(strategy.right) << '\t' << quote.option_expiry
-        << '\t' << (quote.option_expiry ? YearFraction(quote.option_expiry, now) : strategy.expiry)
-        << '\t' << strategy.filter.level << '\t' << quote_ns << '\n';
+        << '\t' << (quote.option_expiry ? strategy.clock.Tenor(quote.option_expiry, now) : strategy.expiry)
+        << '\t' << strategy.filter.level << '\t' << quote_ns << '\t' << limit.value_or(NAN) << '\t' << delta_pnl << '\n';
 }
 
 std::expected<void, std::string> SessionDump::WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass) {
@@ -630,6 +667,16 @@ std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id
             out << "-\n";
         }
     }
+    const auto& risk = slot.risk;
+    out << "residual_delta_seconds " << risk.seconds << "\n"
+        << "residual_delta_mean_abs " << (risk.seconds > 0 ? risk.absolute / risk.seconds : NAN) << "\n"
+        << "residual_delta_rms " << (risk.seconds > 0 ? std::sqrt(risk.squared / risk.seconds) : NAN) << "\n"
+        << "residual_delta_max_abs " << risk.maximum << "\n"
+        << "residual_delta_seconds_above_limit " << risk.above_seconds << "\n"
+        << "residual_delta_pnl " << risk.delta_pnl << "\n"
+        << "residual_delta_pnl_increments " << risk.increments << "\n"
+        << "residual_delta_pnl_increment_variance "
+        << (risk.increments > 1 ? risk.increment_m2 / (risk.increments - 1) : NAN) << "\n";
     out << "fair_vol " << strategy.fair_vol << "\n";
     out << "kalman_level " << strategy.filter.level << "\n";
     out << "smile_restricted_ticks " << strategy.restricted_ticks << "\n";

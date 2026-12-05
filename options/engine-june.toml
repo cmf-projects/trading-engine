@@ -15,6 +15,10 @@ delta_ns = 30000000
 step_ns = 100000000
 impact_lambda = "1e-15"
 
+[market_time]
+# Закрытые даты Eurex внутри исторической поставки марта–апреля 2026 года.
+closed_dates = [20260403, 20260406]
+
 [strategy]
 # Покупка длинной гаммы по ожидаемому денежному PnL. Старый режим входа — "iv_gap".
 entry_mode = "expected_pnl"

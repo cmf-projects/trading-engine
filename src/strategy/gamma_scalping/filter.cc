@@ -4,23 +4,40 @@
 
 namespace te {
 
-bool UpdateVol(VolFilter& filter, double iv_mid, double iv_width) {
-    if (!std::isfinite(iv_mid) || !std::isfinite(iv_width) || iv_width < 0.0 ||
-        !std::isfinite(filter.level) || !std::isfinite(filter.variance) || !(filter.process_var >= 0.0)) {
+bool PredictVol(VolFilter& filter, double variance_increment) {
+    const double predicted = filter.variance + variance_increment;
+    if (!(variance_increment >= 0 && filter.variance >= 0) || !std::isfinite(predicted)) {
         return false;
     }
-    const double predicted = filter.variance + filter.process_var;
-    const double half = iv_width * 0.5;
-    const double meas_var = half * half;
-    const double denom = predicted + meas_var;
-    if (!(denom > 0.0)) {
+    filter.variance = predicted;
+    return true;
+}
+
+bool CorrectVol(VolFilter& filter, double iv_mid, double measurement_variance) {
+    const double denom = filter.variance + measurement_variance;
+    if (!std::isfinite(iv_mid) || !std::isfinite(filter.level) || !std::isfinite(denom) ||
+        !(filter.variance >= 0 && measurement_variance >= 0)) {
+        return false;
+    }
+    if (denom == 0) {
         filter.level = iv_mid;
-        filter.variance = 0.0;
         return true;
     }
-    const double gain = predicted / denom;
-    filter.level += gain * (iv_mid - filter.level);
-    filter.variance = (1.0 - gain) * predicted;
+    filter.level += (filter.variance / denom) * (iv_mid - filter.level);
+    filter.variance *= measurement_variance / denom;
+    return true;
+}
+
+bool UpdateVol(VolFilter& filter, double iv_mid, double iv_width) {
+    if (!(iv_width >= 0)) {
+        return false;
+    }
+    const double half = iv_width * .5;
+    auto updated = filter;
+    if (!PredictVol(updated, filter.process_var) || !CorrectVol(updated, iv_mid, half * half)) {
+        return false;
+    }
+    filter = updated;
     return true;
 }
 

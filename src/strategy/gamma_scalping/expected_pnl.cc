@@ -91,12 +91,13 @@ void WriteRatios(const PnLFactors& factors, double forecast_rv, ExpectedPnLResul
 }  // namespace
 
 std::optional<OptionPnL> PriceLongOption(double forward, double standard_position_gamma, double standard_position_theta,
-                                         double annual_rv, double holding_years, double round_trip_cost) {
-    if (!Pos(forward, holding_years) || !NonNeg(standard_position_gamma, annual_rv, round_trip_cost) ||
+                                         double annual_rv, double holding_years, double round_trip_cost,
+                                         std::optional<double> variance_years) {
+    if (!Pos(forward, holding_years) || !NonNeg(standard_position_gamma, annual_rv, round_trip_cost, variance_years.value_or(holding_years)) ||
         !Finite(standard_position_theta)) {
         return {};
     }
-    const double variance = annual_rv * annual_rv * holding_years;
+    const double variance = annual_rv * annual_rv * variance_years.value_or(holding_years);
     OptionPnL pnl{GammaCoefficient(standard_position_gamma, forward) * variance,
                   -std::abs(standard_position_theta) * holding_years, round_trip_cost};
     return Finite(pnl.net()) ? std::optional{pnl} : std::nullopt;

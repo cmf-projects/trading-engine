@@ -14,15 +14,27 @@
 
 namespace te {
 
+std::optional<double> HedgeBandPolicy::ResidualLimit(double delta) const {
+    auto limit = hedge_max_residual_delta;
+    if (!UsesFixedHedgeBand() && hedge_max_residual_pct) {
+        const double relative = std::abs(delta) * (*hedge_max_residual_pct / 100);
+        limit = limit ? std::min(*limit, relative) : relative;
+    }
+    return limit;
+}
+
 double HedgeBandPolicy::Band(double gamma, double delta, double tick, double cost_ticks) const {
-    if (UsesFixedHedgeBand())
-        return hedge_band;
-    double band = 0.5;
-    if (std::abs(gamma) > 0 && tick > 0 && cost_ticks > 0 && hedge_multiple > 0)
-        band = hedge_multiple * cost_ticks * std::abs(gamma) * tick;
-    if (hedge_max_residual_pct)
-        band = std::min(band, std::abs(delta) * (*hedge_max_residual_pct / 100));
-    return std::max(0.5, band);
+    double band = hedge_band;
+    if (!UsesFixedHedgeBand()) {
+        band = .5;
+        if (std::abs(gamma) > 0 && tick > 0 && cost_ticks > 0 && hedge_multiple > 0) {
+            band = std::max(band, hedge_multiple * cost_ticks * std::abs(gamma) * tick);
+        }
+    }
+    if (const auto limit = ResidualLimit(delta)) {
+        band = std::min(band, std::max(.5, *limit));
+    }
+    return band;
 }
 
 HedgeDecision DecideDeltaHedge(const HedgeBandPolicy& policy, double futures_per_delta, DeltaGamma greeks,
@@ -43,6 +55,28 @@ HedgeDecision DecideDeltaHedge(const HedgeBandPolicy& policy, double futures_per
     return {band, residual, order};
 }
 
+// Reviews are equally spaced in trading time. The option still decays in
+// calendar time during a closure. There is no assumed overnight jump.
+std::vector<double> HedgeReviewTimes(const HedgeForecastMarket& market, double step) {
+    if (!Pos(step, market.holding_seconds)) {
+        return {};
+    }
+    const auto intervals = market.clock
+        ? market.clock->TradingIntervals(market.time_ns, market.holding_seconds)
+        : std::vector<TradingInterval>{{0, market.holding_seconds}};
+    std::vector<double> times;
+    double accumulated = 0;
+    double next = step;
+    for (const auto& interval : intervals) {
+        const double end = accumulated + interval.close - interval.open;
+        for (; next < end; next += step) {
+            times.push_back(interval.open + next - accumulated);
+        }
+        accumulated = end;
+    }
+    return times;
+}
+
 namespace {
 using Clock = std::chrono::steady_clock;
 double Micros(Clock::time_point start) {
@@ -60,6 +94,7 @@ bool NoFutureTrade(const HedgeContract& c, double position, const HedgeBandPolic
         return false;
     HedgeBandPolicy minimum;
     minimum.hedge_band = policy.UsesFixedHedgeBand() ? policy.hedge_band : .5;
+    minimum.hedge_max_residual_delta = policy.hedge_max_residual_delta;
     return DecideDeltaHedge(minimum, 1, {}, position, 0, 0).order == 0 &&
            DecideDeltaHedge(minimum, 1, {limit, 0}, position, 0, 0).order == 0;
 }
@@ -91,26 +126,27 @@ double NormalCdf(double x) {
 }
 
 struct ThresholdReview {
-    double years, inv_stddev, angle;
+    double years, variance, inv_stddev, angle;
     struct QuadraturePoint { double inv_diff, inv_sum, weight; };
     std::array<QuadraturePoint, 8> quadrature;
 };
 
-std::vector<ThresholdReview> ThresholdReviews(double step, const HedgeForecastMarket& m) {
+std::vector<ThresholdReview> ThresholdReviews(std::span<const double> years, double step_variance) {
     // Pairs of nodes and weights for 8-point Gauss–Legendre integration.
     constexpr std::array nodes{-.9602898564975363, -.7966664774136267, -.5255324099163290, -.1834346424956498,
                                 .1834346424956498,  .5255324099163290,  .7966664774136267,  .9602898564975363};
     constexpr std::array weights{.1012285362903763, .2223810344533745, .3137066458778873, .3626837833783620,
                                   .3626837833783620, .3137066458778873, .2223810344533745, .1012285362903763};
     std::vector<ThresholdReview> grid;
-    for (double t = step; t < m.holding_seconds; t += step) {
+    grid.reserve(years.size());
+    for (double year : years) {
         auto& review = grid.emplace_back();
-        review.years = t / kSecondsPerYear;
-        review.inv_stddev = 1 / (m.rv * std::sqrt(review.years));
-        if (t == step)
+        review.years = year;
+        review.variance = step_variance * grid.size();
+        review.inv_stddev = 1 / std::sqrt(review.variance);
+        if (grid.size() == 1)
             continue;
-        // Brownian correlation between adjacent reviews is sqrt((t-step)/t).
-        review.angle = std::atan2(std::sqrt(step), std::sqrt(t - step));
+        review.angle = std::atan2(1., std::sqrt(static_cast<double>(grid.size() - 1)));
         for (std::size_t j = 0; j < nodes.size(); ++j) {
             const double half_theta = .25 * review.angle * (1 + nodes[j]);
             const double sine = std::sin(half_theta);
@@ -143,9 +179,8 @@ void PriceOneLot(const HedgeContract& c, const HedgeForecastMarket& m, double op
     const int right = static_cast<int>(c.right);
     const double iv_variance = c.option.vol * c.option.vol;
     const double intercept = std::log(c.option.strike / m.forward) - .5 * iv_variance * c.option.expiry;
-    const double slope = .5 * iv_variance + .5 * m.rv * m.rv;
     const auto threshold = [&](const ThresholdReview& review) {
-        return right * (intercept + slope * review.years) * review.inv_stddev;
+        return right * (intercept + .5 * (iv_variance * review.years + review.variance)) * review.inv_stddev;
     };
     const bool opened_hedge = opening != 0;
     double previous = threshold(grid.front());
@@ -198,10 +233,10 @@ struct HedgePath {
 DeltaGamma PathGreeks(const HedgeContract& c, Black76 spec, double log_strike, double log_return) {
     if (!c.dynamics)
         return PriceDeltaGamma(c.right, spec);
-    // The training forecast evaluates anchored total variance at the new tenor.
+    // The SVI slice describes the anchor IV. Only the pricing tenor decays.
     const auto& d = *c.dynamics;
     const double k = log_strike - d.alpha * log_return;
-    const double base = d.smile.impliedVolatility(k, spec.expiry);
+    const double base = d.smile.impliedVolatility(k, c.option.expiry);
     if (!Pos(base))
         return {NAN, NAN};
     spec.vol = base + d.beta * log_return;
@@ -209,7 +244,7 @@ DeltaGamma PathGreeks(const HedgeContract& c, Black76 spec, double log_strike, d
         spec.vol = base;
         return PriceDeltaGamma(c.right, spec);
     }
-    const double denom = 2 * spec.expiry * base;
+    const double denom = 2 * c.option.expiry * base;
     const double slope = d.smile.firstDerivative(k) / denom;
     const double curvature = d.smile.secondDerivative(k) / denom - slope * slope / base;
     auto g = PriceGreeks(c.right, spec);
@@ -305,15 +340,14 @@ void FindOrderBoundaries(double left, double right, int before, int after, const
 }
 
 bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, const HedgeBandPolicy& policy,
-                     int step, double opening, double log_strike, HedgeForecast& out) {
-    const double diffusion = market.rv * std::sqrt(step / kSecondsPerYear);
+                     std::span<const double> reviews, double diffusion, double opening, double log_strike,
+                     HedgeForecast& out) {
     const double drift = -.5 * diffusion * diffusion;
     const double width = kCellWidth * diffusion;
     if (!Finite(drift))
         return false;
     const int jump = width > 0 ? kStepRadius : 0;
-    const double reviews = std::ceil(market.holding_seconds / step) - 1;
-    const double cells_per_side = jump == 0 ? 0 : std::ceil(kTailStddev * std::sqrt(reviews) / kCellWidth);
+    const double cells_per_side = jump == 0 ? 0 : std::ceil(kTailStddev * std::sqrt(reviews.size()) / kCellWidth);
     if (cells_per_side >= std::numeric_limits<int>::max() / 2)
         return false;
     const int extent = static_cast<int>(cells_per_side);
@@ -331,16 +365,16 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
     int previous_radius = 0;
     double log_mean = 0;
     bool valid = true;
-    for (double t = step; t < market.holding_seconds; t += step) {
+    std::size_t review_number = 0;
+    for (double years : reviews) {
         log_mean += drift;
-        const bool first = t == step;
-        const double years = t / kSecondsPerYear;
+        const bool first = ++review_number == 1;
         // When d1 barely moves across later cells, interpolate the already
         // evaluated vanilla greeks instead of repricing at every bisection.
         const bool interpolate = !first && !c.dynamics &&
             width <= .02 * c.option.vol * std::sqrt(c.option.expiry - years);
         const int radius = jump == 0 ? 0 :
-            static_cast<int>(std::ceil(kTailStddev * std::sqrt(t / step) / kCellWidth));
+            static_cast<int>(std::ceil(kTailStddev * std::sqrt(review_number) / kCellWidth));
         const auto greeks_at = [&](double grid_point) {
             const double log_return = log_mean + grid_point * width;
             const auto greeks = ReviewGreeks(c, log_strike,
@@ -461,11 +495,21 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
     if (mc && cfg.paths < 1)
         return result;
 
+    if (!std::ranges::any_of(contracts, [&](const HedgeContract& c) {
+            return Pos(c.option.expiry) && m.holding_seconds <= c.option.expiry * kSecondsPerYear;
+        })) {
+        return result;
+    }
     const double step = cfg.time_step_seconds;
-    const double dt = step / kSecondsPerYear;
-    const double diffusion = m.rv * std::sqrt(dt);
-    const double reviews = std::ceil(m.holding_seconds / step) - 1;
-    const double last_years = reviews * step / kSecondsPerYear;
+    const double annual_seconds = m.clock ? m.clock->AnnualTradingSeconds() : kSecondsPerYear;
+    const double diffusion = m.rv * std::sqrt(step / annual_seconds);
+    if (!Finite(diffusion * diffusion))
+        return result;
+    auto years = HedgeReviewTimes(m, step);
+    for (double& time : years) {
+        time /= kSecondsPerYear;
+    }
+    const double last_years = years.empty() ? 0 : years.back();
     std::vector<ThresholdReview> threshold_grid;
     std::vector<Simulation> sims(analytical ? 0 : contracts.size());
     std::vector<size_t> active;
@@ -484,22 +528,22 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
         const double log_strike = std::log(c.option.strike / m.forward);
         auto& out = result[i].emplace();
         out.initial = std::abs(open.order) * m.cost_per_contract;
-        if (m.holding_seconds <= cfg.time_step_seconds || NoFutureTrade(c, opening, policy)) {
+        if (years.empty() || NoFutureTrade(c, opening, policy)) {
             out.closing = std::abs(opening) * m.cost_per_contract;
             out.few_expected_rebalances = true;
             if (mc) {
                 out.stddev = 0;
                 out.p50 = out.p90 = out.p95 = out.total();
             }
-        } else if (analytical && diffusion > 0 && Finite(1 / diffusion, log_strike, m.rv * m.rv * last_years,
+        } else if (analytical && diffusion > 0 && Finite(1 / diffusion, log_strike, diffusion * diffusion * years.size(),
                                                   c.option.vol * c.option.vol * c.option.expiry) &&
                    (opening == 0 || opening == -std::copysign(1., c.futures_per_delta) * static_cast<int>(c.right)) &&
                    HasOneLotThreshold(c, m, policy, last_years)) {
             if (threshold_grid.empty())
-                threshold_grid = ThresholdReviews(step, m);
+                threshold_grid = ThresholdReviews(years, diffusion * diffusion);
             PriceOneLot(c, m, opening, threshold_grid, out);
         } else if (analytical) {
-            if (!PriceAnalytical(c, m, policy, cfg.time_step_seconds, opening, log_strike, out)) {
+            if (!PriceAnalytical(c, m, policy, years, diffusion, opening, log_strike, out)) {
                 result[i].reset();
                 continue;
             }
@@ -519,7 +563,7 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
     // independently once both random cost components meet the tolerance.
     constexpr int kMinPairs = 32, kMaxPairs = 256;
     constexpr double kPairReviewBudget = kMaxPairs * 144;
-    const int pairs = std::clamp(static_cast<int>(kPairReviewBudget / reviews), kMinPairs, kMaxPairs);
+    const int pairs = std::clamp(static_cast<int>(kPairReviewBudget / years.size()), kMinPairs, kMaxPairs);
     const int batches = m.rv == 0 ? 1 : mc ? cfg.paths : pairs;
     const int paths_per_batch = !mc && m.rv > 0 ? 2 : 1;
     const double drift = -.5 * diffusion * diffusion;
@@ -532,13 +576,13 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
             path.clear();
         double log_return = 0, opposite = 0;
         // At liquidation only the outstanding futures position is closed.
-        for (double t = step; t < m.holding_seconds; t += step) {
+        for (double tenor : years) {
             const double shock = diffusion * normal(rng);
             log_return += drift + shock;
-            scenarios[0].push_back({m.forward * std::exp(log_return), log_return, t / kSecondsPerYear});
+            scenarios[0].push_back({m.forward * std::exp(log_return), log_return, tenor});
             if (paths_per_batch == 2) {
                 opposite += drift - shock;
-                scenarios[1].push_back({m.forward * std::exp(opposite), opposite, t / kSecondsPerYear});
+                scenarios[1].push_back({m.forward * std::exp(opposite), opposite, tenor});
             }
         }
         const double shared_us = Micros(start) / active.size();

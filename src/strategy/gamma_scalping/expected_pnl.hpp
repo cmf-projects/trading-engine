@@ -105,7 +105,8 @@ struct OptionPnL {
 
 // Position gamma and annual theta include quantity and the monetary multiplier.
 [[nodiscard]] std::optional<OptionPnL> PriceLongOption(double forward, double standard_position_gamma,
-    double standard_position_theta, double annual_rv, double holding_years, double round_trip_cost);
+    double standard_position_theta, double annual_rv, double holding_years, double round_trip_cost,
+    std::optional<double> variance_years = {});
 
 struct OptionExitPnL {
     double gamma_pnl, theta_cost;
