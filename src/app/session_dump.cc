@@ -275,7 +275,7 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
                "\thedge_cost_method\texpected_hedge_count\texpected_hedge_volume\tinitial_hedge_cost"
                "\texpected_rebalance_cost\texpected_closing_hedge_cost\texpected_hedge_cost"
                "\texpected_pnl_before_hedge\thedge_cost_stddev\thedge_cost_p50\thedge_cost_p90"
-               "\thedge_cost_p95\thedge_cost_us\tfew_expected_rebalances\thedge_cost_per_contract\n";
+               "\thedge_cost_p95\thedge_cost_us\tfew_expected_rebalances\thedge_cost_per_contract\tholding_ns\n";
     }
     for (const auto& q : rows) {
         const auto& id = q.book->component_id;
@@ -306,7 +306,12 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
             << '\t' << (h ? h->total() : NAN) << '\t' << (d ? d->pnl.net() : NAN)
             << '\t' << (h ? h->stddev : NAN) << '\t' << (h ? h->p50 : NAN)
             << '\t' << (h ? h->p90 : NAN) << '\t' << (h ? h->p95 : NAN) << '\t' << (h ? h->elapsed_us : NAN)
-            << '\t' << (h && h->few_expected_rebalances) << '\t' << (d ? d->hedge_cost_per_contract : NAN) << '\n';
+            << '\t' << (h && h->few_expected_rebalances) << '\t' << (d ? d->hedge_cost_per_contract : NAN)
+            << '\t';
+        if (d && d->holding_ns) {
+            out << *d->holding_ns;
+        }
+        out << '\n';
     }
 }
 void SessionDump::NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy) {

@@ -279,6 +279,7 @@ void PlaceLeg(Chain& chain, const Leg& leg) {
         if (expiry.future == nullptr) {
             expiry.future = leg.book;
             expiry.future_tick = leg.tick;
+            expiry.future_expiry = leg.expiry;
         }
         return;
     }
@@ -368,6 +369,7 @@ Chain BuildChain(std::span<const Leg> legs, bool by_option_expiry) {
                     nearest = days;
                     node.future = leg.book;
                     node.future_tick = leg.tick;
+                    node.future_expiry = leg.expiry;
                 }
             }
         }

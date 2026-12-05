@@ -1458,6 +1458,8 @@ void TestEntryAndExitAroundLastTrade() {
         times.timezone = "Europe/Berlin";
         times.option_expiry_minute = 960;
         times.option_last_trade_minute = 900;
+        times.future_expiry_minute = 960;
+        times.future_last_trade_minute = 901;
         strategy.clock.Configure(times);
         strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
         strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
@@ -1502,6 +1504,79 @@ void TestEntryAndExitAroundLastTrade() {
         for (const auto time : {cutoff, cutoff + 1}) {
             CHECK(tick(time, held).option == 1 && strategy.exit_decision->reason == "option_session_ended");
         }
+    }
+
+    constexpr std::int64_t step = 100 * ms;
+    for (const auto& [future_date, future_minute] : {std::pair{date, 900}, {date, 901}, {20260616, 900}}) {
+        auto strategy = MakeStrategy();
+        te::MarketTimeSettings times;
+        times.timezone = "Europe/Berlin";
+        times.option_expiry_minute = 960;
+        times.option_last_trade_minute = 900;
+        times.future_expiry_minute = 960;
+        times.future_last_trade_minute = future_minute;
+        strategy.clock.Configure(times);
+        strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+        strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+        strategy.entry.holding_seconds = 3600;
+        strategy.fair_vol = .4;
+        strategy.ioc_timing = te::IocTiming::ForFeed(step, 30 * ms);
+        const auto cutoff = strategy.clock.LastTrade(date);
+        const bool shared_cutoff = future_date == date && future_minute == 900;
+        const auto close_at = cutoff - (shared_cutoff ? 3 : 2) * step;
+        const auto entry_at = cutoff - 4 * step;
+        auto future = MakeBook(100, 100);
+        const double premium = te::PriceGreeks(te::OptionRight::Call,
+            {100, 100, .2, strategy.clock.Tenor(date, entry_at), 1}).price;
+        auto call = MakeBook(premium, premium);
+        future.component_id = future_date == date ? "FCEU_20260615" : "FCEU_20260616";
+        call.component_id = "EUCO_20260615_C_100";
+        const te::Leg legs[] = {
+            {&future, kTick, te::LegKind::Future, future_date},
+            {&call, kTick, te::LegKind::Call, date, 100},
+        };
+        const auto chain = te::BuildChain(legs, true);
+        const auto tick = [&](std::uint64_t time, te::Position filled) {
+            future.bid_time_ns = future.ask_time_ns = call.bid_time_ns = call.ask_time_ns = time;
+            strategy.expiry = strategy.clock.Tenor(date, time);
+            return strategy.OnTick({chain, time}, filled);
+        };
+
+        const auto first_fill = cutoff - 8'500 * ms;
+        CHECK(tick(first_fill - step, {}).option == 1);
+        CHECK(strategy.entry_decisions.contains(&call));
+        if (strategy.entry_decisions.contains(&call)) {
+            CHECK(strategy.entry_decisions.at(&call).holding_ns == close_at - first_fill);
+        }
+        CHECK(tick(entry_at, {}).option == (shared_cutoff ? 0 : 1));
+        te::Position filled{.option = 1, .future = -1, .first_long_fill_ns = first_fill};
+        CHECK(tick(close_at - step, filled).option == 1);
+        CHECK(!strategy.clock.CanTrade(future_date, false, strategy.clock.LastTrade(future_date, false) - step, step));
+        const auto execute = [&](std::uint64_t decision, bool option) {
+            const auto target = tick(decision, filled);
+            std::vector<te::TouchOrder> orders;
+            te::OrdersForTarget(target, filled, target.quote.option, target.quote.future, orders);
+            CHECK(orders.size() == 1);
+            if (orders.size() != 1) return;
+            const auto& order = orders.front();
+            const auto leg = te::DescribeEncoded(order.component_id, kTick);
+            CHECK(leg && leg->kind == (option ? te::LegKind::Call : te::LegKind::Future));
+            if (!leg) return;
+            const bool can_trade = strategy.clock.CanTrade(leg->expiry, option, decision, step);
+            CHECK(can_trade);
+            if (!can_trade) return;
+            CHECK(decision + step < strategy.clock.LastTrade(leg->expiry, option));
+            CHECK(order.side == (option ? transport::BusSide::Sell : transport::BusSide::Buy));
+            te::LiveOrder live{.option = option, .sign = option ? -1 : 1, .leaves = order.qty};
+            transport::BusTrade trade;
+            trade.exec_type = transport::BusExecType::Fill;
+            trade.qty = order.qty;
+            CHECK(te::ApplyOwnTrade(trade, live, filled, decision + step) == te::TradeApplication::Applied);
+        };
+        execute(close_at, true);
+        CHECK(filled.option == 0 && filled.future == -1);
+        execute(close_at + step, false);
+        CHECK(filled.option == 0 && filled.future == 0);
     }
 }
 

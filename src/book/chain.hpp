@@ -55,6 +55,7 @@ struct ExpiryNode {
     const Book* future = nullptr;
     double future_tick = 0;
     std::vector<StrikeNode> strikes;
+    int future_expiry = 0;
 };
 
 struct Chain {
