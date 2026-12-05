@@ -279,7 +279,7 @@ struct SviNodes {
 const VolMisprice::QuoteVolFilter* FilteredQuote(VolMisprice::QuoteVolFilter& sample, OptionRight side,
         double strike, const Book& book, const Touch& touch, double forward, double t,
         const VolMisprice& strategy, std::uint64_t now) {
-    if (sample.last_prediction_ns && now < *sample.last_prediction_ns) {
+    if (!Pos(t) || (sample.last_prediction_ns && now < *sample.last_prediction_ns)) {
         return nullptr;
     }
     // The initial level prior has one minute of process uncertainty.

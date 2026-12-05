@@ -1440,6 +1440,36 @@ void TestHoldVsCloseExpiryDeadline() {
           strategy.exit_decision->reason == "option_session_ended");
 }
 
+void TestExpiredQuoteDoesNotReuseIv() {
+    constexpr int date = 20260615;
+    constexpr auto minute = 60 * te::kNanosecondsPerSecond;
+    auto strategy = MakeStrategy();
+    strategy.fair_vol = .40;
+    te::MarketTimeSettings times;
+    times.option_expiry_minute = 960;
+    times.future_expiry_minute = 960;
+    strategy.clock.Configure(times);
+    const auto cutoff = strategy.clock.Expiry(date);
+    const auto before = cutoff - minute;
+    auto future = MakeBook(100, 100);
+    future.bid_time_ns = future.ask_time_ns = before;
+    const double tenor = strategy.clock.Tenor(date, before);
+    const double premium = te::PriceGreeks(te::OptionRight::Call, {100, 100, .20, tenor, 1}).price;
+    auto call = MakeBook(premium, premium);
+    call.bid_time_ns = call.ask_time_ns = before;
+    const auto chain = MakeChain(future, call);
+    strategy.expiry = tenor;
+    CHECK(strategy.OnTick({chain, before}, {}).option == 1);
+    const auto greeks = strategy.GammaQuotes({chain, before});
+    CHECK(greeks.size() == 1 && greeks[0].greeks.value && greeks[0].greeks.gamma() > 0);
+
+    strategy.expiry = 0;
+    const te::Position held{.option = 1};
+    future.bid_time_ns = future.ask_time_ns = cutoff;
+    CHECK(strategy.OnTick({chain, cutoff}, held).option == 1);
+    CHECK(!strategy.quoted() && strategy.GammaQuotes({chain, cutoff}).empty());
+}
+
 void TestInitialHedgeAgainstOrder() {
     for (auto right : {te::OptionRight::Call, te::OptionRight::Put}) {
         const bool call = right == te::OptionRight::Call;
@@ -2514,6 +2544,7 @@ int main() {
     TestHoldVsCloseHedgeCosts();
     TestHoldVsCloseFillClock();
     TestHoldVsCloseExpiryDeadline();
+    TestExpiredQuoteDoesNotReuseIv();
     TestInitialHedgeAgainstOrder();
     TestForecastRebalanceAgainstOrder();
     TestHedgePointValues();
