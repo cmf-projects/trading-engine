@@ -427,6 +427,10 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         !strategy.clock.CanTrade(orders.option_expiry, true, tick.pop_ts_ns)) {
         return Err("last trading time passed with an open option position");
     }
+    if (pnl_exit && orders.filled.future != 0 && orders.future_expiry > 0 &&
+        !strategy.clock.CanTrade(orders.future_expiry, false, tick.pop_ts_ns)) {
+        return Err("last trading time passed with an open futures hedge");
+    }
     const bool keep_expiry = pnl_exit && strategy.expiry_date != 0 &&
                              (orders.filled.option != 0 || orders.filled.future != 0 || !orders.live.empty());
     if (const int expired = orders.ExpiredExposure(keep_expiry ? 0 : strategy.expiry_date, strategy.UsesOptionExpiry(),
@@ -505,10 +509,11 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
             for (const SlotBooks& slot : result.books.slots()) {
                 dump.NoteBooks(slot);
             }
-            const auto cutoff = strategy.clock.LastTrade(orders.option_expiry);
-            if (strategy.entry.exit_mode == ExitMode::HoldVsClose && cutoff &&
-                tick.pop_ts_ns >= strategy.ioc_timing.CloseDeadline(cutoff) &&
-                (orders.filled.option != 0 || SummarizePendingOrders(orders.filled, orders.live).option)) {
+            const auto pending = SummarizePendingOrders(orders.filled, orders.live);
+            const int future_expiry = orders.filled.future != 0 || pending.future ? orders.future_expiry : 0;
+            if (strategy.entry.exit_mode == ExitMode::HoldVsClose && orders.option_expiry &&
+                tick.pop_ts_ns >= strategy.CloseDeadline(orders.option_expiry, future_expiry) &&
+                (orders.filled.option != 0 || pending.option)) {
                 return Err("feed ended during final trading window with an open option or unresolved option IOC");
             }
             return {};

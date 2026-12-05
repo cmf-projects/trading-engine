@@ -1,6 +1,7 @@
 """Compare entry forecasts, historical review grids and actual venue fills for a one-lot market-IV replay."""
 
 import argparse
+from bisect import bisect_left
 import csv
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,8 @@ from zoneinfo import ZoneInfo
 
 
 NS = 10**9
+DEFAULT_STEP_NS = 100_000_000
+DEFAULT_IOC_DELAY_NS = 30_000_000
 SECONDS_PER_YEAR = 365 * 86400
 COMPONENTS = ("initial", "rebalance", "closing")
 FORECAST_COSTS = ("initial_hedge_cost", "expected_rebalance_cost", "expected_closing_hedge_cost")
@@ -26,7 +29,7 @@ def rows(path, skip=0):
 
 
 def decision_time(fill):
-    return int(fill.get("decision_time_ns") or fill["time_ns"])
+    return int(fill.get("decision_time_ns") or 0) or int(fill["time_ns"])
 
 
 def expiry_timestamp(row, clock=None):
@@ -105,7 +108,7 @@ def number(row, field):
     return float(row.get(field) or "nan")
 
 
-def original_window(episode, expiry_ns, holding_ns, tick_ns):
+def original_window(episode, expiry_ns, holding_ns, step_ns, delay_ns=0, exit_events=()):
     if episode["exit"] is None:
         return "open_option"
     if not episode["future_flat"]:
@@ -116,12 +119,43 @@ def original_window(episode, expiry_ns, holding_ns, tick_ns):
     if holding_ns is None:
         return "missing_entry_horizon"
     deadline = int(episode["entry"]["time_ns"]) + holding_ns
-    close_decision = decision_time(episode["exit"])
+    close_decision = int(episode["exit"].get("decision_time_ns") or 0)
+    if not close_decision:
+        return "unknown_timing"
     if close_decision < deadline:
         return "early_exit"
-    if close_decision > deadline + tick_ns or end > close_decision + tick_ns:
+    if step_ns > 0:
+        match_delay = max(1, (delay_ns + step_ns - 1) // step_ns) * step_ns
+        if close_decision > deadline + step_ns or end > close_decision + match_delay:
+            return "late_exit"
+        return "comparable"
+    if step_ns != -1 or end < close_decision + delay_ns:
+        return "unknown_timing"
+    # The venue executes an IOC on the first event at or after its latency.
+    # Exit diagnostics record the event clock while the option is held.
+    if close_decision > deadline:
+        decision_index = bisect_left(exit_events, close_decision)
+        if decision_index and exit_events[decision_index - 1] >= deadline:
+            return "late_exit"
+        if (not decision_index or decision_index == len(exit_events)
+                or exit_events[decision_index] != close_decision):
+            return "unknown_timing"
+    eligible = bisect_left(exit_events, close_decision + delay_ns)
+    if eligible < len(exit_events) and exit_events[eligible] < end:
         return "late_exit"
     return "comparable"
+
+
+def entry_holding_ns(snapshot, strategy):
+    exact = snapshot.get("holding_ns")
+    if exact:
+        return int(exact)
+    seconds = number(snapshot, "holding_seconds")
+    if isfinite(seconds):
+        # Legacy snapshots represented an integer venue duration as decimal seconds.
+        return round(seconds * NS)
+    seconds = number(strategy, "holding_seconds")
+    return ceil(seconds * NS) if isfinite(seconds) else None
 
 
 def compare_original(entries):
@@ -157,7 +191,7 @@ def replay(slot, binary, band):
     future_value = dump.get("future_multiplier", 1.) * dump.get("future_fx_to_pnl", 1.)
     sample = list(episodes(rows(slot / f'trades_{strategy["mode"]}.tsv', 3),
                            future_value, dump.get("futures_fee_per_contract", 0.), market_time))
-    wanted = {(x["entry"]["decision_time_ns"], x["entry"]["instrument"]) for x in sample}
+    wanted = {(str(decision_time(x["entry"])), x["entry"]["instrument"]) for x in sample}
     clocks = {clock for clock, _ in wanted}
     snapshots = {}
     legacy_rates = {}
@@ -185,16 +219,22 @@ def replay(slot, binary, band):
     windows = Counter()
     original = defaultdict(list)
     exclusions = Counter()
-    tick_ns = config.get("step_ns", 0)
+    step_ns = config.get("step_ns", DEFAULT_STEP_NS)
+    delay_ns = config.get("delta_ns", DEFAULT_IOC_DELAY_NS)
+    exit_events = defaultdict(list)
+    exit_path = slot / "gamma_exit.tsv"
+    if sample and step_ns == -1 and exit_path.exists():
+        for row in rows(exit_path):
+            if row.get("first_fill_ns"):
+                exit_events[(int(row["first_fill_ns"]), row["instrument"])].append(int(row["time_ns"]))
     for index, episode in enumerate(sample, 1):
         entry = episode["entry"]
-        clock = entry["decision_time_ns"]
+        clock = str(decision_time(entry))
         snapshot = snapshots.get((clock, entry["instrument"]))
         expiry_ns = episode["expiry"] or expiry_timestamp(snapshot or {}, market_time)
-        holding = number(snapshot or {}, "holding_seconds")
-        if not isfinite(holding):
-            holding = number(strategy, "holding_seconds")
-        window = original_window(episode, expiry_ns, ceil(holding * NS) if isfinite(holding) else None, tick_ns)
+        events = exit_events.get((int(entry["time_ns"]), entry["instrument"]), ())
+        window = original_window(episode, expiry_ns, entry_holding_ns(snapshot or {}, strategy),
+                                 step_ns, delay_ns, events)
         windows[window] += 1
         start = int(entry["time_ns"])
         if window == "comparable" and snapshot and isfinite(episode["actual"]):
@@ -251,7 +291,7 @@ def replay(slot, binary, band):
 
     print("entry_windows " + " ".join(f"{name}={windows[name]}" for name in
           ("comparable", "early_exit", "late_exit", "after_expiry", "open_option", "open_future",
-           "missing_entry_horizon")))
+           "missing_entry_horizon", "unknown_timing")))
     compare_original(original)
 
     estimates = defaultdict(list)

@@ -13,6 +13,15 @@
 namespace te {
 namespace {
 
+std::uint64_t HoldingNanoseconds(double seconds) {
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    const double ns = std::ceil(seconds * kNanosecondsPerSecond);
+    if (!(ns > 0)) {
+        return 0;
+    }
+    return ns >= static_cast<double>(max) ? max : static_cast<std::uint64_t>(ns);
+}
+
 struct Touch {
     double bid = 0;
     double ask = 0;
@@ -421,6 +430,19 @@ std::vector<GammaQuote> VolMisprice::GammaQuotes(const Market& market) {
     return rows;
 }
 
+std::uint64_t VolMisprice::CloseDeadline(int option_expiry, int future_expiry) const {
+    const auto option_cutoff = option_expiry ? clock.LastTrade(option_expiry) : 0;
+    const auto option_deadline = option_cutoff ? ioc_timing.CloseDeadline(option_cutoff)
+                                               : std::numeric_limits<std::uint64_t>::max();
+    const auto future_cutoff = future_expiry ? clock.LastTrade(future_expiry, false) : 0;
+    if (!future_cutoff) {
+        return option_deadline;
+    }
+    // The first tick that reports the option fill can also send the futures close.
+    const auto future_deadline = ioc_timing.CloseDeadline(future_cutoff);
+    return std::min(option_deadline, future_deadline - std::min(future_deadline, ioc_timing.match_delay_ns));
+}
+
 std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
     const ExpiryNode& node, std::uint64_t now, const HedgeForecastMarket& inputs,
     const RawSviSmile* smile, bool restricted, bool full_diagnostics) {
@@ -432,18 +454,19 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
         !clock.CanTrade(node.expiry, true, now, ioc_timing.match_delay_ns)) {
         return {};
     }
-    if (const auto cutoff = clock.LastTrade(node.expiry)) {
-        const auto deadline = ioc_timing.CloseDeadline(cutoff);
-        if (now >= deadline || ioc_timing.match_delay_ns >= deadline - now) {
-            return {};
-        }
-        const double available = (deadline - now - ioc_timing.match_delay_ns) / 1e9;
-        if (entry.exit_mode == ExitMode::HoldVsClose) {
-            market.holding_seconds = std::min(market.holding_seconds, available);
-        } else if (market.holding_seconds > available) {
-            return {};
-        }
+    const bool manages_exit = entry.exit_mode == ExitMode::HoldVsClose;
+    // An entry can accumulate a futures hedge at later reviews even if its initial hedge is zero.
+    const auto deadline = CloseDeadline(node.expiry, manages_exit ? node.future_expiry : 0);
+    if (now >= deadline || ioc_timing.match_delay_ns >= deadline - now) {
+        return {};
     }
+    const auto available_ns = deadline - now - ioc_timing.match_delay_ns;
+    const auto requested_ns = HoldingNanoseconds(market.holding_seconds);
+    if (!manages_exit && requested_ns > available_ns) {
+        return {};
+    }
+    const auto holding_ns = std::min(requested_ns, available_ns);
+    market.holding_seconds = double(holding_ns) / kNanosecondsPerSecond;
     const double years = market.holding_seconds / kSecondsPerYear;
     if (years > expiry) {
         return {};
@@ -497,7 +520,7 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
             }
             auto& decision = entry_decisions.emplace(
                 book, EntryDecision{*pnl, *rv, "outscored", {}, NAN, market.cost_per_contract,
-                                    market.holding_seconds}).first->second;
+                                    market.holding_seconds, holding_ns}).first->second;
             const double futures_per_delta = entry.FuturesPerDelta(id, size);
             if (const auto limit = hedge_max_residual_delta) {
                 const auto initial = DecideDeltaHedge(*this, futures_per_delta, {greeks.delta(), greeks.gamma()},
@@ -563,12 +586,10 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     const auto* node = ActiveExpiry(market.chain, expiry_date);
     const int date = node ? node->expiry : expiry_date;
     const int maturity = quote.option_expiry ? quote.option_expiry : date;
-    const auto last_trade_ns = clock.LastTrade(maturity);
-    const long double horizon_end = *first_fill + std::ceil(entry.holding_seconds * kNanosecondsPerSecond);
-    const long double latest_order = last_trade_ns
-        ? ioc_timing.CloseDeadline(last_trade_ns)
-        : std::numeric_limits<std::uint64_t>::max();
-    decision.deadline_ns = static_cast<std::uint64_t>(std::min(horizon_end, latest_order));
+    const int future_maturity = node && (filled.future != 0 || market.future_order_pending) ? node->future_expiry : 0;
+    const auto holding_ns = HoldingNanoseconds(entry.holding_seconds);
+    const auto horizon_end = *first_fill + std::min(holding_ns, std::numeric_limits<std::uint64_t>::max() - *first_fill);
+    decision.deadline_ns = std::min(horizon_end, CloseDeadline(maturity, future_maturity));
     const bool due = market.time_ns >= *decision.deadline_ns;
     decision.remaining_seconds = due ? 0 : (*decision.deadline_ns - market.time_ns) / 1e9;
     if (market.option_order_pending) {
@@ -709,7 +730,9 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         // protect the option quantity that remains.
         const bool awaiting_first_close_fill = pnl_exit && position.option > 0 &&
             !position.option_partially_closed && (target.option == 0 || market.option_sell_pending);
-        if (!market.future_order_pending && !awaiting_first_close_fill) {
+        const bool too_late_to_start_hedging = pnl_exit && position.option > 0 && position.future == 0 &&
+            market.time_ns >= CloseDeadline(quote.option_expiry ? quote.option_expiry : node->expiry, node->future_expiry);
+        if (!market.future_order_pending && !awaiting_first_close_fill && !too_late_to_start_hedging) {
             target.future = position.future + decision.order;
         }
     };

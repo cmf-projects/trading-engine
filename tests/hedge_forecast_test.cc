@@ -100,6 +100,63 @@ void AnalyticalFindsInteriorNoTradeInterval() {
     CHECK(result && result->initial == 0 && std::abs(result->volume - (1 - no_trade)) < 1e-5);
 }
 
+void EffectiveGreeksFindInteriorNoTradeInterval() {
+    const te::Black76 option{100, 265.85353826426433, 1, 1, 1};
+    const auto greeks = te::PriceDeltaGamma(te::OptionRight::Put, option);
+    te::HedgeContract put{option, te::OptionRight::Put, 1, greeks.delta, greeks.gamma, {}};
+    const te::HedgeForecastMarket market{100, .30, 86401, 1, 1, 1};
+    const te::HedgeCostSettings settings{true, te::HedgeCostMethod::Analytical, 1, 86400, 42};
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = 0;
+    policy.hedge_multiple = 192.1942678;
+    const auto forecast = [&] { return te::ForecastHedges(std::span(&put, 1), market, policy, settings).front(); };
+    const auto vanilla = forecast();
+    put.dynamics = te::FrozenSmileDynamics{{1, 0, 0, 0, .2}, 0, 0};
+    const auto flat = forecast();
+    CHECK(vanilla && flat && std::abs(vanilla->volume - flat->volume) < 1e-8);
+    CHECK(flat && std::abs(flat->volume - .991612) < 1e-6);
+
+    // A nonzero response to the forward still leaves a narrow no-trade interval.
+    put.dynamics->beta = .001;
+    auto initial = te::PriceGreeks(put.right, option);
+    CHECK(te::ApplySmileDynamics(initial, option.forward, 0, 0, 0, put.dynamics->beta));
+    put.delta = initial.delta_effective;
+    put.gamma = initial.gamma_effective;
+    policy.hedge_multiple = 191.7195957;
+    const auto moving = forecast();
+    double no_trade = 0;
+    constexpr int samples = 200'000;
+    const double years = 86400 / te::kSecondsPerYear;
+    const double sigma = market.rv * std::sqrt(years);
+    for (int i = 0; i < samples; ++i) {
+        const double a = -1 + 2. * i / samples;
+        const double b = -1 + 2. * (i + 1) / samples;
+        const double log_return = -.5 * sigma * sigma + .5 * (a + b) * sigma;
+        auto spec = option;
+        spec.expiry -= years;
+        spec.forward *= std::exp(log_return);
+        spec.vol += put.dynamics->beta * log_return;
+        auto g = te::PriceGreeks(put.right, spec);
+        if (te::ApplySmileDynamics(g, spec.forward, 0, 0, 0, put.dynamics->beta) &&
+            te::DecideDeltaHedge(policy, 1, {g.delta_effective, g.gamma_effective}, 0, 1, 1).order == 0) {
+            no_trade += .5 * (std::erf(b / std::sqrt(2.)) - std::erf(a / std::sqrt(2.)));
+        }
+    }
+    CHECK(no_trade > .005 && moving && std::abs(moving->volume - (1 - no_trade)) < 1e-5);
+}
+
+void FixedBandPreservesTransitionMass() {
+    auto atm = Contract(600);
+    atm.option.expiry = 660 / te::kSecondsPerYear;
+    const auto greeks = te::PriceDeltaGamma(atm.right, atm.option);
+    atm.delta = greeks.delta;
+    atm.gamma = greeks.gamma;
+    const te::HedgeForecastMarket market{100, .30, 601, 1, 1, 1};
+    const te::HedgeCostSettings settings{true, te::HedgeCostMethod::Analytical, 1, 10, 42};
+    const auto result = Forecast(atm, market, .55, settings);
+    CHECK(std::abs(result.volume - 1722.647) < .001);
+}
+
 void CostsOnlySkipsZeroTariffTurnover() {
     auto contract = Contract(100);
     te::HedgeForecastMarket market{100, .40, 3600, .01, 1, 0};
@@ -629,6 +686,8 @@ int main() {
     Edges();
     AnalyticalSplitsCellsAtHedgeBoundary();
     AnalyticalFindsInteriorNoTradeInterval();
+    EffectiveGreeksFindInteriorNoTradeInterval();
+    FixedBandPreservesTransitionMass();
     CostsOnlySkipsZeroTariffTurnover();
     AnalyticalIsIndependentOfSampling();
     DecisionAndLimits();

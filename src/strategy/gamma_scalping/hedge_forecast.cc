@@ -312,7 +312,7 @@ template <typename SampleAt, typename ConstantOrder>
 void FindOrderBoundaries(double left, double right, DeltaGamma left_greeks, DeltaGamma right_greeks,
                          int before, int after, const SampleAt& sample_at, const ConstantOrder& constant,
                          std::vector<OrderBoundary>& boundaries, int depth) {
-    if (before == after && constant(left, right, left_greeks, right_greeks, before, depth))
+    if (before == after && constant(left, right, left_greeks, right_greeks, before))
         return;
     const double middle = std::midpoint(left, right);
     if (depth == 0) {
@@ -344,6 +344,101 @@ bool ConstantVanillaOrder(double position, double scale, DeltaGamma a, DeltaGamm
     const double max_band = policy.Band(std::abs(scale) * max_gamma,
                                        std::max(std::abs(delta_a), std::abs(delta_b)), market.tick, market.cost_ticks);
     return min_residual > max_band;
+}
+
+struct Range {
+    double low, high;
+};
+
+Range Between(double a, double b) { return {std::min(a, b), std::max(a, b)}; }
+Range operator+(Range a, Range b) { return {a.low + b.low, a.high + b.high}; }
+Range operator+(Range a, double b) { return a + Range{b, b}; }
+Range operator-(Range a, Range b) { return {a.low - b.high, a.high - b.low}; }
+Range operator*(Range a, double b) { return Between(a.low * b, a.high * b); }
+Range operator*(Range a, Range b) {
+    const auto [low, high] = std::minmax({a.low * b.low, a.low * b.high, a.high * b.low, a.high * b.high});
+    return {low, high};
+}
+Range operator/(Range a, Range positive) { return a * Range{1 / positive.high, 1 / positive.low}; }
+Range Abs(Range a) {
+    const double largest = std::max(std::abs(a.low), std::abs(a.high));
+    return {a.low <= 0 && a.high >= 0 ? 0. : std::min(std::abs(a.low), std::abs(a.high)), largest};
+}
+
+struct GreekBounds {
+    Range delta, gamma;
+};
+
+// Enclose the effective greeks over a whole log-forward interval. SVI slope
+// is monotone, and its curvature extremum lies at the smile centre.
+std::optional<GreekBounds> BoundEffectiveGreeks(const HedgeContract& c, double forward, double log_strike,
+                                               double remaining, double discount, Range log_return) {
+    const auto& d = *c.dynamics;
+    const auto& smile = d.smile;
+    const Range k = log_return * -d.alpha + log_strike;
+    const auto distance = Abs(k + -smile.m);
+    const Range radius{std::hypot(distance.low, smile.s), std::hypot(distance.high, smile.s)};
+    const Range variance = ((k + -smile.m) * smile.rho + radius) * smile.b + smile.a;
+    if (!Pos(variance.low, radius.low))
+        return {};
+    const Range base{std::sqrt(variance.low / c.option.expiry), std::sqrt(variance.high / c.option.expiry)};
+    Range vol = base + log_return * d.beta;
+    const bool effective = vol.high > 0;
+    if (!effective)
+        vol = base;
+    if (!Pos(vol.low))
+        return {}; // The interval may straddle the fallback to anchor IV.
+
+    const double sqrt_t = std::sqrt(remaining);
+    const Range stddev = vol * sqrt_t;
+    const Range f{forward * std::exp(log_return.low), forward * std::exp(log_return.high)};
+    if (!Pos(f.low, stddev.low, vol.low))
+        return {};
+    const Range d1 = (log_return + -log_strike) / stddev + stddev * .5;
+    const Range d2 = d1 - stddev;
+    const Range z = Abs(d1);
+    const auto pdf = [](double x) { return std::exp(-.5 * x * x) / std::sqrt(2 * std::numbers::pi); };
+    const Range density{discount * pdf(z.high), discount * pdf(z.low)};
+    const double put = c.right == OptionRight::Put ? 1 : 0;
+    Range delta{discount * (NormalCdf(d1.low) - put), discount * (NormalCdf(d1.high) - put)};
+    Range gamma = density / (f * stddev);
+    if (effective) {
+        const Range denom = base * (2 * c.option.expiry);
+        const Range slope = Between(smile.firstDerivative(k.low), smile.firstDerivative(k.high)) / denom;
+        const auto curvature_at = [&](double r) {
+            return smile.b * (smile.s / r) * (smile.s / r) / r;
+        };
+        const Range slope_abs = Abs(slope);
+        const Range curvature = Between(curvature_at(radius.low), curvature_at(radius.high)) / denom
+            - (slope_abs * slope_abs) / base;
+        const Range iv_change = slope * -d.alpha + d.beta;
+        const Range iv_second = curvature * (d.alpha * d.alpha) - iv_change;
+        // Substitute the Black–76 vega, vanna, and volga into ApplySmileDynamics.
+        const Range change_abs = Abs(iv_change);
+        delta = delta + density * iv_change * sqrt_t;
+        gamma = gamma + density * ((d2 * iv_change * -2 + d1 * d2 * (change_abs * change_abs) * sqrt_t) / vol
+                                  + iv_second * sqrt_t) / f;
+    }
+    if (!Finite(delta.low, delta.high, gamma.low, gamma.high))
+        return {};
+    return GreekBounds{delta, gamma};
+}
+
+bool ConstantEffectiveOrder(const GreekBounds& bounds, double position, double scale,
+                            const HedgeBandPolicy& policy, const HedgeForecastMarket& market, int order) {
+    const Range delta = bounds.delta * scale;
+    const Range abs_delta = Abs(delta);
+    const Range abs_gamma = Abs(bounds.gamma * scale);
+    const Range residual = delta + position;
+    const Range abs_residual = Abs(residual);
+    if (order == 0) {
+        const double band = policy.Band(abs_gamma.low, abs_delta.low, market.tick, market.cost_ticks);
+        return abs_residual.high <= band || abs_residual.high < .5 ||
+               abs_residual.low >= kMaxFuturesOrderQuantity + .5;
+    }
+    const double band = policy.Band(abs_gamma.high, abs_delta.high, market.tick, market.cost_ticks);
+    return abs_residual.low > band && FuturesOrderQuantity(-residual.low) == order &&
+           FuturesOrderQuantity(-residual.high) == order;
 }
 
 using SourceWeights = std::array<double, 2 * kStepRadius + 1>;
@@ -492,6 +587,8 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
         log_mean += drift;
         const bool first = ++review_number == 1;
         const double remaining = c.option.expiry - years;
+        const double discount = c.dynamics && c.option.discount != 1
+            ? std::pow(c.option.discount, remaining / c.option.expiry) : c.option.discount;
         const double gamma_peak = jump > 0 && !c.dynamics && !policy.UsesFixedHedgeBand()
             ? (log_strike - 1.5 * c.option.vol * c.option.vol * remaining - log_mean) / width
             : NAN;
@@ -507,6 +604,7 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
         const double peak_gamma = std::abs(gamma_peak) <= radius + .5 ? greeks_at(gamma_peak).gamma : 0.;
         const double scale = c.futures_per_delta;
         auto left = greeks_at(-radius - .5);
+        double review_mass = 0;
         for (int i = -radius; i <= radius; ++i) {
             const auto center = greeks_at(i);
             const auto right = jump == 0 ? center : greeks_at(i + .5);
@@ -517,17 +615,22 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
             // The first review starts at the known forward. Subsequent reviews
             // start from cell centres and use the binning variance correction.
             const auto lower_cdf = [&](int j) {
-                if (i == -radius)
+                if (i == -radius || (!first && i == j - jump))
                     return 0.;
                 if (first)
                     return NormalCdf((i - .5) * kCellWidth);
                 return kGaussianCdf[i - j + jump];
             };
+            const auto upper_cdf = [&](int j) {
+                if (i == radius || (!first && i == j + jump))
+                    return 1.;
+                if (first)
+                    return NormalCdf((i + .5) * kCellWidth);
+                return kGaussianCdf[i - j + jump + 1];
+            };
             incoming.clear();
             for (int j = first_source; j <= last_source; ++j) {
-                const double upper = i == radius ? 1. : first
-                    ? NormalCdf((i + .5) * kCellWidth) : kGaussianCdf[i - j + jump + 1];
-                const double weight = upper - lower_cdf(j);
+                const double weight = upper_cdf(j) - lower_cdf(j);
                 for (const auto& [position, probability] : current[j + extent]) {
                     if (weight * probability > 0) {
                         auto& mass = incoming[position];
@@ -540,18 +643,26 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
             // Every integer inventory shares its rounding thresholds with
             // neighbouring inventories. Reuse greeks and CDFs on the dyadic grid.
             std::map<double, DeltaGamma> samples;
+            std::map<std::pair<double, double>, std::optional<GreekBounds>> effective_bounds;
+            const auto bound_effective = [&](double a, double b) -> const auto& {
+                auto [at, inserted] = effective_bounds.try_emplace({a, b});
+                if (inserted) {
+                    at->second = BoundEffectiveGreeks(c, market.forward, log_strike, remaining, discount,
+                        {log_mean + (i + a) * width, log_mean + (i + b) * width});
+                }
+                return at->second;
+            };
             std::map<double, SourceWeights> boundary_weights;
             const auto weights_below = [&](double offset) -> const auto& {
                 auto [at, inserted] = boundary_weights.try_emplace(offset);
                 if (inserted) {
                     const double sigma = first ? 1. : kBinnedStddev;
                     for (int j = first_source; j <= last_source; ++j) {
-                        double weight = NormalCdf((i - j + offset) * kCellWidth / sigma);
-                        if (i == -radius && offset == -.5)
-                            weight = 0;
-                        if (i == radius && offset == .5)
-                            weight = 1;
-                        at->second[j - first_source] = weight - lower_cdf(j);
+                        if (offset == -.5)
+                            continue;
+                        const double cdf = offset == .5 ? upper_cdf(j)
+                            : NormalCdf((i - j + offset) * kCellWidth / sigma);
+                        at->second[j - first_source] = cdf - lower_cdf(j);
                     }
                 }
                 return at->second;
@@ -564,58 +675,61 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
             };
             const int sources = last_source - first_source + 1;
             const double band = std::max(.5, policy.Band(0, 0, market.tick, market.cost_ticks));
-            if (!c.dynamics && policy.UsesFixedHedgeBand() && incoming.size() >= 16 &&
+            const bool fixed_cell_priced = !c.dynamics && policy.UsesFixedHedgeBand() && incoming.size() >= 16 &&
                 PriceFixedCell(scale * left.delta, scale * right.delta, band, incoming, sources,
                                [&](double offset) { return scale * sample(offset).delta; },
-                               weights_below, priced, out)) {
-                left = right;
-                continue;
-            }
-            for (const auto& [position, mass] : incoming) {
-                const auto order_for = [&](DeltaGamma greeks) {
-                    return DecideDeltaHedge(policy, scale, greeks, position, market.tick, market.cost_ticks).order;
-                };
-                const int middle_order = order_for(center);
-                if (jump == 0) {
-                    book_trade(priced, position, middle_order, mass.total);
-                    continue;
-                }
-                const int left_order = order_for(left);
-                const int right_order = order_for(right);
-                const auto sample_at = [&](double offset) {
-                    const auto greeks = sample(offset);
-                    return std::pair{greeks, order_for(greeks)};
-                };
-                const int depth = first ? 22 : 13;
-                const auto constant = [&](double a, double b, DeltaGamma ga, DeltaGamma gb, int order, int remaining_depth) {
-                    if (c.dynamics) {
-                        // Effective greeks can turn inside a cell. Probe eight
-                        // subintervals per half before pruning equal orders.
-                        return remaining_depth <= depth - 3;
+                               weights_below, priced, out);
+            if (!fixed_cell_priced) {
+                for (const auto& [position, mass] : incoming) {
+                    const auto order_for = [&](DeltaGamma greeks) {
+                        return DecideDeltaHedge(policy, scale, greeks, position, market.tick, market.cost_ticks).order;
+                    };
+                    const int middle_order = order_for(center);
+                    if (jump == 0) {
+                        book_trade(priced, position, middle_order, mass.total);
+                        continue;
                     }
-                    const double max_gamma = i + a <= gamma_peak && gamma_peak <= i + b
-                        ? peak_gamma : std::max(ga.gamma, gb.gamma);
-                    return ConstantVanillaOrder(position, scale, ga, gb, max_gamma, policy, market, order);
-                };
-                boundaries.clear();
-                FindOrderBoundaries(-.5, 0., left, center, left_order, middle_order, sample_at, constant, boundaries, depth);
-                FindOrderBoundaries(0., .5, center, right, middle_order, right_order, sample_at, constant, boundaries, depth);
-                if (!valid)
-                    return false;
-                double allocated = 0;
-                int order = left_order;
-                for (const auto& [offset, next_order] : boundaries) {
-                    const double below = std::clamp(WeightedMass(weights_below(offset), mass.source, sources),
-                                                    allocated, mass.total);
-                    book_trade(priced, position, order, below - allocated);
-                    allocated = below;
-                    order = next_order;
+                    const int left_order = order_for(left);
+                    const int right_order = order_for(right);
+                    const auto sample_at = [&](double offset) {
+                        const auto greeks = sample(offset);
+                        return std::pair{greeks, order_for(greeks)};
+                    };
+                    // Refine any interval that may cross an order threshold
+                    // down to 2^-23 of a cell on the first review and 2^-14 later.
+                    const int depth = first ? 22 : 13;
+                    const auto constant = [&](double a, double b, DeltaGamma ga, DeltaGamma gb, int order) {
+                        if (c.dynamics) {
+                            const auto& bounds = bound_effective(a, b);
+                            return bounds && ConstantEffectiveOrder(*bounds, position, scale, policy, market, order);
+                        }
+                        const double max_gamma = i + a <= gamma_peak && gamma_peak <= i + b
+                            ? peak_gamma : std::max(ga.gamma, gb.gamma);
+                        return ConstantVanillaOrder(position, scale, ga, gb, max_gamma, policy, market, order);
+                    };
+                    boundaries.clear();
+                    FindOrderBoundaries(-.5, 0., left, center, left_order, middle_order, sample_at, constant, boundaries, depth);
+                    FindOrderBoundaries(0., .5, center, right, middle_order, right_order, sample_at, constant, boundaries, depth);
+                    if (!valid)
+                        return false;
+                    double allocated = 0;
+                    int order = left_order;
+                    for (const auto& [offset, next_order] : boundaries) {
+                        const double below = std::clamp(WeightedMass(weights_below(offset), mass.source, sources),
+                                                        allocated, mass.total);
+                        book_trade(priced, position, order, below - allocated);
+                        allocated = below;
+                        order = next_order;
+                    }
+                    book_trade(priced, position, order, mass.total - allocated);
                 }
-                book_trade(priced, position, order, mass.total - allocated);
             }
+            for (const auto& [position, probability] : priced)
+                review_mass += probability;
             left = right;
         }
-        if (!valid)
+        // Check the joint distribution before propagating it into another review.
+        if (!valid || !(std::abs(review_mass - 1) <= 1e-10))
             return false;
         for (int i = -previous_radius; i <= previous_radius; ++i)
             current[i + extent].clear();

@@ -139,7 +139,7 @@ void TestLedger() {
         forecast.rebalance = 25;
         forecast.closing = 75;
         strategy.entry_decisions.emplace(&book, te::VolMisprice::EntryDecision{
-            {202, -2, 5}, .2, "selected", forecast, 20, 1.25});
+            {202, -2, 5}, .2, "selected", forecast, 20, 1.25, 8.3, 8'300'000'000});
         const te::GammaQuote q{&book, 20260612, te::OptionRight::Call, 100, 100, 12, .2, {}};
         dump.NoteGamma(1, 112, std::span(&q, 1), strategy);
         dump.NoteFill(1, 120, 3, "future", 2, {11, 0}, {.option=false, .sign=1, .decision_mid=10});
@@ -153,8 +153,8 @@ void TestLedger() {
         CHECK(summary.find(std::string("\n") + key + " -167.5\n") != summary.npos);
     }
     const auto gamma = Read(path / "gamma_scores.tsv");
-    CHECK(gamma.find("hedge_cost_per_contract\n") != gamma.npos);
-    CHECK(gamma.ends_with("\t1.25\n"));
+    CHECK(gamma.find("hedge_cost_per_contract\tholding_ns\n") != gamma.npos);
+    CHECK(gamma.ends_with("\t1.25\t8300000000\n"));
     CHECK(gamma.find("\tselected\tanalytical\t0\t0\t75\t25\t75\t175\t195\t") != gamma.npos);
     auto risk = Read(path / "hedge_risk.tsv");
     CHECK(risk.find("\t-61.5\t") != risk.npos && risk.find("\t-124.5\t") != risk.npos);

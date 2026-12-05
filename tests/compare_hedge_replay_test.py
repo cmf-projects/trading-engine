@@ -121,6 +121,53 @@ class ReplayTest(unittest.TestCase):
         self.assertIn("episodes=1 excluded=0", result)
         self.assertIn("monte_carlo\ttotal\t1\t0\t0\t0\t0\t1\t1\t0\t1\t1", result)
 
+    def test_original_windows_follow_venue_clocks_and_exact_horizons(self):
+        t = (EXPIRY - 60) * NS
+        cases = (
+            ("fixed delayed", NS, 1_500_000_000, "3", None, 3 * NS, 2 * NS, (), "comparable"),
+            ("fixed late fill", NS, 1_500_000_000, "3", None, 3 * NS, 3 * NS, (), "late_exit"),
+            ("event at deadline", -1, 30_000_000, "3", None, 3 * NS, 600_000_000, (), "comparable"),
+            ("first event after deadline", -1, 30_000_000, "3", None, 4 * NS, NS, (0, NS, 4 * NS), "comparable"),
+            ("missed event", -1, 30_000_000, "3", None, 4 * NS, NS, (0, 3 * NS, 4 * NS), "late_exit"),
+            ("first event unknown", -1, 30_000_000, "3", None, 4 * NS, NS, (), "unknown_timing"),
+            ("legacy shortened", NS // 10, 30_000_000, "8.3", None, 8_300_000_000, NS // 10, (), "comparable"),
+            ("exact shortened", NS // 10, 30_000_000, "8.300000001", 8_300_000_000, 8_300_000_000,
+             NS // 10, (), "comparable"),
+            ("one ns early", NS // 10, 30_000_000, "8.3", 8_300_000_001, 8_300_000_000,
+             NS // 10, (), "early_exit"),
+        )
+        for name, step, delay, holding, exact, close, latency, events, expected in cases:
+            with self.subTest(name=name), TemporaryDirectory() as path:
+                slot = Path(path)
+                (slot / "config.toml").write_text(
+                    f'step_ns={step}\ndelta_ns={delay}\ntick_size="0.01"\n'
+                    '[strategy]\nqty=1\nmode="train"\nholding_seconds=60\nhedge_cost_ticks=1\n'
+                    '[strategy.dump]\n[smile]\ngreeks_mode="market"\n')
+                write_tsv(slot / "trades_train.tsv", [
+                    dict(fill(0, 1, "C", 0, 5), time_ns=t, decision_time_ns=t - NS),
+                    dict(fill(0, -1, "C", 0, 5), time_ns=t + close + latency, decision_time_ns=t + close),
+                ], "mode\ttrain\npopulation\tsample\nslot\t1\n")
+                snapshot = {
+                    "time_ns": t - NS, "instrument": "O", "expiry": "20260102", "strike": 99, "right": "C",
+                    "iv": .2, "forecast_rv": .3, "multiplier": 1, "forward": 100, "holding_seconds": holding,
+                    "hedge_cost_method": "monte_carlo", "hedge_cost_per_contract": 0,
+                    "expected_hedge_cost": 0, "hedge_cost_p90": 0, "hedge_cost_p95": 0,
+                }
+                if exact is not None:
+                    snapshot["holding_ns"] = exact
+                write_tsv(slot / "gamma_scores.tsv", [snapshot])
+                if events:
+                    write_tsv(slot / "gamma_exit.tsv", [
+                        {"time_ns": t + event, "first_fill_ns": t, "instrument": "O"} for event in events
+                    ])
+                result = subprocess.run([sys.executable, str(ROOT / "scripts/compare_hedge_replay.py"),
+                                         path, "--binary", str(BINARY)],
+                                        text=True, capture_output=True, check=True).stdout
+                windows = next(line for line in result.splitlines() if line.startswith("entry_windows "))
+                self.assertIn(f"{expected}=1", windows)
+                self.assertEqual("monte_carlo\ttotal\t1\t0\t0\t0\t0\t1\t1\t0\t1\t1" in result,
+                                 expected == "comparable")
+
     def test_unpriceable_episode_does_not_interrupt_benchmark(self):
         result = subprocess.run([str(BINARY), "--replay"], text=True, capture_output=True, check=True, input=(
             "expired C 99.44 .2 .0000019 1 .55 100 .3 61 .01 1 0\n"

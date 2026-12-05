@@ -66,6 +66,7 @@ public:
     std::uint64_t bar_ns = 60 * kNanosecondsPerSecond;
     MarketTime clock;
     IocTiming ioc_timing;
+    [[nodiscard]] std::uint64_t CloseDeadline(int option_expiry, int future_expiry = 0) const;
     double edge_in = 0.01;
     double edge_out = 0.003;
     int qty = 1;
@@ -79,6 +80,7 @@ public:
         double expected_net_pnl = NAN;
         double hedge_cost_per_contract = NAN;
         double holding_seconds = NAN;
+        std::optional<std::uint64_t> holding_ns;
     };
     std::unordered_map<const Book*, EntryDecision> entry_decisions;
     struct ExitDecision {
