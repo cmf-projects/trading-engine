@@ -287,6 +287,44 @@ void TestHedgeRiskUsesExecutedPosition() {
     std::filesystem::remove_all(dir);
 }
 
+void TestDeltaPnlIncludesUnchangedMid() {
+    char dir[] = "/tmp/option-risk-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    te::Config cfg;
+    cfg.dump_dir = dir;
+    cfg.population_id = "delta_pnl";
+    te::SlotBooks slot;
+    slot.slot_id = 1;
+    te::Book future;
+    future.component_id = "future";
+    te::ChainQuote quote;
+    quote.future = &future;
+    quote.future_tick = 1;
+    te::VolMisprice strategy;
+    strategy.hedge_residual = 1;
+    {
+        te::SessionDump dump(cfg, 1);
+        std::uint64_t now = 0;
+        // After a missing quote, the new mid starts a new sequence.
+        for (int mid : {100, 100, 101, 101, 0, 104}) {
+            future = mid ? MakeBook(mid, mid) : te::Book{};
+            future.component_id = "future";
+            future.bid_time_ns = future.ask_time_ns = ++now;
+            dump.NoteRisk(slot, now, strategy, {.future = 1}, quote);
+        }
+        CHECK(dump.Finish(strategy));
+    }
+    const auto summary = Read(std::filesystem::path(dir) / cfg.population_id / "1" / "summary.txt");
+    CHECK(summary.find("residual_delta_pnl 1\n") != std::string::npos);
+    CHECK(summary.find("residual_delta_pnl_increments 3\n") != std::string::npos);
+    const std::string label = "residual_delta_pnl_increment_variance ";
+    const auto at = summary.find(label);
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos)
+        CHECK(std::abs(std::stod(summary.substr(at + label.size())) - 1. / 3) < 1e-6);
+    std::filesystem::remove_all(dir);
+}
+
 void TestDumpReuseAndFinalFailure() {
     char dir[] = "/tmp/option-dump-test-XXXXXX";
     CHECK(mkdtemp(dir));
@@ -349,6 +387,7 @@ int main() {
     TestLedgerBatchesAndReversal();
     TestFlatInstrumentKeepsUpdatingItsMark();
     TestHedgeRiskUsesExecutedPosition();
+    TestDeltaPnlIncludesUnchangedMid();
     TestDumpReuseAndFinalFailure();
     return failures ? 1 : 0;
 }

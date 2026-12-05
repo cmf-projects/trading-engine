@@ -81,6 +81,23 @@ std::uint64_t MarketTime::Timestamp(int date, int minute) const {
     return static_cast<std::uint64_t>(seconds) * kNanosecondsPerSecond;
 }
 
+IocTiming IocTiming::ForFeed(std::int64_t step_ns, std::uint64_t delay_ns) {
+    if (step_ns <= 0) {
+        // Event clocks have no known next tick. Allow one latency period
+        // to observe another market event before the last safe send.
+        return {delay_ns, delay_ns};
+    }
+    const auto step = static_cast<std::uint64_t>(step_ns);
+    const auto steps = std::max(std::uint64_t{1}, delay_ns / step + (delay_ns % step != 0));
+    const auto max = std::numeric_limits<std::uint64_t>::max();
+    return {steps <= max / step ? steps * step : max, step};
+}
+
+std::uint64_t IocTiming::CloseDeadline(std::uint64_t cutoff) const {
+    const auto last_send = cutoff - std::min(cutoff, match_delay_ns);
+    return last_send - std::min(last_send, decision_interval_ns);
+}
+
 std::uint64_t MarketTime::Expiry(int date, bool option) const {
     return Timestamp(date, option ? settings_.option_expiry_minute : settings_.future_expiry_minute);
 }

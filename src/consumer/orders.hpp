@@ -32,6 +32,7 @@ struct LiveOrder {
     std::uint64_t leaves = 0;
     double decision_mid = NAN;
     std::uint64_t decision_time_ns = 0;
+    std::uint64_t last_trade_ns = 0;
 };
 
 void OrdersForTarget(const Target& want, const Position& have, const Book* option, const Book* future,

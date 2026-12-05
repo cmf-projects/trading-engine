@@ -22,6 +22,14 @@ struct MarketTimeSettings {
     std::optional<int> future_last_trade_minute;
 };
 
+struct IocTiming {
+    std::uint64_t match_delay_ns = 0;
+    std::uint64_t decision_interval_ns = 0;
+
+    [[nodiscard]] static IocTiming ForFeed(std::int64_t step_ns, std::uint64_t delay_ns);
+    [[nodiscard]] std::uint64_t CloseDeadline(std::uint64_t cutoff) const;
+};
+
 struct TradingInterval {
     double open, close;  // calendar seconds from the start of the forecast
 };

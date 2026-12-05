@@ -65,7 +65,7 @@ public:
     int rv_bars = 15;
     std::uint64_t bar_ns = 60 * kNanosecondsPerSecond;
     MarketTime clock;
-    std::uint64_t expiry_order_lead_ns = 0;
+    IocTiming ioc_timing;
     double edge_in = 0.01;
     double edge_out = 0.003;
     int qty = 1;
@@ -78,6 +78,7 @@ public:
         std::optional<HedgeForecast> hedge;
         double expected_net_pnl = NAN;
         double hedge_cost_per_contract = NAN;
+        double holding_seconds = NAN;
     };
     std::unordered_map<const Book*, EntryDecision> entry_decisions;
     struct ExitDecision {

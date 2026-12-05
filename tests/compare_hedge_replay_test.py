@@ -1,6 +1,7 @@
 """Run with python3 tests/compare_hedge_replay_test.py [build/hedge_forecast_bench]."""
 
 import csv
+import importlib.util
 from pathlib import Path
 import subprocess
 import sys
@@ -52,7 +53,7 @@ class ReplayTest(unittest.TestCase):
                 fill(t + 23, -1, "C", t + 22, 5),
                 fill(EXPIRY - 2, 1, "C", EXPIRY - 3, 5),
                 fill(EXPIRY - 1, -1, "-", EXPIRY - 2, 99),
-                fill(EXPIRY + 1, -1, "C", EXPIRY - 1, 5),
+                fill(EXPIRY - 1, -1, "C", EXPIRY - 1, 5),
                 fill(EXPIRY + 2, 1, "-", EXPIRY + 1, 101),
                 fill(EXPIRY + 10, 1, "C", EXPIRY + 9, 5),
             ], "mode\ttrain\npopulation\tsample\nslot\t1\n")
@@ -68,7 +69,7 @@ class ReplayTest(unittest.TestCase):
             result = subprocess.run([sys.executable, str(ROOT / "scripts/compare_hedge_replay.py"),
                                      path, "--binary", str(BINARY)],
                                     text=True, capture_output=True, check=True).stdout
-        self.assertIn("reason=after_expiry post_expiry_seconds=1 post_expiry_cost=1 post_expiry_lots=1", result)
+        self.assertIn("reason=after_expiry post_expiry_seconds=2 post_expiry_cost=1 post_expiry_lots=1", result)
         self.assertIn("reason=open_option", result)
         self.assertIn("entry_windows comparable=2 early_exit=1 late_exit=0 after_expiry=1 open_option=1", result)
         self.assertIn("monte_carlo\tinitial\t2\t1\t1\t0\t0", result)
@@ -77,6 +78,22 @@ class ReplayTest(unittest.TestCase):
         self.assertIn("episodes=3 excluded=2", result)
         self.assertIn("actual_cost=2 actual_lots=4", result)
         self.assertIn("600\tanalytical\t2\t0\t6\t3\t2", result)
+
+    def test_future_liquidation_at_expiry_boundary(self):
+        spec = importlib.util.spec_from_file_location("replay", ROOT / "scripts/compare_hedge_replay.py")
+        replay = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(replay)
+        for offset, expected in ((-1, "comparable"), (0, "comparable"), (2, "after_expiry")):
+            with self.subTest(offset=offset):
+                trades = [
+                    fill(EXPIRY - 5, 1, "C", EXPIRY - 6, 5),
+                    fill(EXPIRY - 4, -1, "-", EXPIRY - 5, 99),
+                    fill(EXPIRY - 1, -1, "C", EXPIRY - 2, 5),
+                    fill(EXPIRY + offset, 1, "-", EXPIRY - 1, 101),
+                ]
+                episode, = replay.episodes(trades, 1, 0)
+                self.assertEqual(replay.original_window(episode, EXPIRY * NS, 3 * NS, NS), expected)
+                self.assertEqual(episode["after_expiry_cost"], int(offset > 0))
 
     def test_market_time_cutoff_and_forecast_clock(self):
         with TemporaryDirectory() as path:

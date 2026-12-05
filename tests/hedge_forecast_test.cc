@@ -86,6 +86,40 @@ void Edges() {
     CHECK(flat.count == 0 && flat.p50 == 20 && flat.p90 == 20 && flat.p95 == 20 && flat.stddev == 0);
 }
 
+void AnalyticalFindsInteriorNoTradeInterval() {
+    const te::Black76 option{100, 265.91877475221924, 1, 1, 1};
+    const auto greeks = te::PriceDeltaGamma(te::OptionRight::Put, option);
+    const te::HedgeContract put{option, te::OptionRight::Put, 1, greeks.delta, greeks.gamma, {}};
+    const te::HedgeForecastMarket market{100, .30, 86401, 1, 1, 1};
+    const te::HedgeCostSettings analytical{true, te::HedgeCostMethod::Analytical, 1, 86400, 42};
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = 0;
+    policy.hedge_multiple = 192.24150363108004;
+    const auto result = te::ForecastHedges(std::span(&put, 1), market, policy, analytical).front();
+    const double no_trade = .5 * (std::erf(.20634 / std::sqrt(2.)) - std::erf(.04368 / std::sqrt(2.)));
+    CHECK(result && result->initial == 0 && std::abs(result->volume - (1 - no_trade)) < 1e-5);
+}
+
+void CostsOnlySkipsZeroTariffTurnover() {
+    auto contract = Contract(100);
+    te::HedgeForecastMarket market{100, .40, 3600, .01, 1, 0};
+    const te::HedgeCostSettings mc{true, te::HedgeCostMethod::MonteCarlo, 1000, 60, 42};
+    const te::HedgeBandPolicy policy;
+    const auto forecast = [&](te::HedgeForecastDetail detail) {
+        return te::ForecastHedges(std::span(&contract, 1), market, policy, mc, detail).front();
+    };
+    const auto full = forecast(te::HedgeForecastDetail::Full);
+    const auto costs = forecast(te::HedgeForecastDetail::CostsOnly);
+    CHECK(full && full->total() == 0 && full->volume > 0 && full->p95 == 0);
+    CHECK(costs && costs->total() == 0 && costs->volume == 0);
+    market.cost_per_contract = .5;
+    const auto priced = forecast(te::HedgeForecastDetail::CostsOnly);
+    CHECK(priced && full && priced->volume == full->volume && priced->total() > 0);
+    market.cost_per_contract = 0;
+    contract.option.vol = NAN;
+    CHECK(!forecast(te::HedgeForecastDetail::CostsOnly));
+}
+
 void AnalyticalSplitsCellsAtHedgeBoundary() {
     constexpr double band = .55;
     constexpr double tenor = 30. / 365;
@@ -594,6 +628,8 @@ void ReachableLiquidation() {
 int main() {
     Edges();
     AnalyticalSplitsCellsAtHedgeBoundary();
+    AnalyticalFindsInteriorNoTradeInterval();
+    CostsOnlySkipsZeroTariffTurnover();
     AnalyticalIsIndependentOfSampling();
     DecisionAndLimits();
     PathsAndDistribution();

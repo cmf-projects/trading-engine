@@ -142,6 +142,7 @@ struct OrderState {
 };
 
 Status OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump) {
+    std::string late_fill;
     for (const transport::BusSlotTick& slot : tick.slots) {
         for (const transport::BusTrade& trade : slot.trades) {
             const auto it = live.find(trade.client_order_id);
@@ -162,11 +163,17 @@ Status OrderState::ApplyFills(const transport::BusTick& tick, SessionDump& dump)
                          trade.price.frac);
                 dump.NoteFill(slot.slot_id, tick.pop_ts_ns, trade.client_order_id, trade.component_id, trade.qty,
                               trade.price, it->second);
+                if (it->second.last_trade_ns && tick.pop_ts_ns >= it->second.last_trade_ns) {
+                    late_fill = trade.component_id;
+                }
             }
             if (it->second.leaves == 0) {
                 live.erase(it);
             }
         }
+    }
+    if (!late_fill.empty()) {
+        return Err("fill at or after last trading time for " + late_fill);
     }
     return {};
 }
@@ -217,7 +224,8 @@ Status OrderState::Send(FeedLink& link, FeedResult& result, std::uint64_t time_n
                                                       .sign = sign,
                                                       .leaves = order.qty,
                                                       .decision_mid = intention.decision_mid,
-                                                      .decision_time_ns = time_ns});
+                                                      .decision_time_ns = time_ns,
+                                                      .last_trade_ns = leg ? clock.LastTrade(leg->expiry, intention.option) : 0});
         (intention.option ? option_expiry : future_expiry) = leg ? leg->expiry : 0;
         LOG_INFO("order id={} {} {} qty={} px={}+{}", order.client_order_id, order.component_id,
                  sign > 0 ? "buy" : "sell", order.qty, order.price.whole, order.price.frac);
@@ -397,7 +405,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
 
 [[nodiscard]] Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& result,
                                 VolMisprice& strategy, OrderState& orders, InstrumentState& instruments,
-                                double tick_size, SessionDump& dump, std::uint64_t delay) {
+                                double tick_size, SessionDump& dump) {
 #if CMF_HOT_LOG
     const auto t0 = std::chrono::steady_clock::now();
 #endif
@@ -415,6 +423,10 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
 #endif
     const int day = ClockDay(tick.pop_ts_ns);
     const bool pnl_exit = strategy.entry.exit_mode == ExitMode::HoldVsClose;
+    if (pnl_exit && orders.filled.option != 0 && orders.option_expiry > 0 &&
+        !strategy.clock.CanTrade(orders.option_expiry, true, tick.pop_ts_ns)) {
+        return Err("last trading time passed with an open option position");
+    }
     const bool keep_expiry = pnl_exit && strategy.expiry_date != 0 &&
                              (orders.filled.option != 0 || orders.filled.future != 0 || !orders.live.empty());
     if (const int expired = orders.ExpiredExposure(keep_expiry ? 0 : strategy.expiry_date, strategy.UsesOptionExpiry(),
@@ -437,7 +449,11 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
 #if CMF_HOT_LOG
     const auto t4 = std::chrono::steady_clock::now();
 #endif
-    if (Status status = orders.Send(link, result, tick.pop_ts_ns, strategy.clock, delay); !status) {
+    if (strategy.exit_decision && strategy.exit_decision->reason == "option_close_window_missed") {
+        return Err("last executable option close was missed");
+    }
+    if (Status status = orders.Send(link, result, tick.pop_ts_ns, strategy.clock,
+                                    strategy.ioc_timing.match_delay_ns); !status) {
         return status;
     }
     transport::EncodeBusAdvanceInto(link.encode_buf);
@@ -473,7 +489,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
 }
 
 [[nodiscard]] Status DriveTicks(FeedLink& link, FeedResult& result, VolMisprice& strategy,
-                                  double tick_size, SessionDump& dump, std::uint64_t delay) {
+                                  double tick_size, SessionDump& dump) {
     OrderState orders;
     InstrumentState instruments;
     transport::BusTick tick;
@@ -488,6 +504,12 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
             }
             for (const SlotBooks& slot : result.books.slots()) {
                 dump.NoteBooks(slot);
+            }
+            const auto cutoff = strategy.clock.LastTrade(orders.option_expiry);
+            if (strategy.entry.exit_mode == ExitMode::HoldVsClose && cutoff &&
+                tick.pop_ts_ns >= strategy.ioc_timing.CloseDeadline(cutoff) &&
+                (orders.filled.option != 0 || SummarizePendingOrders(orders.filled, orders.live).option)) {
+                return Err("feed ended during final trading window with an open option or unresolved option IOC");
             }
             return {};
         }
@@ -504,7 +526,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         if (!transport::DecodeBusTick(link.payload.data(), link.payload.size(), tick)) {
             return Err("bad Tick");
         }
-        if (Status status = HandleTick(link, tick, result, strategy, orders, instruments, tick_size, dump, delay);
+        if (Status status = HandleTick(link, tick, result, strategy, orders, instruments, tick_size, dump);
             !status) {
             for (const SlotBooks& slot : result.books.slots()) {
                 dump.NoteBooks(slot);
@@ -561,8 +583,7 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     strategy.Reset();
     strategy.InitializeSmile(cfg.smile);
     strategy.clock.Configure(cfg.market_time);
-    const auto step_ns = static_cast<std::uint64_t>(std::max<std::int64_t>(0, cfg.step_ns));
-    strategy.expiry_order_lead_ns = step_ns + std::min(cfg.delta_ns, std::numeric_limits<std::uint64_t>::max() - step_ns);
+    strategy.ioc_timing = IocTiming::ForFeed(cfg.step_ns, cfg.delta_ns);
     strategy.entry = cfg;
     strategy.edge_in = cfg.edge_in;
     strategy.edge_out = cfg.edge_out;
@@ -594,7 +615,7 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     if (Status status = dump.Begin(opened->slots.front().slot_id); !status) {
         return fail(Err(std::move(status.error())).error());
     }
-    if (Status status = DriveTicks(*link, result, strategy, tick_size, dump, cfg.delta_ns); !status) {
+    if (Status status = DriveTicks(*link, result, strategy, tick_size, dump); !status) {
         if (Status output = dump.Finish(strategy); !output) {
             LOG_ERROR("{}", output.error());
             status.error() += "; " + output.error();
