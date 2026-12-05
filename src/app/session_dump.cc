@@ -275,7 +275,8 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
         const auto decision = strategy.entry_decisions.find(q.book);
         const auto* d = decision == strategy.entry_decisions.end() ? nullptr : &decision->second;
         const auto* h = d && d->hedge ? &*d->hedge : nullptr;
-        out << '\t' << strategy.fair_vol << '\t' << strategy.entry.holding_seconds << '\t' << strategy.EntryQuantity()
+        out << '\t' << strategy.fair_vol << '\t' << (d && std::isfinite(d->holding_seconds) ? d->holding_seconds : strategy.entry.holding_seconds)
+            << '\t' << strategy.EntryQuantity()
             << '\t' << (d ? d->pnl.gamma_pnl : NAN) << '\t' << (d ? -d->pnl.theta_pnl : NAN)
             << '\t' << (d ? d->pnl.round_trip_cost : NAN) << '\t' << (d ? d->expected_net_pnl : NAN)
             << '\t' << (d ? d->break_even_rv : NAN) << '\t' << (d ? d->result : "not_evaluated")
@@ -445,7 +446,7 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
         quote.future->fresh(now, strategy.svi_max_quote_age_ns)) {
         const auto bid = PriceToDouble(quote.future->bids.front().price, quote.future_tick);
         const auto ask = PriceToDouble(quote.future->asks.front().price, quote.future_tick);
-        if (bid && ask) {
+        if (bid && ask && *bid <= *ask) {
             forward = (*bid + *ask) / 2;
         }
     }
@@ -464,7 +465,7 @@ void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolM
         if (risk.above_limit) {
             risk.above_seconds += elapsed;
         }
-        if (Finite(forward, risk.forward) && forward != risk.forward) {
+        if (Finite(forward, risk.forward)) {
             delta_pnl = risk.residual * (forward - risk.forward) * cfg_.FuturePointValue();
             risk.delta_pnl += delta_pnl;
             const double error = delta_pnl - risk.increment_mean;

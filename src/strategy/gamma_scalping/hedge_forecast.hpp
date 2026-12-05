@@ -68,10 +68,12 @@ struct HedgeForecast {
     double total() const { return initial + rebalance + closing; }
 };
 
+enum class HedgeForecastDetail { Full, CostsOnly };
+
 // One independent hypothetical hedge per candidate. A held option supplies its
 // existing futures inventory. Missing results indicate an unpriceable forecast.
 std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeContract>,
                                                          const HedgeForecastMarket&, const HedgeBandPolicy&,
-                                                         const HedgeCostSettings&);
+                                                         const HedgeCostSettings&, HedgeForecastDetail = HedgeForecastDetail::Full);
 
 } // namespace te

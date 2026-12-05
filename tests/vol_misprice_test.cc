@@ -386,6 +386,14 @@ void TestEntryResidualLimit() {
     strategy.hedge_max_residual_delta = .5;
     CHECK(strategy.OnTick(market, {}).option == 1);
     CHECK(strategy.OnTick(market, {.option = 1}).future == -1);
+    strategy.hedge_band = 0;
+    strategy.hedge_max_residual_pct = 1;
+    strategy.hedge_max_residual_delta.reset();
+    CHECK(strategy.OnTick(market, {}).option == 1);
+    strategy.hedge_max_residual_delta = .4;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    strategy.hedge_max_residual_delta = .5;
+    CHECK(strategy.OnTick(market, {}).option == 1);
 }
 
 void TestGapDoesNotDiluteRv() {
@@ -1418,7 +1426,7 @@ void TestHoldVsCloseExpiryDeadline() {
     strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
     strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
     strategy.entry.holding_seconds = 3600;
-    strategy.expiry_order_lead_ns = 2 * second;
+    strategy.ioc_timing = te::IocTiming::ForFeed(-1, second);
     auto future = MakeBook(99, 101);
     auto call = MakeBook(Premium(.2), Premium(.2));
     call.asks.clear();
@@ -1438,6 +1446,63 @@ void TestHoldVsCloseExpiryDeadline() {
     strategy.expiry = strategy.clock.Tenor(date, market.time_ns);
     CHECK(strategy.OnTick(market, market.filled).option == 1 &&
           strategy.exit_decision->reason == "option_session_ended");
+}
+
+void TestEntryAndExitAroundLastTrade() {
+    constexpr std::uint64_t ms = 1'000'000;
+    constexpr auto second = te::kNanosecondsPerSecond;
+    constexpr int date = 20260615;
+    for (const auto step : {-1LL, 100'000'000LL}) {
+        auto strategy = MakeStrategy();
+        te::MarketTimeSettings times;
+        times.timezone = "Europe/Berlin";
+        times.option_expiry_minute = 960;
+        times.option_last_trade_minute = 900;
+        strategy.clock.Configure(times);
+        strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+        strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+        strategy.entry.holding_seconds = 3600;
+        strategy.fair_vol = .4;
+        strategy.ioc_timing = te::IocTiming::ForFeed(step, 30 * ms);
+        const auto cutoff = strategy.clock.LastTrade(date);
+        const auto match_delay = strategy.ioc_timing.match_delay_ns;
+        const auto deadline = strategy.ioc_timing.CloseDeadline(cutoff);
+        CHECK(match_delay == (step < 0 ? 30 : 100) * ms);
+        CHECK(deadline == cutoff - (step < 0 ? 60 : 200) * ms);
+        CHECK(strategy.clock.CanTrade(date, true, deadline, match_delay));
+        CHECK(!strategy.clock.CanTrade(date, true, cutoff - match_delay, match_delay));
+        CHECK(strategy.clock.CanTrade(date, true, cutoff - 50 * ms, match_delay) == (step < 0));
+
+        auto future = MakeBook(100, 100);
+        const auto now = cutoff - 10 * second;
+        const auto premium = te::PriceGreeks(te::OptionRight::Call,
+            {100, 100, .2, strategy.clock.Tenor(date, now), 1}).price;
+        auto call = MakeBook(premium, premium);
+        call.component_id = "OPTION";
+        const auto chain = MakeChain(future, call);
+        const auto tick = [&](std::uint64_t time, te::Position filled) {
+            future.bid_time_ns = future.ask_time_ns = call.bid_time_ns = call.ask_time_ns = time;
+            strategy.expiry = strategy.clock.Tenor(date, time);
+            return strategy.OnTick({chain, time}, filled);
+        };
+        CHECK(tick(now, {}).option == 1);
+        CHECK(Near(strategy.entry_decisions.at(&call).holding_seconds,
+                   (deadline - now - match_delay) / 1e9, 1e-12));
+        CHECK(tick(deadline - match_delay, {}).option == 0);
+        CHECK(tick(cutoff - 50 * ms, {}).option == 0);
+        const te::Position held{.option = 1, .first_long_fill_ns = now + match_delay};
+        CHECK(tick(deadline - 1, held).option == 1);
+        const auto close = tick(deadline, held);
+        CHECK(close.option == 0 && strategy.exit_decision->reason == "close_deadline");
+        std::vector<te::TouchOrder> orders;
+        te::OrdersForTarget(close, held, close.quote.option, close.quote.future, orders);
+        CHECK(orders.size() == 1 && orders.front().side == transport::BusSide::Sell);
+        CHECK(tick(cutoff - match_delay, held).option == 1 &&
+              strategy.exit_decision->reason == "option_close_window_missed");
+        for (const auto time : {cutoff, cutoff + 1}) {
+            CHECK(tick(time, held).option == 1 && strategy.exit_decision->reason == "option_session_ended");
+        }
+    }
 }
 
 void TestExpiredQuoteDoesNotReuseIv() {
@@ -2544,6 +2609,7 @@ int main() {
     TestHoldVsCloseHedgeCosts();
     TestHoldVsCloseFillClock();
     TestHoldVsCloseExpiryDeadline();
+    TestEntryAndExitAroundLastTrade();
     TestExpiredQuoteDoesNotReuseIv();
     TestInitialHedgeAgainstOrder();
     TestForecastRebalanceAgainstOrder();

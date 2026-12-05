@@ -43,6 +43,7 @@ def settle_episode(episode, fills, future_point_value, fee, clock=None):
     expiry = expiry_timestamp(episode["entry"], clock)
     entry_fill = int(episode["entry"]["time_ns"])
     exit_fill = int(episode["exit"]["time_ns"]) if episode["exit"] else None
+    last_fill = exit_fill
     costs = dict.fromkeys(COMPONENTS, 0.)
     inventory = Counter()
     lots = 0
@@ -62,11 +63,15 @@ def settle_episode(episode, fills, future_point_value, fee, clock=None):
             component = "rebalance"
         cost = signed * (float(fill["price"]) - float(fill["decision_mid"])) * future_point_value + qty * fee
         costs[component] += cost
-        if expiry is not None and int(fill["time_ns"]) > expiry:
+        fill_time = int(fill["time_ns"])
+        if last_fill is not None:
+            last_fill = max(last_fill, fill_time)
+        if expiry is not None and fill_time > expiry:
             after_expiry_cost += cost
             after_expiry_lots += qty
+    future_flat = not any(inventory.values())
     return dict(episode, actual=sum(costs.values()), costs=costs, lots=lots, expiry=expiry,
-                future_flat=not any(inventory.values()), after_expiry_cost=after_expiry_cost,
+                future_flat=future_flat, closed_ns=last_fill if future_flat else None, after_expiry_cost=after_expiry_cost,
                 after_expiry_lots=after_expiry_lots)
 
 
@@ -106,7 +111,7 @@ def original_window(episode, expiry_ns, holding_ns, tick_ns):
     if not episode["future_flat"]:
         return "open_future"
     end = int(episode["exit"]["time_ns"])
-    if expiry_ns is not None and end > expiry_ns:
+    if expiry_ns is not None and episode["closed_ns"] > expiry_ns:
         return "after_expiry"
     if holding_ns is None:
         return "missing_entry_horizon"
@@ -199,7 +204,7 @@ def replay(slot, binary, band):
         if window in ("after_expiry", "open_option", "open_future"):
             extra = ""
             if window == "after_expiry":
-                extra = (f" post_expiry_seconds={(int(episode['exit']['time_ns']) - expiry_ns) / NS:.8g}"
+                extra = (f" post_expiry_seconds={(episode['closed_ns'] - expiry_ns) / NS:.8g}"
                          f" post_expiry_cost={episode['after_expiry_cost']:.8g}"
                          f" post_expiry_lots={episode['after_expiry_lots']}")
             exclusions[window] += 1
