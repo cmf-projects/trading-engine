@@ -3,6 +3,7 @@
 #include "common/time.hpp"
 
 #include <chrono>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,8 @@ struct MarketTimeSettings {
     bool weekdays_only = false;
     double sessions_per_year = 365;
     std::vector<int> closed_dates;
+    std::optional<int> option_last_trade_minute;
+    std::optional<int> future_last_trade_minute;
 };
 
 struct TradingInterval {
@@ -27,6 +30,8 @@ class MarketTime {
 public:
     void Configure(const MarketTimeSettings&);
     [[nodiscard]] std::uint64_t Expiry(int date, bool option = true) const;
+    [[nodiscard]] std::uint64_t LastTrade(int date, bool option = true) const;
+    [[nodiscard]] bool CanTrade(int date, bool option, std::uint64_t now, std::uint64_t delay = 0) const;
     [[nodiscard]] double Tenor(int date, std::uint64_t now, bool option = true) const;
     [[nodiscard]] double AnnualTradingSeconds() const { return annual_trading_seconds_; }
     [[nodiscard]] std::vector<TradingInterval> TradingIntervals(std::uint64_t now, double seconds) const;
@@ -36,6 +41,7 @@ public:
 private:
     using Days = std::chrono::local_days;
     [[nodiscard]] std::chrono::sys_seconds ToSystem(Days, int minute) const;
+    [[nodiscard]] std::uint64_t Timestamp(int date, int minute) const;
     [[nodiscard]] Days Day(std::uint64_t) const;
     [[nodiscard]] bool IsTradingDay(Days) const;
 

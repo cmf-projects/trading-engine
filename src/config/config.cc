@@ -67,7 +67,7 @@ namespace {
 void ReadMarketTime(const toml::table& root, Config& cfg) {
     auto& clock = cfg.market_time;
     if (cfg.class_code == "XEUR" && (cfg.sec_code == "FCEU" || cfg.sec_code == "EUCO")) {
-        clock = {"Europe/Berlin", 60, 1380, 900, 900, true, 252, {}};
+        clock = {"Europe/Berlin", 60, 1380, 960, 900, true, 252, {}, 900, 900};
     }
     if (root.contains("market_time")) {
         const auto* table = root["market_time"].as_table();
@@ -86,6 +86,12 @@ void ReadMarketTime(const toml::table& root, Config& cfg) {
         clock.close_minute = minute("close_minute", clock.close_minute);
         clock.option_expiry_minute = minute("option_expiry_minute", clock.option_expiry_minute);
         clock.future_expiry_minute = minute("future_expiry_minute", clock.future_expiry_minute);
+        if (table->contains("option_last_trade_minute")) {
+            clock.option_last_trade_minute = minute("option_last_trade_minute", clock.option_expiry_minute);
+        }
+        if (table->contains("future_last_trade_minute")) {
+            clock.future_last_trade_minute = minute("future_last_trade_minute", clock.future_expiry_minute);
+        }
         if (table->contains("weekdays_only")) {
             const auto* value = (*table)["weekdays_only"].as_boolean();
             if (!value) throw std::runtime_error("market_time.weekdays_only must be boolean");
@@ -274,6 +280,13 @@ Config LoadConfig(const std::string& path) {
         if (!(cfg.strategy_q >= 0 && std::isfinite(cfg.strategy_q * cfg.strategy_q))) {
             throw std::runtime_error("toml: q must be non-negative with finite variance");
         }
+        if (strategy->contains("kalman_r_floor")) {
+            const auto floor = (*strategy)["kalman_r_floor"].value<double>();
+            if (!floor || !std::isfinite(*floor) || *floor <= 0) {
+                throw std::runtime_error("toml: kalman_r_floor must be finite and positive");
+            }
+            cfg.kalman_r_floor = *floor;
+        }
         integer("qty", cfg.qty);
         integer("position_limit", cfg.position_limit);
         integer("rv_bars", cfg.rv_bars);
@@ -366,12 +379,19 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
     for (int date : clock.closed_dates) {
         closed_dates.push_back(date);
     }
-    root.insert("market_time", toml::table{
+    toml::table market_time{
         {"timezone", clock.timezone}, {"weekdays_only", clock.weekdays_only},
         {"open_minute", clock.open_minute}, {"close_minute", clock.close_minute},
         {"option_expiry_minute", clock.option_expiry_minute}, {"future_expiry_minute", clock.future_expiry_minute},
         {"sessions_per_year", clock.sessions_per_year}, {"closed_dates", std::move(closed_dates)},
-    });
+    };
+    if (clock.option_last_trade_minute) {
+        market_time.insert("option_last_trade_minute", *clock.option_last_trade_minute);
+    }
+    if (clock.future_last_trade_minute) {
+        market_time.insert("future_last_trade_minute", *clock.future_last_trade_minute);
+    }
+    root.insert("market_time", std::move(market_time));
 
     if (cfg.has_strategy) {
         toml::table strategy{
@@ -380,6 +400,7 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
             {"exit_mode", cfg.exit_mode == ExitMode::HoldVsClose ? "hold_vs_close" : "iv_gap"},
             {"exit_pnl_buffer", cfg.exit_pnl_buffer},
             {"q", cfg.strategy_q},
+            {"kalman_r_floor", cfg.kalman_r_floor},
             {"edge_in", cfg.edge_in},
             {"edge_out", cfg.edge_out},
             {"qty", cfg.qty},

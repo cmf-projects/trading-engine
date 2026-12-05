@@ -24,6 +24,13 @@ void MarketTime::Configure(const MarketTimeSettings& settings) {
         settings.sessions_per_year <= 0 || settings.sessions_per_year > 366) {
         throw std::runtime_error("invalid market_time session, expiry or sessions_per_year");
     }
+    const auto valid_last_trade = [](std::optional<int> minute, int expiry) {
+        return !minute || (*minute >= 0 && *minute <= expiry);
+    };
+    if (!valid_last_trade(settings.option_last_trade_minute, settings.option_expiry_minute) ||
+        !valid_last_trade(settings.future_last_trade_minute, settings.future_expiry_minute)) {
+        throw std::runtime_error("market_time last_trade_minute must be between midnight and expiry");
+    }
     for (int date : settings.closed_dates) {
         const year_month_day day{year{date / 10000}, month{static_cast<unsigned>(date / 100 % 100)},
                                  std::chrono::day{static_cast<unsigned>(date % 100)}};
@@ -56,7 +63,7 @@ bool MarketTime::IsTradingDay(Days local_day) const {
     return std::ranges::find(settings_.closed_dates, date) == settings_.closed_dates.end();
 }
 
-std::uint64_t MarketTime::Expiry(int date, bool option) const {
+std::uint64_t MarketTime::Timestamp(int date, int minute) const {
     if (date <= 0) {
         return 0;
     }
@@ -65,13 +72,28 @@ std::uint64_t MarketTime::Expiry(int date, bool option) const {
     if (!day.ok()) {
         return 0;
     }
-    const auto cut = ToSystem(Days{day}, option ? settings_.option_expiry_minute : settings_.future_expiry_minute);
+    const auto cut = ToSystem(Days{day}, minute);
     const auto seconds = cut.time_since_epoch().count();
     if (seconds <= 0 || seconds > std::numeric_limits<std::int64_t>::max() /
                                   static_cast<std::int64_t>(kNanosecondsPerSecond)) {
         return 0;
     }
     return static_cast<std::uint64_t>(seconds) * kNanosecondsPerSecond;
+}
+
+std::uint64_t MarketTime::Expiry(int date, bool option) const {
+    return Timestamp(date, option ? settings_.option_expiry_minute : settings_.future_expiry_minute);
+}
+
+std::uint64_t MarketTime::LastTrade(int date, bool option) const {
+    const int minute = option ? settings_.option_last_trade_minute.value_or(settings_.option_expiry_minute)
+                              : settings_.future_last_trade_minute.value_or(settings_.future_expiry_minute);
+    return Timestamp(date, minute);
+}
+
+bool MarketTime::CanTrade(int date, bool option, std::uint64_t now, std::uint64_t delay) const {
+    const auto cutoff = LastTrade(date, option);
+    return date == 0 || (now < cutoff && delay < cutoff - now);
 }
 
 double MarketTime::Tenor(int date, std::uint64_t now, bool option) const {

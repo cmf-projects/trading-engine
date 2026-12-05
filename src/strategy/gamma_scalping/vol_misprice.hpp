@@ -124,6 +124,7 @@ public:
     // Standard deviation of IV per second, in absolute vol. 0.001 is 0.1
     // percentage point per second.
     double q = 0.001;
+    double kalman_r_floor = kDefaultKalmanRFloor;
     QuoteVolFilter filter;
     SmileValidation validation_totals;
     std::uint64_t restricted_ticks = 0;
@@ -189,6 +190,8 @@ private:
     std::map<int, std::map<std::pair<double, OptionRight>, QuoteVolFilter>> diagnostic_filters_;
     [[nodiscard]] SideLevel& FindSide(std::string_view component_id, double strike, OptionRight side);
 
+    // Complete the close across partial fills and IOC retries before choosing again.
+    int gap_close_sign_ = 0;
     bool quoted_ = false;
     bool has_mid_ = false;
     double last_mid_ = 0;
