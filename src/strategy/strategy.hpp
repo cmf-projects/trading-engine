@@ -22,6 +22,7 @@ struct Position {
     bool option_partially_closed = false;
     // Forecast horizon of the IOC that opened this long position.
     std::optional<std::uint64_t> entry_holding_ns{};
+    bool entry_expiry_limited = false;
 };
 
 struct Target {
@@ -30,6 +31,7 @@ struct Target {
     // Books are borrowed from Market::chain for this tick.
     ChainQuote quote{};
     std::optional<std::uint64_t> entry_holding_ns{};
+    bool entry_expiry_limited = false;
 };
 
 inline constexpr int kMaxFuturesOrderQuantity = 1'000'000'000;

@@ -466,6 +466,7 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
         return {};
     }
     const auto holding_ns = std::min(requested_ns, available_ns);
+    const bool expiry_limited = manages_exit && requested_ns >= available_ns;
     market.holding_seconds = double(holding_ns) / kNanosecondsPerSecond;
     const double years = market.holding_seconds / kSecondsPerYear;
     if (years > expiry) {
@@ -520,7 +521,7 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
             }
             auto& decision = entry_decisions.emplace(
                 book, EntryDecision{*pnl, *rv, "outscored", {}, NAN, market.cost_per_contract,
-                                    market.holding_seconds, holding_ns}).first->second;
+                                    market.holding_seconds, holding_ns, expiry_limited}).first->second;
             const double futures_per_delta = entry.FuturesPerDelta(id, size);
             if (const auto limit = hedge_max_residual_delta) {
                 const auto initial = DecideDeltaHedge(*this, futures_per_delta, {greeks.delta(), greeks.gamma()},
@@ -593,7 +594,7 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     decision.deadline_ns = std::min(horizon_end, CloseDeadline(maturity, future_maturity));
     const bool due = market.time_ns >= *decision.deadline_ns;
     // The entry horizon reserves time for a hedge unwind even if no hedge was opened.
-    decision.shortened_horizon_due = due && holding_ns < requested_ns;
+    decision.expiry_limited_horizon_due = due && filled.entry_expiry_limited;
     decision.remaining_seconds = due ? 0 : (*decision.deadline_ns - market.time_ns) / 1e9;
     if (market.option_order_pending) {
         decision.reason = "option_ioc_pending";
@@ -964,7 +965,9 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     quoted_ = true;
     if (pnl_entry && winner) {
         target.option = EntryQuantity();
-        target.entry_holding_ns = entry_decisions.at(winner->book).holding_ns;
+        const auto& decision = entry_decisions.at(winner->book);
+        target.entry_holding_ns = decision.holding_ns;
+        target.entry_expiry_limited = decision.expiry_limited;
     } else if (!pnl_exit && !market.option_order_pending && (winner || managing)) {
         ApplyGap(*this, target, filter.level - fair_vol);
         if (pnl_entry) {

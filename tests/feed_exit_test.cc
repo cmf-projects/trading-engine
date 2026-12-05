@@ -8,6 +8,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -42,7 +43,15 @@ struct TestSocket {
 
 enum class Finish { BetweenLegs, Flat, EarlyEnd, Unhedged, UnhedgedBeforeFill };
 
-void RunEpisode(const std::filesystem::path& root, const std::string& name, Finish finish) {
+struct Episode {
+    const char* name;
+    Finish finish;
+    std::uint64_t holding_seconds = 3600;
+    bool interrupted = false;
+};
+
+void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
+    const auto& [name, finish, holding_seconds, interrupted] = episode;
     te::Config cfg;
     cfg.uds_path = root / "venue.sock";
     cfg.population_id = name;
@@ -55,7 +64,7 @@ void RunEpisode(const std::filesystem::path& root, const std::string& name, Fini
     cfg.has_strategy = true;
     cfg.entry_mode = te::EntryMode::ExpectedPnl;
     cfg.exit_mode = te::ExitMode::HoldVsClose;
-    cfg.holding_seconds = 3600;
+    cfg.holding_seconds = holding_seconds;
     cfg.rv_bars = 1;
     const bool unhedged = finish == Finish::Unhedged || finish == Finish::UnhedgedBeforeFill;
     cfg.hedge_band = unhedged ? 10 : .5;
@@ -67,7 +76,8 @@ void RunEpisode(const std::filesystem::path& root, const std::string& name, Fini
     const auto cutoff = clock.LastTrade(kDate);
     const auto entry_at = cutoff - 9'000 * kMs;
     const auto delay = te::IocTiming::ForFeed(kStep, cfg.delta_ns).match_delay_ns;
-    const auto close_at = cutoff - kStep - 2 * delay;
+    const auto first_fill_at = entry_at + delay;
+    const auto close_at = std::min(cutoff - kStep - 2 * delay, first_fill_at + holding_seconds * 1'000 * kMs);
 
     std::filesystem::remove(cfg.uds_path);
     sockaddr_un address{};
@@ -182,14 +192,14 @@ void RunEpisode(const std::filesystem::path& root, const std::string& name, Fini
     });
     const auto result = te::RunFeed(conn, cfg, MakeCreateOk(name, names.out_name, names.in_name));
     venue.get();
-    const bool interrupted = finish == Finish::BetweenLegs || finish == Finish::UnhedgedBeforeFill;
-    Require(result.ok != interrupted, "unexpected feed result for " + name + ": " + result.error);
+    Require(result.ok != interrupted, "unexpected feed result: " + result.error);
     if (interrupted) {
         Require(result.error.find("final trading window") != std::string::npos, "missing unfinished exit error");
     }
     std::ifstream report(root / name / "1" / "summary.txt");
     const std::string summary((std::istreambuf_iterator<char>(report)), {});
-    const auto expected = interrupted ? 1 : finish == Finish::EarlyEnd ? 2 : 0;
+    const bool one_open_leg = finish == Finish::BetweenLegs || finish == Finish::UnhedgedBeforeFill;
+    const auto expected = one_open_leg ? 1 : finish == Finish::EarlyEnd ? 2 : 0;
     Require(summary.contains("open_positions " + std::to_string(expected) + "\n"), "wrong number of open legs");
     if (finish == Finish::BetweenLegs || finish == Finish::EarlyEnd) {
         Require(summary.contains(std::string("open ") + kFuture + " -1 "), "missing actual futures short");
@@ -212,17 +222,21 @@ int main(int argc, char** argv) {
     int status = 0;
     te::InitLogging();
     constexpr std::array cases{
-        std::pair{"between-legs", Finish::BetweenLegs},
-        std::pair{"flat", Finish::Flat},
-        std::pair{"early-end", Finish::EarlyEnd},
-        std::pair{"unhedged", Finish::Unhedged},
-        std::pair{"unhedged-before-fill", Finish::UnhedgedBeforeFill},
+        Episode{.name = "between-legs", .finish = Finish::BetweenLegs, .interrupted = true},
+        Episode{"flat", Finish::Flat},
+        Episode{"early-end", Finish::EarlyEnd},
+        Episode{"unhedged", Finish::Unhedged},
+        Episode{.name = "unhedged-before-fill", .finish = Finish::UnhedgedBeforeFill, .interrupted = true},
+        Episode{.name = "unhedged-exact-deadline", .finish = Finish::UnhedgedBeforeFill,
+                .holding_seconds = 8, .interrupted = true},
+        Episode{"unhedged-exact-deadline-filled", Finish::Unhedged, 8},
+        Episode{"unhedged-ordinary-horizon", Finish::UnhedgedBeforeFill, 2},
     };
-    for (const auto& [name, finish] : cases) {
+    for (const auto& episode : cases) {
         try {
-            RunEpisode(root, name, finish);
+            RunEpisode(root, episode);
         } catch (const std::exception& error) {
-            std::cerr << name << ": " << error.what() << '\n';
+            std::cerr << episode.name << ": " << error.what() << '\n';
             status = 1;
         }
     }

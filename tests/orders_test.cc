@@ -91,7 +91,8 @@ void TestFillThenCancelRestoresSeenPosition() {
 
 void TestEqualPartialFillsAndLateReports() {
     te::Position position;
-    te::LiveOrder order{.option = true, .sign = 1, .leaves = 3, .entry_holding_ns = 8};
+    te::LiveOrder order{.option = true, .sign = 1, .leaves = 3, .entry_holding_ns = 8,
+                        .entry_expiry_limited = true};
     transport::BusTrade fill{
         .client_order_id = 7, .exec_type = transport::BusExecType::Fill,
         .component_id = "C100", .price = {.whole = 11}, .qty = 1, .leaves = 2,
@@ -116,12 +117,13 @@ void TestEqualPartialFillsAndLateReports() {
     fill.leaves = 0;
     te::ApplyOwnTrade(fill, other, position, 7);
     CHECK(position.option == 3 && other.leaves == 0);
-    CHECK(position.first_long_fill_ns == 1 && position.entry_holding_ns == 8);
+    CHECK(position.first_long_fill_ns == 1 && position.entry_holding_ns == 8 && position.entry_expiry_limited);
 
     te::LiveOrder close{.option = true, .sign = -1, .leaves = 3};
     fill.qty = 3;
     CHECK(te::ApplyOwnTrade(fill, close, position, 8) == te::TradeApplication::Applied);
-    CHECK(position.option == 0 && !position.first_long_fill_ns && !position.entry_holding_ns);
+    CHECK(position.option == 0 && !position.first_long_fill_ns && !position.entry_holding_ns &&
+          !position.entry_expiry_limited);
 }
 
 }  // namespace
