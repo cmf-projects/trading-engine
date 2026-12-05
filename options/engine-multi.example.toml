@@ -1,0 +1,65 @@
+# После запуска population_venue выполнить из корня trading-engine:
+# CONFIG=options/engine-multi.example.toml ./build/listen
+
+[population]
+    population_id = "xeur-method-comparison"
+    uds_path = "/tmp/cmf-population.sock"
+    fut_dataset = "data-xeur/june/fut/20260309"
+    opt_dataset = "data-xeur/june/opt/20260309"
+    class_code = "XEUR"
+    sec_code = "FCEU"
+    tick_size = "0.0001"
+    step_ns = 500000000
+
+[run]
+    mode = "train"
+    # dump/xeur-method-comparison/config.toml запускает всю популяцию.
+    # Дамп каждой стратегии: dump/xeur-method-comparison/<slot_id>/ (1/, 2/, 7/, 8/).
+    dump_dir = "dump"
+
+# Стратегия 1. Параметры однострайкового входа для двух вариантов расчёта.
+[strategies.single]
+    strategy.entry_mode = "expected_pnl"
+    strategy.entry_allocation = "single"
+    strategy.exit_mode = "hold_vs_close"
+    strategy.holding_seconds = 3600
+    strategy.qty = 10
+    strategy.position_limit = 10
+    smile.approximation = "spline"
+    smile.greeks_mode = "market"
+    hedge_cost.enabled = true
+    hedge_cost.monte_carlo.time_step_seconds = 60
+
+    [strategies.single.variants.analytical]
+        slot_id = 1
+        hedge_cost.method = "analytical"
+
+    [strategies.single.variants.mc]
+        slot_id = 2
+        hedge_cost.method = "monte_carlo"
+        hedge_cost.monte_carlo.paths = 1000
+        hedge_cost.monte_carlo.seed = 42
+
+# Стратегия 2. Портфельный вход, своя улыбка и цель на весь портфель.
+[strategies.portfolio]
+    strategy.entry_mode = "expected_pnl"
+    strategy.entry_allocation = "portfolio"
+    strategy.exit_mode = "hold_vs_close"
+    strategy.holding_seconds = 14400
+    strategy.qty = 50
+    strategy.position_limit = 50
+    smile.approximation = "svi"
+    smile.greeks_mode = "effective"
+    smile.dynamics.enabled = true
+    hedge_cost.enabled = true
+    hedge_cost.monte_carlo.time_step_seconds = 300
+
+    [strategies.portfolio.variants.fast_mc]
+        slot_id = 7
+        hedge_cost.method = "fast_monte_carlo"
+        hedge_cost.monte_carlo.paths = 256
+        hedge_cost.monte_carlo.seed = 17
+
+    [strategies.portfolio.variants.off]
+        slot_id = 8
+        hedge_cost.enabled = false

@@ -1,21 +1,12 @@
-#include "app/run.hpp"
+#include "feed_fixture.hpp"
 #include "log/log.hpp"
-#include "transport/bus_framing.hpp"
-#include "transport/shm_queue.hpp"
-#include "transport/spsc_bus.hpp"
-
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <future>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -36,16 +27,7 @@ constexpr auto kPut = "EUCO_20260615_P_100";
 constexpr auto kOriginalHedge = "FCEU_20260617";
 constexpr auto kNearerFuture = "FCEU_20260616";
 
-void Require(bool condition, std::string_view message) {
-    if (!condition) {
-        throw std::runtime_error(std::string(message));
-    }
-}
-
-struct TestSocket {
-    int fd;
-    ~TestSocket() { close(fd); }
-};
+using te::test::Require;
 
 enum class PortfolioRegression { None, ReservedSale, PartialSale, PinnedFuture };
 
@@ -117,42 +99,9 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     const auto reserved_exit = cutoff - timing.decision_interval_ns - 2 * delay;
     const auto close_at = std::min(reserved_exit, first_fill_at + holding_seconds * 1'000 * kMs);
 
-    std::filesystem::remove(cfg.uds_path);
-    sockaddr_un address{};
-    address.sun_family = AF_UNIX;
-    Require(cfg.uds_path.size() < sizeof(address.sun_path), "test socket pathname too long");
-    std::strcpy(address.sun_path, cfg.uds_path.c_str());
-    const TestSocket server{socket(AF_UNIX, SOCK_STREAM, 0)};
-    Require(server.fd >= 0 && bind(server.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 &&
-                listen(server.fd, 1) == 0, "could not listen on test socket");
-    auto conn = te::ControlConn::Connect(cfg.uds_path);
-    Require(conn.valid(), "could not connect to test socket");
-    const TestSocket peer{accept(server.fd, nullptr, nullptr)};
-    const auto ended = Frame(ControlMsgType::SessionEnded,
-        EncodeSessionEnded(SessionEnded{.population_id = name, .status = SessionEndStatus::Ok, .message = "tape end"}));
-    Require(peer.fd >= 0 && write(peer.fd, ended.data(), ended.size()) == static_cast<ssize_t>(ended.size()),
-            "could not send SessionEnded");
-
-    const auto names = MakeUniqueQueueNames();
-    auto out = CreateShmQueue(names.out_name);
-    auto in = CreateShmQueue(names.in_name);
-    Require(out && in, "could not create feed test queues");
-    auto venue = std::async(std::launch::async, [&] {
-        SpscBus to_engine(out->get()), from_engine(in->get());
-        std::vector<std::uint8_t> payload;
-        const auto receive = [&] {
-            const auto deadline = std::chrono::steady_clock::now() + 2s;
-            while (std::chrono::steady_clock::now() < deadline) {
-                BusMsgType type{};
-                auto result = from_engine.TryRecv(type, payload);
-                if (result == BusRecvResult::Message) return type;
-                Require(result == BusRecvResult::Empty, "bad engine frame");
-                from_engine.Wait(deadline);
-            }
-            throw std::runtime_error("engine did not respond");
-        };
-        const auto end = [&] { return to_engine.TrySend(BusMsgType::End, {}); };
-        try {
+    const auto result = te::test::RunFeedFixture(cfg, cfg.uds_path, name,
+        [&](SpscBus& to_engine, const auto& receive, const auto& payload) {
+            const auto end = [&] { return to_engine.TrySend(BusMsgType::End, {}); };
             Require(receive() == BusMsgType::Open, "expected Open");
             Require(to_engine.TrySend(BusMsgType::OpenAck,
                 EncodeBusOpenAck({.population_id = name, .status = AckStatus::Ok, .message = {}, .n_slots = 1})),
@@ -424,13 +373,7 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
                 }
             }
             Require(end(), "could not send End");
-        } catch (...) {
-            (void)end();
-            throw;
-        }
-    });
-    const auto result = te::RunFeed(conn, cfg, MakeCreateOk(name, names.out_name, names.in_name));
-    venue.get();
+        });
     Require(result.ok != interrupted, "unexpected feed result: " + result.error);
     if (interrupted) {
         Require(result.error.find("final trading window") != std::string::npos, "missing unfinished exit error");

@@ -63,7 +63,8 @@ target_link_libraries(te_control PUBLIC cmf_wire Threads::Threads)
 add_library(te_config
   src/config/market_time.cc
   src/config/smile_settings.cc
-  src/config/config.cc)
+  src/config/config.cc
+  src/config/population.cc)
 target_include_directories(te_config PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_config PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_config PUBLIC tomlplusplus::tomlplusplus)
@@ -163,6 +164,9 @@ endfunction()
 
 te_test(control te_control)
 te_test(feed_exit te_app)
+te_test(multi_feed te_app)
+te_test(multi_market te_app)
+set_tests_properties(multi_feed multi_market PROPERTIES TIMEOUT 20)
 set_tests_properties(feed_exit PROPERTIES TIMEOUT 15)
 te_test(config te_config)
 te_test(black76 te_strategy)

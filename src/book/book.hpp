@@ -65,6 +65,7 @@ struct SlotBooks {
 
 private:
     friend class Books;
+    void DropMany(const std::unordered_set<std::string>& component_ids);
     // Offsets survive vector reallocations when a new instrument arrives.
     std::unordered_map<std::string, std::size_t> book_positions_;
 };
@@ -82,6 +83,8 @@ public:
     bool Drop(std::uint32_t slot_id, const std::string& component_id);
     // Removes these books from every slot. Rebind the chains before using them.
     void DropMany(const std::unordered_set<std::string>& component_ids);
+
+    void DropMany(std::uint32_t slot_id, const std::unordered_set<std::string>& component_ids);
 
     void Apply(const transport::BusTick& tick);
 

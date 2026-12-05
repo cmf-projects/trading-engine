@@ -6,7 +6,9 @@
 #include <iosfwd>
 #include <optional>
 #include <map>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace te {
 
@@ -88,6 +90,9 @@ struct OptionEntrySettings {
 };
 
 struct Config : OptionEntrySettings {
+    std::uint32_t slot_id = 1;
+    std::string strategy_name;
+    std::string variant_name;
     std::string uds_path;
     std::string population_id;
     // Legacy single-dataset path; feed runs require fut_dataset + opt_dataset.
@@ -134,5 +139,17 @@ struct Config : OptionEntrySettings {
 [[nodiscard]] Config LoadConfig(const std::string& path);
 
 void WriteConfig(std::ostream& out, const Config& cfg);
+
+struct PopulationConfigSource;
+
+struct PopulationConfig {
+    std::vector<Config> slots;
+    bool multi = false;
+    // Retain user-defined inheritance for a replay of the loaded configuration.
+    std::shared_ptr<const PopulationConfigSource> source{};
+};
+
+[[nodiscard]] PopulationConfig LoadPopulationConfig(const std::string& path);
+void WritePopulationConfig(std::ostream& out, const PopulationConfig& population);
 
 }  // namespace te

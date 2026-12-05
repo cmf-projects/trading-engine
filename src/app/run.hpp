@@ -25,4 +25,7 @@ struct FeedResult {
 [[nodiscard]] FeedResult RunFeed(ControlConn& conn, const Config& cfg,
                                  const transport::CreateAck& ack);
 
+[[nodiscard]] FeedResult RunFeed(ControlConn& conn, const PopulationConfig& cfg,
+                                 const transport::CreateAck& ack);
+
 }  // namespace te

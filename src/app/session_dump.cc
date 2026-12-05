@@ -11,6 +11,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <iomanip>
 #include <fcntl.h>
@@ -56,6 +57,86 @@ std::error_code FileError() {
     return {errno, std::generic_category()};
 }
 
+std::string PopulationDirectory(const Config& cfg) {
+    return (cfg.dump_dir.empty() ? "dump" : cfg.dump_dir) + "/" + cfg.population_id;
+}
+
+std::expected<int, std::string> LockDirectory(const std::string& dir, int lock) {
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if (error) {
+        return DumpError("create dump directory", dir, error);
+    }
+    const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return DumpError("open dump directory", dir, FileError());
+    }
+    if (flock(fd, lock | LOCK_NB) < 0) {
+        error = FileError();
+        close(fd);
+        return DumpError("lock dump directory", dir, error);
+    }
+    return fd;
+}
+
+// Readers (including listen restarting from config.toml) see a complete file at rename.
+std::expected<void, std::string> ReplaceFile(const std::string& path, std::string_view contents) {
+    std::string temporary = path + ".XXXXXX";
+    const int fd = mkstemp(temporary.data());
+    if (fd < 0) {
+        return DumpError("create temporary dump file", path, FileError());
+    }
+    std::error_code error;
+    while (!contents.empty()) {
+        const auto count = write(fd, contents.data(), contents.size());
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            error = count < 0 ? FileError() : std::make_error_code(std::errc::io_error);
+            break;
+        }
+        contents.remove_prefix(static_cast<std::size_t>(count));
+    }
+    if (close(fd) < 0 && !error) error = FileError();
+    if (!error && rename(temporary.c_str(), path.c_str()) < 0) error = FileError();
+    if (error) {
+        unlink(temporary.c_str());
+        return DumpError("write dump file", path, error);
+    }
+    return {};
+}
+
+constexpr std::string_view kIndexHeader =
+    "strategy\tvariant\tslot_id\tdump_path\tstatus\tfills\trealized_pnl\tpnl\t"
+    "hypothetical_close_pnl\tpnl_currency\terror";
+
+// A standalone replay can overwrite a slot that belongs to the last indexed run.
+std::expected<bool, std::string> IndexContainsSlot(const std::string& path, std::uint32_t id) {
+    std::ifstream input(path);
+    if (!input) {
+        if (errno == ENOENT) return false;
+        return DumpError("read dump index", path, FileError());
+    }
+    std::string line;
+    if (!std::getline(input, line) || line != kIndexHeader) {
+        return DumpError("unrecognized dump index", path);
+    }
+    const auto slot_id = std::to_string(id);
+    while (std::getline(input, line)) {
+        std::istringstream row(line);
+        std::string field;
+        if (!std::getline(row, field, '\t') || !std::getline(row, field, '\t') || !std::getline(row, field, '\t'))
+            return DumpError("malformed dump index", path);
+        if (field == slot_id) return true;
+    }
+    if (!input.eof()) return DumpError("read dump index", path);
+    return false;
+}
+
+void WriteAmount(std::ostream& out, std::optional<double> amount) {
+    if (amount) out << *amount;
+    else out << '-';
+}
+
 std::expected<void, std::string> CloseOutput(std::ofstream& out, const std::string& path) {
     if (out.is_open()) {
         out.close();
@@ -67,6 +148,72 @@ std::expected<void, std::string> CloseOutput(std::ofstream& out, const std::stri
 }
 
 }  // namespace
+
+PopulationDump::~PopulationDump() {
+    if (directory_fd_ >= 0) close(directory_fd_);
+}
+
+std::expected<void, std::string> PopulationDump::Begin() {
+    if (directory_fd_ >= 0) return {};
+    if (cfg_.slots.empty()) return std::unexpected("cannot dump an empty population");
+    const auto dir = PopulationDirectory(cfg_.slots.front());
+    const auto config_path = dir + "/" + dump_files::config;
+    std::ostringstream config;
+    if (cfg_.multi) {
+        try {
+            WritePopulationConfig(config, cfg_);
+        } catch (const std::exception& ex) {
+            return std::unexpected("serialize " + config_path + ": " + ex.what());
+        }
+        if (!config) return DumpError("serialize population config", config_path);
+    }
+    auto fd = LockDirectory(dir, cfg_.multi ? LOCK_EX : LOCK_SH);
+    if (!fd) return std::unexpected(fd.error());
+    directory_fd_ = *fd;
+    const auto path = dir + "/" + dump_files::index;
+    // An old final index must not advertise success while new slot files are being written.
+    std::expected<void, std::string> status;
+    const auto invalidate = cfg_.multi ? std::expected<bool, std::string>(true)
+                                       : IndexContainsSlot(path, cfg_.slots.front().slot_id);
+    if (!invalidate) status = std::unexpected(invalidate.error());
+    else if (*invalidate && unlink(path.c_str()) < 0 && errno != ENOENT)
+        status = DumpError("remove old dump index", path, FileError());
+    else if (cfg_.multi)
+        status = ReplaceFile(config_path, config.view());
+    if (!status) {
+        close(directory_fd_);
+        directory_fd_ = -1;
+    }
+    return status;
+}
+
+std::expected<void, std::string> PopulationDump::Finish(std::span<const SlotDumpResult> results) {
+    if (directory_fd_ < 0) return std::unexpected("population dump has not begun");
+    if (!cfg_.multi) return {};
+    if (results.size() != cfg_.slots.size()) return std::unexpected("population dump result count mismatch");
+    std::unordered_map<std::uint32_t, const SlotDumpResult*> by_id;
+    for (const auto& row : results) by_id.emplace(row.slot_id, &row);
+    std::ostringstream out;
+    out << kIndexHeader << '\n';
+    for (const auto& slot : cfg_.slots) {
+        const auto it = by_id.find(slot.slot_id);
+        if (it == by_id.end()) return std::unexpected("missing dump result for slot " + std::to_string(slot.slot_id));
+        const auto& row = *it->second;
+        const auto& m = row.metrics;
+        out << slot.strategy_name << '\t' << slot.variant_name << '\t' << slot.slot_id << '\t'
+            << slot.slot_id << "/\t" << row.status << '\t' << m.fills << '\t' << m.realized_pnl << '\t';
+        WriteAmount(out, m.pnl);
+        out << '\t';
+        WriteAmount(out, m.hypothetical_close_pnl);
+        // A path or an exception message can contain line breaks or tabs.
+        auto error = row.error;
+        std::ranges::replace_if(error, [](char c) { return c == '\r' || c == '\n' || c == '\t'; }, ' ');
+        out << '\t' << slot.pnl_currency << '\t' << error << '\n';
+    }
+    const auto path = PopulationDirectory(cfg_.slots.front()) + "/" + dump_files::index;
+    if (!out) return DumpError("serialize dump index", path);
+    return ReplaceFile(path, out.view());
+}
 
 SessionDump::SessionDump(const Config& cfg, double tick_size) : cfg_(cfg), tick_size_(tick_size) {}
 
@@ -86,8 +233,7 @@ SessionDump::~SessionDump() {
 }
 
 std::string SessionDump::Dir(std::uint32_t slot_id) const {
-    const std::string root = cfg_.dump_dir.empty() ? "dump" : cfg_.dump_dir;
-    return root + "/" + cfg_.population_id + "/" + std::to_string(slot_id);
+    return PopulationDirectory(cfg_) + "/" + std::to_string(slot_id);
 }
 
 std::string SessionDump::LogPath(std::uint32_t slot_id, std::ofstream Slot::*stream) const {
@@ -103,20 +249,9 @@ std::expected<void, std::string> SessionDump::BeginSlot(std::uint32_t slot_id, S
         return {};
     }
     const std::string dir = Dir(slot_id);
+    auto fd = LockDirectory(dir, LOCK_EX);
+    if (!fd) return std::unexpected(fd.error());
     std::error_code error;
-    std::filesystem::create_directories(dir, error);
-    if (error) {
-        return DumpError("create dump directory", dir, error);
-    }
-    const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) {
-        return DumpError("open dump directory", dir, FileError());
-    }
-    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
-        error = FileError();
-        close(fd);
-        return DumpError("lock dump directory", dir, error);
-    }
     // These files describe the current session. Some are only emitted in full mode,
     // or only when a particular strategy/approximation is active.
     const auto remove_old_file = [&](const char* name) -> std::expected<void, std::string> {
@@ -137,17 +272,18 @@ std::expected<void, std::string> SessionDump::BeginSlot(std::uint32_t slot_id, S
         }
         return {};
     };
-    auto status = remove_old_file("summary.txt");
+    auto status = remove_old_file(dump_files::summary);
+    if (status) status = remove_old_file(dump_files::model);
     for (const auto& log : kDiagnosticLogs) {
         if (status) {
             status = remove_old_file(log.name);
         }
     }
     if (!status) {
-        close(fd);
+        close(*fd);
         return status;
     }
-    slot.directory_fd = fd;
+    slot.directory_fd = *fd;
     return {};
 }
 
@@ -613,7 +749,7 @@ std::expected<void, std::string> SessionDump::WriteTrades(std::uint32_t slot_id,
     if (slot.pending_fills.empty() && (!final_pass || slot.trade_bytes != 0)) {
         return {};
     }
-    const std::string path = Dir(slot_id) + "/trades_" + Mode(cfg_) + ".tsv";
+    const std::string path = Dir(slot_id) + "/" + dump_files::Trades(Mode(cfg_));
     const bool append = slot.trade_bytes != 0;
     if (append && slot.retry_trades) {
         // A failed write may have left a partial batch on disk.
@@ -685,45 +821,50 @@ std::expected<void, std::string> SessionDump::WriteTrades(std::uint32_t slot_id,
     return {};
 }
 
+SlotDumpMetrics SessionDump::Metrics(std::uint32_t slot_id) const {
+    SlotDumpMetrics metrics;
+    const auto it = slots_.find(slot_id);
+    if (it == slots_.end()) return metrics;
+    const auto& slot = it->second;
+    metrics.fills = slot.fill_count;
+    for (const auto& id : slot.first_fill_order) {
+        const auto& holding = slot.positions.at(id);
+        metrics.cash += holding.cash;
+        metrics.realized_pnl += holding.realized;
+        if (holding.qty == 0) {
+            continue;
+        }
+        ++metrics.open_positions;
+        if (metrics.hypothetical_close_pnl) {
+            const auto& side = holding.qty > 0 ? holding.last_bids : holding.last_asks;
+            const double fee = holding.option ? cfg_.OptionExitCommission(id) : cfg_.futures_fee_per_contract;
+            const auto flow = CloseCashFlow(holding.qty, side, tick_size_, holding.scale, fee, holding.option);
+            if (flow) {
+                *metrics.hypothetical_close_pnl += *flow;
+            } else {
+                metrics.hypothetical_close_pnl.reset();
+            }
+        }
+        if (!holding.mark) {
+            metrics.pnl.reset();
+        } else if (metrics.pnl) {
+            *metrics.pnl += holding.qty * *holding.mark * holding.scale;
+        }
+    }
+    if (metrics.pnl) *metrics.pnl += metrics.cash;
+    if (metrics.hypothetical_close_pnl) *metrics.hypothetical_close_pnl += metrics.cash;
+    return metrics;
+}
+
 std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id, const Slot& slot,
-                                                           const VolMisprice& strategy) const {
-    const std::string path = Dir(slot_id) + "/summary.txt";
+                                                           const VolMisprice* strategy) const {
+    const std::string path = Dir(slot_id) + "/" + dump_files::summary;
     errno = 0;
     std::ofstream out(path, std::ios::trunc);
     if (!out) {
         return DumpError("open dump file", path, FileError());
     }
-    double cash = 0;
-    double realized = 0;
-    double pnl = 0;
-    bool marked = true;
-    std::optional<double> close_cash_flow = 0.0;
-    int open_positions = 0;
-    for (const auto& id : slot.first_fill_order) {
-        const auto& holding = slot.positions.at(id);
-        cash += holding.cash;
-        realized += holding.realized;
-        if (holding.qty == 0) {
-            continue;
-        }
-        ++open_positions;
-        if (close_cash_flow) {
-            const auto& side = holding.qty > 0 ? holding.last_bids : holding.last_asks;
-            const double fee = holding.option ? cfg_.OptionExitCommission(id) : cfg_.futures_fee_per_contract;
-            const auto flow = CloseCashFlow(holding.qty, side, tick_size_, holding.scale, fee, holding.option);
-            if (flow) {
-                *close_cash_flow += *flow;
-            } else {
-                close_cash_flow.reset();
-            }
-        }
-        if (!holding.mark) {
-            marked = false;
-            continue;
-        }
-        pnl += holding.qty * *holding.mark * holding.scale;
-    }
-    pnl += cash;
+    const auto metrics = Metrics(slot_id);
     const double span_s = (static_cast<double>(slot.last_fill_time) -
                            static_cast<double>(slot.first_fill_time)) / 1e9;
     out << "mode " << Mode(cfg_) << "\n";
@@ -732,7 +873,7 @@ std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id
     out << "fills " << slot.fill_count << "\n";
     if (cfg_.entry_allocation == EntryAllocation::Portfolio) {
         out << "portfolio_management " << PortfolioManagementName(cfg_.portfolio_management) << "\n";
-        out << "portfolio_status " << strategy.portfolio_status << "\n";
+        out << "portfolio_status " << (strategy ? strategy->portfolio_status : "uninitialized") << "\n";
     }
     out << "pnl_currency " << cfg_.pnl_currency << "\n"
         << "option_commission " << slot.option_commission << "\n"
@@ -740,33 +881,29 @@ std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id
         << "actual_option_spread_cost " << (slot.option_fills_without_mid ? NAN : slot.option_spread) << "\n"
         << "actual_option_total_cost " << (slot.option_fills_without_mid ? NAN : slot.option_spread + slot.option_commission)
         << "\n";
-    out << "cash " << cash << "\n";
-    out << "realized_pnl " << realized << "\n";
-    if (marked) {
-        out << "pnl " << pnl << "\n";
-    } else {
-        out << "pnl -\n";
-        out << "note open_unmarked\n";
-    }
-    if (close_cash_flow) {
-        out << "hypothetical_close_pnl " << cash + *close_cash_flow << "\n";
-    } else {
-        out << "hypothetical_close_pnl -\n";
-    }
+    out << "cash " << metrics.cash << "\n";
+    out << "realized_pnl " << metrics.realized_pnl << "\n";
+    out << "pnl ";
+    WriteAmount(out, metrics.pnl);
+    out << '\n';
+    if (!metrics.pnl) out << "note open_unmarked\n";
+    out << "hypothetical_close_pnl ";
+    WriteAmount(out, metrics.hypothetical_close_pnl);
+    out << '\n';
     out << "peak_long_option_premium_quote " << slot.peak_long_premium << "\n";
     out << "peak_long_option_premium " << slot.peak_premium_pnl << "\n";
-    if (marked && slot.peak_premium_pnl > 0 && !slot.short_option_opened) {
-        out << "pnl_pct_on_peak_long_option_premium " << 100 * pnl / slot.peak_premium_pnl << "\n";
+    if (metrics.pnl && slot.peak_premium_pnl > 0 && !slot.short_option_opened) {
+        out << "pnl_pct_on_peak_long_option_premium " << 100 * *metrics.pnl / slot.peak_premium_pnl << "\n";
     } else {
         out << "pnl_pct_on_peak_long_option_premium -\n";
     }
-    if (slot.unit_scale && marked && slot.peak_long_premium > 0.0 && !slot.short_option_opened) {
-        out << "pnl_pct_on_peak_long_option_premium_quote " << 100.0 * pnl / slot.peak_long_premium << "\n";
+    if (slot.unit_scale && metrics.pnl && slot.peak_long_premium > 0.0 && !slot.short_option_opened) {
+        out << "pnl_pct_on_peak_long_option_premium_quote " << 100.0 * *metrics.pnl / slot.peak_long_premium << "\n";
     } else {
         out << "pnl_pct_on_peak_long_option_premium_quote -\n";
     }
-    out << "open_positions " << open_positions << "\n";
-    if (open_positions > 0) {
+    out << "open_positions " << metrics.open_positions << "\n";
+    if (metrics.open_positions > 0) {
         out << "note negative_pnl_only_after_sale\n";
     }
     for (const auto& id : slot.first_fill_order) {
@@ -791,22 +928,24 @@ std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id
         << "residual_delta_pnl_increments " << risk.increments << "\n"
         << "residual_delta_pnl_increment_variance "
         << (risk.increments > 1 ? risk.increment_m2 / (risk.increments - 1) : NAN) << "\n";
-    out << "fair_vol " << strategy.fair_vol << "\n";
-    out << "kalman_level " << strategy.filter.level << "\n";
-    out << "smile_restricted_ticks " << strategy.restricted_ticks << "\n";
-    out << "smile_blocked_option_targets " << strategy.blocked_option_targets << "\n";
-    const auto write_grid = [&](const char* grid, const SmileGridReport& report) {
-        const auto write_rule = [&](const char* rule, const PriceViolations& violations) {
-            out << "smile_" << grid << "_" << rule << "_count " << violations.count << "\n";
-            out << "smile_" << grid << "_" << rule << "_max_error " << violations.max_error << "\n";
+    if (strategy) {
+        out << "fair_vol " << strategy->fair_vol << "\n";
+        out << "kalman_level " << strategy->filter.level << "\n";
+        out << "smile_restricted_ticks " << strategy->restricted_ticks << "\n";
+        out << "smile_blocked_option_targets " << strategy->blocked_option_targets << "\n";
+        const auto write_grid = [&](const char* grid, const SmileGridReport& report) {
+            const auto write_rule = [&](const char* rule, const PriceViolations& violations) {
+                out << "smile_" << grid << "_" << rule << "_count " << violations.count << "\n";
+                out << "smile_" << grid << "_" << rule << "_max_error " << violations.max_error << "\n";
+            };
+            out << "smile_" << grid << "_invalid " << report.invalid << "\n";
+            write_rule("bounds", report.bounds);
+            write_rule("vertical", report.vertical);
+            write_rule("butterfly", report.butterfly);
         };
-        out << "smile_" << grid << "_invalid " << report.invalid << "\n";
-        write_rule("bounds", report.bounds);
-        write_rule("vertical", report.vertical);
-        write_rule("butterfly", report.butterfly);
-    };
-    write_grid("nodes", strategy.validation_totals.nodes);
-    write_grid(strategy.use_svi ? "svi" : "spline", strategy.validation_totals.spline);
+        write_grid("nodes", strategy->validation_totals.nodes);
+        write_grid(strategy->use_svi ? "svi" : "spline", strategy->validation_totals.spline);
+    }
     if (slot.fill_count >= 2 && span_s > 0.0) {
         out << "mean_gap_s " << span_s / static_cast<double>(slot.fill_count - 1) << "\n";
         out << "fills_per_s " << static_cast<double>(slot.fill_count) / span_s << "\n";
@@ -820,7 +959,7 @@ std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id
 }
 
 std::expected<void, std::string> SessionDump::WriteConfig(std::uint32_t slot_id) const {
-    const std::string path = Dir(slot_id) + "/config.toml";
+    const std::string path = Dir(slot_id) + "/" + dump_files::config;
     errno = 0;
     std::ofstream out(path, std::ios::trunc);
     if (!out) {
@@ -832,7 +971,7 @@ std::expected<void, std::string> SessionDump::WriteConfig(std::uint32_t slot_id)
 
 std::expected<void, std::string> SessionDump::WriteModel(std::uint32_t slot_id,
                                                          const VolMisprice& strategy) const {
-    const std::string path = Dir(slot_id) + "/model.toml";
+    const std::string path = Dir(slot_id) + "/" + dump_files::model;
     errno = 0;
     std::ofstream out(path, std::ios::trunc);
     if (!out) {
@@ -860,8 +999,12 @@ std::expected<void, std::string> SessionDump::WriteModel(std::uint32_t slot_id,
 }
 
 std::expected<void, std::string> SessionDump::Finish(const VolMisprice& strategy) {
+    return Finish(&strategy);
+}
+
+std::expected<void, std::string> SessionDump::Finish(const VolMisprice* strategy) {
     if (slots_.empty()) {
-        slots_.emplace(1, Slot{});
+        slots_.try_emplace(cfg_.slot_id);
     }
     std::expected<void, std::string> result;
     for (auto& [slot_id, slot] : slots_) {
@@ -882,8 +1025,8 @@ std::expected<void, std::string> SessionDump::Finish(const VolMisprice& strategy
         if (status) {
             status = WriteConfig(slot_id);
         }
-        if (status) {
-            status = WriteModel(slot_id, strategy);
+        if (status && strategy) {
+            status = WriteModel(slot_id, *strategy);
         }
         if (status) {
             status = WriteSummary(slot_id, slot, strategy);

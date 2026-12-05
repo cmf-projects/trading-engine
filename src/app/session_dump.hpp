@@ -6,6 +6,7 @@
 #include "book/book.hpp"
 #include "strategy/gamma_scalping/option_spread.hpp"
 #include "config/config.hpp"
+#include "config/dump_files.hpp"
 #include "consumer/orders.hpp"
 #include "strategy/gamma_scalping/vol_misprice.hpp"
 #include "transport/bus_messages.hpp"
@@ -14,11 +15,41 @@
 #include <cstdint>
 #include <expected>
 #include <fstream>
+#include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace te {
+
+struct SlotDumpMetrics {
+    std::size_t fills = 0, open_positions = 0;
+    double cash = 0, realized_pnl = 0;
+    std::optional<double> pnl = 0.0, hypothetical_close_pnl = 0.0;
+};
+
+struct SlotDumpResult {
+    std::uint32_t slot_id;
+    std::string status, error;
+    SlotDumpMetrics metrics;
+};
+
+// Hold the root lock throughout the session, including checkpoint and slot finalization.
+class PopulationDump {
+public:
+    explicit PopulationDump(const PopulationConfig& cfg) : cfg_(cfg) {}
+    ~PopulationDump();
+    PopulationDump(const PopulationDump&) = delete;
+    PopulationDump& operator=(const PopulationDump&) = delete;
+
+    [[nodiscard]] std::expected<void, std::string> Begin();
+    [[nodiscard]] std::expected<void, std::string> Finish(std::span<const SlotDumpResult> results);
+
+private:
+    PopulationConfig cfg_;
+    int directory_fd_ = -1;
+};
 
 class SessionDump {
 public:
@@ -43,6 +74,9 @@ public:
     void NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy);
     void NoteRisk(const SlotBooks&, std::uint64_t, const VolMisprice&, const Position&, const ChainQuote&);
     [[nodiscard]] std::expected<void, std::string> Finish(const VolMisprice& strategy);
+    // A failed strategy initialization has executions and config to report, but no model.
+    [[nodiscard]] std::expected<void, std::string> Finish(const VolMisprice* strategy);
+    [[nodiscard]] SlotDumpMetrics Metrics(std::uint32_t slot_id) const;
 
 private:
     struct Fill {
@@ -103,13 +137,13 @@ private:
         std::ofstream Slot::*stream;
     };
     static constexpr std::array kDiagnosticLogs{
-        DiagnosticLog{"svi_fits.tsv", &Slot::svi_log},
-        DiagnosticLog{"hedge_risk.tsv", &Slot::risk_log},
-        DiagnosticLog{"gamma_scores.tsv", &Slot::gamma_log},
-        DiagnosticLog{"option_spread_estimates.tsv", &Slot::spread_log},
-        DiagnosticLog{"gamma_exit.tsv", &Slot::exit_log},
-        DiagnosticLog{"portfolio_decisions.tsv", &Slot::portfolio_log},
-        DiagnosticLog{"portfolio_orders.tsv", &Slot::portfolio_order_log},
+        DiagnosticLog{dump_files::svi, &Slot::svi_log},
+        DiagnosticLog{dump_files::risk, &Slot::risk_log},
+        DiagnosticLog{dump_files::gamma, &Slot::gamma_log},
+        DiagnosticLog{dump_files::spreads, &Slot::spread_log},
+        DiagnosticLog{dump_files::exit, &Slot::exit_log},
+        DiagnosticLog{dump_files::portfolio, &Slot::portfolio_log},
+        DiagnosticLog{dump_files::portfolio_orders, &Slot::portfolio_order_log},
     };
 
     std::ofstream& PortfolioOrders(std::uint32_t slot_id);
@@ -118,7 +152,7 @@ private:
     Slot& SlotFor(std::uint32_t slot_id);
     [[nodiscard]] std::expected<void, std::string> WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass);
     [[nodiscard]] std::expected<void, std::string> WriteSummary(std::uint32_t slot_id, const Slot& slot,
-                                                               const VolMisprice& strategy) const;
+                                                               const VolMisprice* strategy) const;
     [[nodiscard]] std::expected<void, std::string> WriteConfig(std::uint32_t slot_id) const;
     [[nodiscard]] std::expected<void, std::string> WriteModel(std::uint32_t slot_id,
                                                              const VolMisprice& strategy) const;

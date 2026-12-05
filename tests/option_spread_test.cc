@@ -1,5 +1,6 @@
 #include "app/session_dump.hpp"
 #include "strategy/gamma_scalping/option_spread.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -427,6 +428,82 @@ void TestDumpReuseAndFinalFailure() {
     }
     std::filesystem::remove_all(dir);
 }
+
+void TestPopulationDumpAndRestart() {
+    char dir[] = "/tmp/population-dump-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    const auto root = std::filesystem::path(dir) / "comparison";
+    const auto config = root / "config.toml";
+    const auto index = root / "strategies.tsv";
+    std::filesystem::create_directories(root);
+    // Exercise the case where the input is the very file that Begin will replace.
+    std::ofstream(config) << "[population]\npopulation_id='comparison'\nuds_path='/tmp/test.sock'\n"
+                          << "fut_dataset='futures'\nopt_dataset='options'\n"
+                          << "[run]\nmode='train'\ndump_dir='" << dir << "'\n"
+                          << "[strategies.sample.variants.traded]\nslot_id=7\nstrategy.dump.batch_trades=2\n"
+                          << "[strategies.sample.variants.idle]\nslot_id=8\n";
+    const auto population = te::LoadPopulationConfig(config.string());
+    const te::PopulationConfig legacy{{population.slots.front()}, false};
+    {
+        te::PopulationDump dump(population);
+        CHECK(dump.Begin());
+        CHECK(!std::filesystem::exists(index));
+        CHECK(!te::PopulationDump(population).Begin());
+        CHECK(!te::PopulationDump(legacy).Begin());
+        std::vector<te::SlotDumpResult> rows;
+        te::VolMisprice strategy;
+        for (const auto& cfg : population.slots) {
+            te::SessionDump slot(cfg, 1);
+            CHECK(slot.Begin(cfg.slot_id));
+            if (cfg.slot_id == 7) {
+                slot.NoteFill(7, 100, 1, "future", 2, {10, 0}, {.sign = 1, .decision_mid = 10});
+                slot.NoteFill(7, 101, 2, "future", 1, {12, 0}, {.sign = -1, .decision_mid = 12});
+                slot.NoteFill(7, 102, 3, "future", 1, {13, 0}, {.sign = -1, .decision_mid = 13});
+            }
+            CHECK(slot.Finish(strategy));
+            rows.push_back({cfg.slot_id, "ok", {}, slot.Metrics(cfg.slot_id)});
+        }
+        std::ranges::reverse(rows);  // Finalization order need not match config order.
+        CHECK(dump.Finish(rows));
+    }
+    const auto saved = te::LoadPopulationConfig(config.string());
+    CHECK(saved.multi && saved.slots.size() == 2);
+    CHECK(Read(index).find("sample\ttraded\t7\t7/\tok\t3\t5\t5\t5\tQUOTE\t\n") != std::string::npos);
+    CHECK(Read(index).find("sample\tidle\t8\t8/\tok\t0\t0\t0\t0\tQUOTE\t\n") != std::string::npos);
+    CHECK(Read(root / "7" / "summary.txt").find("\nfills 3\n") != std::string::npos);
+    CHECK(Read(root / "7" / "trades_train.tsv").find("\nfill\t102\t3\t") != std::string::npos);
+    CHECK(Read(root / "8" / "trades_train.tsv").find("\nfill\t") == std::string::npos);
+    CHECK(Read(root / "8" / "summary.txt").find("\nfills 0\n") != std::string::npos);
+    {
+        auto unrelated = legacy;
+        unrelated.slots.front().slot_id = 42;
+        te::PopulationDump other(unrelated);
+        CHECK(other.Begin() && std::filesystem::exists(index));
+        te::PopulationDump single(legacy);
+        CHECK(single.Begin());
+        CHECK(!std::filesystem::exists(index));
+        CHECK(!te::PopulationDump(saved).Begin());
+        CHECK(single.Finish({}));
+    }
+    {
+        te::PopulationDump restart(saved);
+        CHECK(restart.Begin());
+        CHECK(!std::filesystem::exists(index));
+        CHECK(te::LoadPopulationConfig(config.string()).slots.size() == 2);
+        const te::SlotDumpResult interrupted[] = {
+            {7, "incomplete", "transport\tfailed\nat tick", {}}, {8, "error", "failed checkpoint", {}}};
+        // Prevent the rename. Its temporary file is cleaned up and the index can be retried.
+        std::filesystem::create_directory(index);
+        CHECK(!restart.Finish(interrupted));
+        CHECK(std::filesystem::remove(index));
+        CHECK(restart.Finish(interrupted));
+        CHECK(Read(index).find("\tQUOTE\ttransport failed at tick\n") != std::string::npos);
+        CHECK(Read(index).find("8\t8/\terror\t0\t0\t0\t0\tQUOTE\tfailed checkpoint\n") != std::string::npos);
+        for (const auto& entry : std::filesystem::directory_iterator(root))
+            CHECK(!entry.path().filename().string().starts_with("strategies.tsv."));
+    }
+    std::filesystem::remove_all(dir);
+}
 } // namespace
 int main() {
     TestExpected();
@@ -438,5 +515,6 @@ int main() {
     TestHedgeRiskUsesExecutedPosition();
     TestDeltaPnlIncludesUnchangedMid();
     TestDumpReuseAndFinalFailure();
+    TestPopulationDumpAndRestart();
     return failures ? 1 : 0;
 }

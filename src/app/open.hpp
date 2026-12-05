@@ -1,6 +1,6 @@
 #pragma once
 
-// Build BusOpen: one future file and one option file, plus one slot from Config.
+// Build BusOpen: one future file and one option file, plus one row per configured slot.
 // Symbols are registered later, when their first row arrives.
 
 #include "config/config.hpp"
@@ -16,5 +16,7 @@ namespace te {
 [[nodiscard]] std::expected<void, std::string> ValidateFeedConfig(const Config& cfg);
 
 [[nodiscard]] transport::BusOpen MakeOpen(const Config& cfg);
+
+[[nodiscard]] transport::BusOpen MakeOpen(const PopulationConfig& population);
 
 }  // namespace te

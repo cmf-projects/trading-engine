@@ -1,4 +1,4 @@
-#include "config/config.hpp"
+#include "config/config_table.hpp"
 
 #include <toml++/toml.hpp>
 
@@ -11,9 +11,9 @@
 #include <string>
 
 namespace te {
-namespace {
+namespace detail {
 
-[[nodiscard]] bool IsPopulationId(const std::string& id) {
+[[nodiscard]] bool IsIdentifier(const std::string& id) {
     if (id.empty()) {
         return false;
     }
@@ -26,6 +26,17 @@ namespace {
     }
     return true;
 }
+
+std::uint32_t ReadSlotId(const toml::table& table) {
+    const auto* value = table["slot_id"].as_integer();
+    if (!value || value->get() <= 0 || value->get() > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::runtime_error("slot_id must be a positive uint32 integer");
+    }
+    return static_cast<std::uint32_t>(value->get());
+}
+
+}  // namespace detail
+namespace {
 
 [[nodiscard]] std::string RequiredString(const toml::table& table, const char* key) {
     const auto* value = table[key].as_string();
@@ -150,24 +161,28 @@ void ReadHedgeCost(const toml::table& root, HedgeCostSettings& cfg) {
 
 }  // namespace
 
-Config LoadConfig(const std::string& path) {
+toml::table detail::ReadToml(const std::string& path) {
     if (!std::filesystem::exists(path)) {
         throw std::runtime_error(path + ": config file not found");
     }
 
-    toml::table table;
     try {
-        table = toml::parse_file(path);
+        return toml::parse_file(path);
     } catch (const toml::parse_error& ex) {
         throw std::runtime_error(path + ": " + std::string(ex.description()));
     }
+}
 
+Config detail::ParseConfig(const toml::table& table, bool strict) {
     Config cfg;
+    if (table.contains("slot_id")) cfg.slot_id = ReadSlotId(table);
+    cfg.strategy_name = OptionalString(table, "strategy_name", {});
+    cfg.variant_name = OptionalString(table, "variant_name", {});
     ReadHedgeCost(table, cfg.hedge_cost);
     cfg.smile = ReadSmileSettings(table);
     cfg.uds_path = RequiredString(table, "uds_path");
     cfg.population_id = RequiredString(table, "population_id");
-    if (!IsPopulationId(cfg.population_id)) {
+    if (!IsIdentifier(cfg.population_id)) {
         throw std::runtime_error("toml: population_id must match [A-Za-z0-9_-]+");
     }
     cfg.dataset = OptionalString(table, "dataset", cfg.dataset);
@@ -193,6 +208,10 @@ Config LoadConfig(const std::string& path) {
             if (!strategy->contains(key)) {
                 return;
             }
+            if (strict && (!(*strategy)[key].is_number() ||
+                           !std::isfinite((*strategy)[key].value_or(std::numeric_limits<double>::quiet_NaN())))) {
+                throw std::runtime_error(std::string("strategy.") + key + " must be a finite number");
+            }
             if (const auto value = (*strategy)[key].value<double>()) {
                 slot = *value;
                 return;
@@ -202,6 +221,10 @@ Config LoadConfig(const std::string& path) {
             }
         };
         auto integer = [&](const char* key, int& slot) {
+            if (strict && strategy->contains(key) &&
+                (!(*strategy)[key].is_integer() || !(*strategy)[key].value<int>())) {
+                throw std::runtime_error(std::string("strategy.") + key + " must be an integer within range");
+            }
             if (const auto value = (*strategy)[key].value<std::int64_t>()) {
                 slot = static_cast<int>(*value);
             }
@@ -340,7 +363,7 @@ Config LoadConfig(const std::string& path) {
             }
             cfg.full_diagnostics = diagnostics == "full";
             cfg.pnl_currency = OptionalString(*dump, "pnl_currency", cfg.pnl_currency);
-            if (!IsPopulationId(cfg.pnl_currency)) {
+            if (!IsIdentifier(cfg.pnl_currency)) {
                 throw std::runtime_error("invalid pnl_currency identifier");
             }
             const auto amount = [](const toml::node& node, const char* key, bool allow_zero) {
@@ -378,6 +401,10 @@ Config LoadConfig(const std::string& path) {
             if (const auto* dir = (*dump)["dir"].as_string()) {
                 cfg.dump_dir = dir->get();
             }
+            if (strict && dump->contains("batch_trades") &&
+                (!(*dump)["batch_trades"].is_integer() || !(*dump)["batch_trades"].value<int>())) {
+                throw std::runtime_error("strategy.dump.batch_trades must be an integer within range");
+            }
             if (const auto batch = (*dump)["batch_trades"].value<std::int64_t>()) {
                 cfg.dump_batch_trades = static_cast<int>(*batch);
             }
@@ -387,7 +414,7 @@ Config LoadConfig(const std::string& path) {
     return cfg;
 }
 
-void WriteConfig(std::ostream& out, const Config& cfg) {
+toml::table detail::ConfigTable(const Config& cfg, bool include_strategy) {
     toml::table root{
         {"uds_path", cfg.uds_path},
         {"population_id", cfg.population_id},
@@ -409,6 +436,9 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
             }},
         }},
     };
+    if (cfg.slot_id != 1 || !cfg.strategy_name.empty()) root.insert("slot_id", cfg.slot_id);
+    if (!cfg.strategy_name.empty()) root.insert("strategy_name", cfg.strategy_name);
+    if (!cfg.variant_name.empty()) root.insert("variant_name", cfg.variant_name);
     for (const auto& [key, value] : {std::pair{"dataset", &cfg.dataset},
                                      std::pair{"fut_dataset", &cfg.fut_dataset},
                                      std::pair{"opt_dataset", &cfg.opt_dataset}}) {
@@ -436,7 +466,7 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
     }
     root.insert("market_time", std::move(market_time));
 
-    if (cfg.has_strategy) {
+    if (cfg.has_strategy || include_strategy) {
         toml::table strategy{
             {"mode", cfg.strategy_mode},
             {"entry_mode", cfg.entry_mode == EntryMode::ExpectedPnl ? "expected_pnl" : "iv_gap"},
@@ -500,7 +530,15 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
         strategy.insert("dump", std::move(dump));
         root.insert("strategy", std::move(strategy));
     }
-    out << root << '\n';
+    return root;
+}
+
+Config LoadConfig(const std::string& path) {
+    return detail::ParseConfig(detail::ReadToml(path));
+}
+
+void WriteConfig(std::ostream& out, const Config& cfg) {
+    out << detail::ConfigTable(cfg) << '\n';
 }
 
 }  // namespace te

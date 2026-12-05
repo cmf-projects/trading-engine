@@ -1,6 +1,8 @@
 #include "config/config.hpp"
 
+#include <algorithm>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -348,6 +350,160 @@ void TestGammaMultipliers() {
     ExpectThrow(hdr + "option_multipliers={put=nan}", "multiplier");
     ExpectThrow(hdr + "option_multiplier='50'", "multiplier");
 }
+std::string EffectiveText(const te::Config& cfg) {
+    std::ostringstream out;
+    te::WriteConfig(out, cfg);
+    return out.str();
+}
+
+std::string PopulationText(const te::PopulationConfig& cfg) {
+    std::ostringstream out;
+    te::WritePopulationConfig(out, cfg);
+    return out.str();
+}
+
+te::PopulationConfig PopulationFrom(const std::string& body) {
+    const auto path = WriteTemp(body);
+    try {
+        auto cfg = te::LoadPopulationConfig(path);
+        ::unlink(path.c_str());
+        return cfg;
+    } catch (...) {
+        ::unlink(path.c_str());
+        throw;
+    }
+}
+
+const std::string shared = "[population]\nuds_path='/tmp/s'\npopulation_id='compare'\nfut_dataset='f'\nopt_dataset='o'\n";
+
+void TestPopulationExample() {
+    auto legacy = PopulationFrom("uds_path='/tmp/s'\npopulation_id='compare'\n");
+    CHECK(!legacy.multi && legacy.slots.size() == 1 && legacy.slots[0].slot_id == 1);
+    CHECK(legacy.slots[0].smile.dynamics.model_path == "smile_dynamics.json");
+
+    const auto example = std::filesystem::path(__FILE__).parent_path().parent_path() / "options/engine-multi.example.toml";
+    const auto population = te::LoadPopulationConfig(example.string());
+    CHECK(population.multi && population.slots.size() == 4);
+    const auto& slots = population.slots;
+    CHECK(slots[0].slot_id == 1 && slots[0].strategy_name == "single" && slots[0].variant_name == "analytical");
+    CHECK(slots[1].slot_id == 2 && slots[1].strategy_name == "single" && slots[1].variant_name == "mc");
+    CHECK(slots[2].slot_id == 7 && slots[2].strategy_name == "portfolio" && slots[2].variant_name == "fast_mc");
+    CHECK(slots[3].slot_id == 8 && slots[3].strategy_name == "portfolio" && slots[3].variant_name == "off");
+    for (const auto& cfg : slots) {
+        CHECK(cfg.strategy_mode == "train");
+        CHECK(cfg.qty == (cfg.slot_id <= 2 ? 10 : 50));
+        CHECK(cfg.holding_seconds == (cfg.slot_id <= 2 ? 3600 : 14400));
+        CHECK(cfg.entry_allocation == (cfg.slot_id <= 2 ? te::EntryAllocation::Single : te::EntryAllocation::Portfolio));
+        CHECK(cfg.smile.greeks_mode == (cfg.slot_id <= 2 ? "market" : "effective"));
+        CHECK(cfg.smile.dynamics.mode == (cfg.slot_id <= 2 ? "disabled" : "train"));
+        CHECK(cfg.hedge_cost.time_step_seconds == (cfg.slot_id <= 2 ? 60 : 300));
+        CHECK(cfg.hedge_cost.enabled == (cfg.slot_id != 8));
+        const auto single = PopulationFrom(EffectiveText(cfg));
+        CHECK(!single.multi && single.slots.size() == 1 && EffectiveText(single.slots[0]) == EffectiveText(cfg));
+    }
+    CHECK(slots[0].hedge_cost.method == te::HedgeCostMethod::Analytical);
+    CHECK(slots[1].hedge_cost.method == te::HedgeCostMethod::MonteCarlo &&
+          slots[1].hedge_cost.paths == 1000 && slots[1].hedge_cost.seed == 42);
+    CHECK(slots[2].hedge_cost.method == te::HedgeCostMethod::FastMonteCarlo &&
+          slots[2].hedge_cost.paths == 256 && slots[2].hedge_cost.seed == 17);
+    CHECK(slots[2].smile.dynamics.model_path == "dump/xeur-method-comparison/7/smile_dynamics.json");
+    CHECK(slots[3].smile.dynamics.model_path == "dump/xeur-method-comparison/8/smile_dynamics.json");
+    auto copy = population;
+    std::reverse(copy.slots.begin(), copy.slots.end());
+    const auto rerun = PopulationFrom(PopulationText(copy));
+    CHECK(rerun.multi && rerun.slots.size() == slots.size());
+    for (size_t i = 0; i < slots.size(); ++i) CHECK(EffectiveText(rerun.slots[i]) == EffectiveText(slots[i]));
+}
+
+void TestPopulationInheritance() {
+    const auto header = shared + "[run]\nmode='adaptive'\ndump_dir='d'\n";
+    const std::string group = "[strategies.abc]\nmd_lag_ns=9\ndelta_ns=123\nstrategy.qty=4\n"
+        "strategy.dump.option_fx_overrides={'a.b'=2, c=3}\nsmile.approximation='svi'\nsmile.dynamics.enabled=true\n";
+    const std::string first = "[strategies.abc.variants.v]\nslot_id=4294967295\nmd_lag_ns=0\n"
+        "strategy.qty=0\nhedge_cost.enabled=false\nstrategy.dump.option_fx_overrides={'a.b'=4, d=5}\n";
+    const std::string second = "[strategies.abc.variants.second]\nslot_id=5\nsmile.dynamics.enabled=false\n";
+    const std::string other = "[strategies.other.variants.v]\nslot_id=6\n";
+    const auto a = PopulationFrom(header + group + first + second + other);
+    const auto b = PopulationFrom(header + other + group + second + first);
+    CHECK(PopulationText(a) == PopulationText(b));
+    CHECK(a.slots[0].qty == 4 && a.slots[0].md_lag_ns == 9 && a.slots[0].hedge_cost.enabled);
+    CHECK(a.slots[0].OptionFx("a.b") == 2 && a.slots[0].smile.dynamics.mode == "disabled");
+    CHECK(a.slots[1].qty == 1 && a.slots[1].option_fx_overrides.empty());
+    CHECK(a.slots[2].qty == 0 && a.slots[2].md_lag_ns == 0 && a.slots[2].delta_ns == 123);
+    CHECK(!a.slots[2].hedge_cost.enabled && a.slots[2].smile.dynamics.mode == "adaptive");
+    CHECK(a.slots[2].OptionFx("a.b") == 4 && a.slots[2].OptionFx("c") == 3 && a.slots[2].OptionFx("d") == 5);
+    const auto saved = PopulationText(a);
+    CHECK(PopulationText(PopulationFrom(saved)) == saved);
+    const auto extended = PopulationFrom(saved + "[strategies.abc.variants.third]\nslot_id=7\n");
+    const auto& added = extended.slots.at(2);
+    CHECK(added.slot_id == 7 && added.qty == 4 && added.md_lag_ns == 9 && added.delta_ns == 123);
+    CHECK(added.OptionFx("a.b") == 2 && added.OptionFx("c") == 3 && added.smile.dynamics.mode == "adaptive");
+    CHECK(added.smile.dynamics.model_path == "d/compare/7/smile_dynamics.json");
+
+    auto edited = a;
+    edited.slots[0].qty = 9;
+    CHECK(PopulationFrom(PopulationText(edited)).slots[0].qty == 9);
+}
+
+void TestPopulationValidation() {
+    const std::string header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
+    const std::string variant = "[strategies.a.variants.b]\nslot_id=4\n";
+    const auto reject = [](const std::string& body, std::initializer_list<std::string_view> fields) {
+        try {
+            (void)PopulationFrom(body);
+            CHECK(false);
+        } catch (const std::exception& ex) {
+            for (const auto field : fields) {
+                if (std::string_view(ex.what()).find(field) == std::string_view::npos) {
+                    std::cerr << "missing " << field << " in " << ex.what() << "\n";
+                    CHECK(false);
+                }
+            }
+        }
+    };
+    reject(header, {"strategies"});
+    reject(header + "[strategies]", {"strategies"});
+    reject(header + "[strategies.a.variants]", {"strategies.a.variants"});
+    reject(header + "[strategies.a.variants.b]", {"strategies.a.variants.b", "slot_id"});
+    for (const auto id : {"-1", "0", "4294967296", "1.0", "true"}) {
+        reject(header + "[strategies.a.variants.b]\nslot_id=" + id, {"slot_id"});
+    }
+    reject(header + variant + "[strategies.c.variants.b]\nslot_id=4", {"slot_id=4", "duplicate"});
+    reject("uds_path='/tmp/old'\n" + header + variant, {"uds_path"});
+    reject(header + "[strategies.'a.b'.variants.x]\nslot_id=3", {"strategies.a.b"});
+    reject(header + "[strategies.a.variants.'b+']\nslot_id=3", {"strategies.a.variants.b+"});
+    reject(header + variant + "strategy.mode='adaptive'", {"strategy.mode", "run.mode", "slot_id=4"});
+    reject(header + variant + "smile.dynamics.mode='frozen'", {"smile.dynamics.mode", "run.mode", "slot_id=4"});
+    reject(header + variant + "strategy.dump.dir='x'", {"strategy.dump.dir", "run.dump_dir", "slot_id=4"});
+    reject(header + variant + "strategy.dump.diagnostix='brief'", {"strategies.a.variants.b.strategy.dump.diagnostix", "slot_id=4"});
+    reject(header + variant + "smile.svi_max_iteration=0", {"smile.svi_max_iteration", "slot_id=4"});
+    reject(header + variant + "strategy.qty='typo'", {"strategy.qty", "slot_id=4"});
+    reject(header + variant + "smile.dynamics.enabled=1", {"smile.dynamics.enabled", "slot_id=4"});
+    reject(header + variant + "smile.approximation='svi'\nsmile.greeks_mode='effective'", {"effective", "slot_id=4"});
+    reject(header + variant + "delta_ns=0", {"delta_ns", "slot_id=4"});
+    reject(header + variant + "impact_lambda='oops'", {"impact_lambda", "slot_id=4"});
+    reject(shared + "[run]\nmode='unknown'\ndump_dir='d'\n" + variant, {"run.mode"});
+    reject(shared + variant, {"run"});
+    reject("[run]\nmode='train'\ndump_dir='d'\n" + variant, {"population"});
+
+    const std::string models = "[strategies.a]\nsmile.approximation='svi'\nsmile.dynamics.enabled=true\n"
+        "smile.dynamics.model_path='./seed.json'\n" + variant +
+        "[strategies.a.variants.c]\nslot_id=5\nsmile.dynamics.model_path='seed.json'\n";
+    reject(header + models, {"model_path", "slot_id=4", "slot_id=5"});
+    const auto active = variant + "smile.approximation='svi'\nsmile.dynamics.enabled=true\n";
+    const std::string neighbor = "[strategies.b.variants.c]\nslot_id=5\nstrategy.dump.diagnostics='brief'\n";
+    for (const auto name : {"config.toml", "strategies.tsv", "4/config.toml", "4/model.toml",
+                            "5/summary.txt", "5/trades_train.tsv", "5/hedge_risk.tsv", "5"}) {
+        reject(header + active + "smile.dynamics.model_path='d/compare/" + name + "'\n" + neighbor,
+               {"model_path", "slot_id=4", name});
+    }
+    reject(shared + "[run]\nmode='frozen'\ndump_dir='d'\n" + active +
+           "smile.dynamics.model_path='d/compare/4/trades_frozen.tsv'", {"model_path", "slot_id=4", "trades_frozen.tsv"});
+    reject(header + active + "smile.dynamics.model_path='/tmp'", {"model_path", "slot_id=4", "/tmp"});
+    CHECK(PopulationFrom(shared + "[run]\nmode='frozen'\ndump_dir='d'\n" + models).slots.size() == 2);
+    CHECK(PopulationFrom(header + models + "smile.dynamics.enabled=false").slots.size() == 2);
+}
+
 void TestMissingFile() {
     bool threw = false;
     try {
@@ -373,6 +529,9 @@ int main() {
     TestSviConfig();
     TestSmileCombinations();
     TestMissingFile();
+    TestPopulationExample();
+    TestPopulationInheritance();
+    TestPopulationValidation();
     TestGammaMultipliers();
     ExpectThrow("uds_path = \"/tmp/x.sock\"\n", "population_id");
     ExpectThrow("population_id = \"te-1\"\n", "uds_path");
