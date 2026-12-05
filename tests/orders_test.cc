@@ -89,12 +89,42 @@ void TestFillThenCancelRestoresSeenPosition() {
     CHECK(filled.option == 1);
 }
 
+void TestEqualPartialFillsAndLateReports() {
+    te::Position position;
+    te::LiveOrder order{.option = true, .sign = 1, .leaves = 3};
+    transport::BusTrade fill{
+        .client_order_id = 7, .exec_type = transport::BusExecType::Fill,
+        .component_id = "C100", .price = {.whole = 11}, .qty = 1, .leaves = 2,
+    };
+    te::ApplyOwnTrade(fill, order, position, 1);
+    const auto first = fill;
+    te::ApplyOwnTrade(first, order, position, 2);
+    CHECK(position.option == 1 && order.leaves == 2 && position.first_long_fill_ns == 1);
+
+    --fill.leaves;  // Same price and quantity, distinct cumulative progress.
+    te::ApplyOwnTrade(fill, order, position, 3);
+    te::ApplyOwnTrade(first, order, position, 4);
+    CHECK(position.option == 2 && order.leaves == 1 && position.first_long_fill_ns == 1);
+
+    auto cancel = fill;
+    cancel.exec_type = transport::BusExecType::Cancel;
+    te::ApplyOwnTrade(cancel, order, position, 5);
+    te::ApplyOwnTrade(fill, order, position, 6);
+    CHECK(position.option == 2 && order.leaves == 0);
+    te::LiveOrder other{.option = true, .sign = 1, .leaves = 1};
+    fill.client_order_id = 8;
+    fill.leaves = 0;
+    te::ApplyOwnTrade(fill, other, position, 7);
+    CHECK(position.option == 3 && other.leaves == 0);
+}
+
 }  // namespace
 
 int main() {
     TestBuysOptionAtAskAndSellsFutureAtBid();
     TestSkipsEmptyTouchAndTinyHedge();
     TestFillThenCancelRestoresSeenPosition();
+    TestEqualPartialFillsAndLateReports();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;
