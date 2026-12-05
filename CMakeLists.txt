@@ -76,6 +76,13 @@ target_include_directories(te_book PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_book PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_book PUBLIC cmf_wire te_log)
 
+# Limit OpenMP compilation to the scheduler; numerical libraries keep their
+# existing execution policy and do not start nested teams.
+find_package(OpenMP 4.0 REQUIRED COMPONENTS CXX)
+add_library(te_workers src/parallel/worker_team.cc)
+target_include_directories(te_workers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(te_workers PRIVATE OpenMP::OpenMP_CXX)
+
 add_library(te_strategy
   src/strategy/gamma_scalping/black76.cc
   src/strategy/gamma_scalping/filter.cc
@@ -110,7 +117,7 @@ if(NOT Eigen3_FOUND)
 endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JSON_C REQUIRED IMPORTED_TARGET json-c)
-target_link_libraries(te_strategy PRIVATE PkgConfig::JSON_C PUBLIC te_config te_book Eigen3::Eigen tomlplusplus::tomlplusplus)
+target_link_libraries(te_strategy PRIVATE PkgConfig::JSON_C PUBLIC te_workers te_config te_book Eigen3::Eigen tomlplusplus::tomlplusplus)
 
 add_library(te_portfolio
   src/strategy/gamma_scalping/portfolio.cc

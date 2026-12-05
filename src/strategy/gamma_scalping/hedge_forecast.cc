@@ -1,6 +1,7 @@
 #include "strategy/gamma_scalping/hedge_forecast.hpp"
 #include "strategy/gamma_scalping/gamma_score.hpp"
 
+#include "parallel/worker_team.hpp"
 #include "strategy/gamma_scalping/numeric.hpp"
 #include "strategy/strategy.hpp"
 
@@ -866,36 +867,13 @@ double Quantile(std::span<const double> sorted, double q) {
                      i - std::floor(i));
 }
 
-} // namespace
-
-std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeContract> contracts,
-                                                         const HedgeForecastMarket& m,
-                                                         const HedgeBandPolicy& policy,
-                                                         const HedgeCostSettings& cfg,
-                                                         HedgeForecastDetail detail) {
-    std::vector<std::optional<HedgeForecast>> result(contracts.size());
-    if (contracts.empty() || !cfg.enabled || !Pos(m.forward, m.holding_seconds, m.tick) ||
-        !NonNeg(m.rv, m.cost_ticks, m.cost_per_contract) || cfg.time_step_seconds < 1)
-        return result;
+// Independent blocks start from the same seed. Each candidate therefore sees
+// the same path prefix and reduction order as in a single unsplit forecast.
+void ForecastBlock(std::span<const HedgeContract> contracts, std::span<std::optional<HedgeForecast>> result,
+                   const HedgeForecastMarket& m, const HedgeBandPolicy& policy, const HedgeCostSettings& cfg,
+                   HedgeForecastDetail detail, const std::vector<double>& years, double diffusion) {
     const bool mc = cfg.method == HedgeCostMethod::MonteCarlo;
     const bool analytical = cfg.method == HedgeCostMethod::Analytical;
-    if (mc && cfg.paths < 1)
-        return result;
-
-    if (!std::ranges::any_of(contracts, [&](const HedgeContract& c) {
-            return Pos(c.option.expiry) && m.holding_seconds <= c.option.expiry * kSecondsPerYear;
-        })) {
-        return result;
-    }
-    const double step = cfg.time_step_seconds;
-    const double annual_seconds = m.clock ? m.clock->AnnualTradingSeconds() : kSecondsPerYear;
-    const double diffusion = m.rv * std::sqrt(step / annual_seconds);
-    if (!Finite(diffusion * diffusion))
-        return result;
-    auto years = HedgeReviewTimes(m, step);
-    for (double& time : years) {
-        time /= kSecondsPerYear;
-    }
     const double last_years = years.empty() ? 0 : years.back();
     std::vector<ThresholdReview> threshold_grid;
     std::vector<Simulation> sims(analytical ? 0 : contracts.size());
@@ -946,7 +924,7 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
             result[i].reset();
     }
     if (active.empty())
-        return result;
+        return;
 
     // Fast Monte Carlo samples antithetic pairs and stops each candidate
     // independently once both random cost components meet the tolerance.
@@ -1038,6 +1016,48 @@ std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeCo
             if (!Finite(out.total()) || (mc && !Finite(out.stddev)))
                 result[i].reset();
             return true;
+        });
+    }
+}
+
+} // namespace
+
+std::vector<std::optional<HedgeForecast>> ForecastHedges(std::span<const HedgeContract> contracts,
+                                                         const HedgeForecastMarket& m,
+                                                         const HedgeBandPolicy& policy,
+                                                         const HedgeCostSettings& cfg,
+                                                         HedgeForecastDetail detail) {
+    std::vector<std::optional<HedgeForecast>> result(contracts.size());
+    if (contracts.empty() || !cfg.enabled || !Pos(m.forward, m.holding_seconds, m.tick) ||
+        !NonNeg(m.rv, m.cost_ticks, m.cost_per_contract) || cfg.time_step_seconds < 1)
+        return result;
+    const bool mc = cfg.method == HedgeCostMethod::MonteCarlo;
+    if (mc && cfg.paths < 1)
+        return result;
+
+    if (!std::ranges::any_of(contracts, [&](const HedgeContract& c) {
+            return Pos(c.option.expiry) && m.holding_seconds <= c.option.expiry * kSecondsPerYear;
+        })) {
+        return result;
+    }
+    const double step = cfg.time_step_seconds;
+    const double annual_seconds = m.clock ? m.clock->AnnualTradingSeconds() : kSecondsPerYear;
+    const double diffusion = m.rv * std::sqrt(step / annual_seconds);
+    if (!Finite(diffusion * diffusion))
+        return result;
+    auto years = HedgeReviewTimes(m, step);
+    for (double& time : years) {
+        time /= kSecondsPerYear;
+    }
+    const auto blocks = m.workers ? std::min(contracts.size(), m.workers->Size()) : 1;
+    if (blocks == 1) {
+        ForecastBlock(contracts, result, m, policy, cfg, detail, years, diffusion);
+    } else {
+        m.workers->ForEach(blocks, [&](std::size_t i) {
+            const auto first = i * contracts.size() / blocks;
+            const auto end = (i + 1) * contracts.size() / blocks;
+            ForecastBlock(contracts.subspan(first, end - first), std::span(result).subspan(first, end - first),
+                          m, policy, cfg, detail, years, diffusion);
         });
     }
     return result;

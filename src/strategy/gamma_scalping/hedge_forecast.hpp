@@ -8,6 +8,8 @@
 
 namespace te {
 
+class WorkerTeam;
+
 enum class HedgeSpreadMode { Fixed, Current, Median, P90 };
 
 struct HedgeBandPolicy {
@@ -54,6 +56,7 @@ struct HedgeForecastMarket {
     double forward, rv, holding_seconds, tick, cost_ticks, cost_per_contract;
     const MarketTime* clock = nullptr;
     std::uint64_t time_ns = 0;
+    const WorkerTeam* workers = nullptr;
 };
 
 // Elapsed calendar seconds of reviews spaced evenly in trading time.

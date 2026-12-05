@@ -792,7 +792,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             : std::nullopt;
         return HedgeForecastMarket{fresh_forward ? forward : NAN, fair_vol, entry.holding_seconds,
                                    node ? node->future_tick : NAN, cost_ticks, trade ? trade->cost_per_contract : NAN,
-                                   &clock, market.time_ns};
+                                   &clock, market.time_ns, market.workers};
     };
     const bool portfolio = entry.entry_allocation == EntryAllocation::Portfolio;
     const bool portfolio_market_ready = !portfolio || (node && fresh_forward && fair_vol > 0);

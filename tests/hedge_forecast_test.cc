@@ -1,3 +1,4 @@
+#include "parallel/worker_team.hpp"
 #include "strategy/gamma_scalping/discrete_hedge.hpp"
 #include "strategy/gamma_scalping/hedge_forecast.hpp"
 #include "strategy/strategy.hpp"
@@ -34,6 +35,44 @@ te::HedgeForecast Forecast(te::HedgeContract c, te::HedgeForecastMarket m, doubl
     auto r = te::ForecastHedges(std::span(&c, 1), m, policy, cfg);
     CHECK(r.front());
     return r.front().value_or(te::HedgeForecast{});
+}
+
+void CandidateBlocksMatchSerial() {
+    const std::array contracts{Contract(7, 90), Contract(-3, 103), Contract(15), Contract(5, -1),
+                               Contract(1, 98), Contract(11, 101), Contract(2, 105)};
+    const te::HedgeForecastMarket market{100, .30, 1800, .01, 1, 2};
+    const te::HedgeBandPolicy policy;
+    for (auto method : kForecastMethods) {
+        const te::HedgeCostSettings cfg{true, method, 96, 60, 77};
+        const auto expected = te::ForecastHedges(contracts, market, policy, cfg);
+        for (int workers : {1, 2, 4}) {
+            // Two concurrent slots can both join their own candidate tasks.
+            std::array<std::vector<std::optional<te::HedgeForecast>>, 2> slots;
+            te::WorkerTeam::Run(workers, [&](const te::WorkerTeam& team) {
+                auto context = market;
+                context.workers = &team;
+                team.ForEach(slots.size(), [&](std::size_t i) {
+                    slots[i] = te::ForecastHedges(contracts, context, policy, cfg);
+                });
+            });
+            for (const auto& actual : slots) {
+                CHECK(actual.size() == expected.size());
+                for (std::size_t i = 0; i < actual.size(); ++i) {
+                    CHECK(actual[i].has_value() == expected[i].has_value());
+                    if (!expected[i] || !actual[i]) continue;
+                    const auto values = [](const te::HedgeForecast& f) {
+                        return std::array{f.count, f.volume, f.initial, f.rebalance, f.closing,
+                                          f.stddev, f.p50, f.p90, f.p95};
+                    };
+                    CHECK(std::ranges::equal(values(*actual[i]), values(*expected[i]), [](double a, double b) {
+                        return a == b || (std::isnan(a) && std::isnan(b));
+                    }));
+                    CHECK(actual[i]->few_expected_rebalances == expected[i]->few_expected_rebalances);
+                    CHECK(actual[i]->analytical_grid_width == expected[i]->analytical_grid_width);
+                }
+            }
+        }
+    }
 }
 
 void Edges() {
@@ -923,6 +962,7 @@ void EmptyPortfolioMonteCarloIsIndependentOfAlternatives() {
 
 } // namespace
 int main() {
+    CandidateBlocksMatchSerial();
     Edges();
     AnalyticalSplitsCellsAtHedgeBoundary();
     AnalyticalFindsInteriorNoTradeInterval();

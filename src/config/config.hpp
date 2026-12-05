@@ -146,7 +146,7 @@ struct PopulationConfigSource;
 struct PopulationConfig {
     std::vector<Config> slots;
     bool multi = false;
-    std::uint32_t workers = 0;  // Zero selects automatic parallelism across slots.
+    std::uint32_t workers = 0;  // Zero selects automatic parallelism for slots and hedge candidates.
     // Retain user-defined inheritance for a replay of the loaded configuration.
     std::shared_ptr<const PopulationConfigSource> source{};
 };

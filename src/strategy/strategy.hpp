@@ -18,6 +18,8 @@
 
 namespace te {
 
+class WorkerTeam;
+
 struct EntryHorizon {
     std::uint64_t holding_ns;          // Duration from the first long fill.
     std::uint64_t close_deadline_ns;   // Latest start of liquidation on the venue clock.
@@ -85,6 +87,7 @@ struct Market {
     std::optional<Position> accounted_position{};
     // Outstanding sells reserve confirmed inventory. Buy leaves do not release it.
     std::map<std::string, std::uint64_t, std::less<>> option_sell_leaves{};
+    const WorkerTeam* workers = nullptr;
 };
 
 class Strategy {
