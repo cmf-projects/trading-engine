@@ -349,6 +349,13 @@ bool InsideFullDeltaCap(double position, double max_abs_delta, const HedgeBandPo
            (!policy.hedge_max_residual_delta || max_abs_delta <= std::max(.5, *policy.hedge_max_residual_delta));
 }
 
+bool OutsidePercentageCap(double position, double min_residual, const HedgeBandPolicy& policy) {
+    // At zero inventory, a cap below 100% of |delta| is strictly below
+    // |residual| whenever the half-lot floor is also below |residual|.
+    return position == 0 && min_residual > .5 && !policy.UsesFixedHedgeBand() &&
+           policy.hedge_max_residual_pct && *policy.hedge_max_residual_pct < 100;
+}
+
 // For vanilla Black–76, delta is monotone in forward and gamma peaks at d1 = -IV*sqrt(T).
 // Bound the trigger over the whole interval before accepting equal endpoint orders.
 bool ConstantVanillaOrder(double position, double scale, DeltaGamma a, DeltaGamma b, double max_gamma,
@@ -369,7 +376,7 @@ bool ConstantVanillaOrder(double position, double scale, DeltaGamma a, DeltaGamm
     }
     const double max_band = policy.Band(std::abs(scale) * max_gamma,
                                        std::max(std::abs(delta_a), std::abs(delta_b)), market.tick, market.cost_ticks);
-    return min_residual > max_band;
+    return min_residual > max_band || OutsidePercentageCap(position, min_residual, policy);
 }
 
 struct Range {
@@ -465,7 +472,8 @@ bool ConstantEffectiveOrder(const GreekBounds& bounds, double position, double s
                abs_residual.low >= kMaxFuturesOrderQuantity + .5;
     }
     const double band = policy.Band(abs_gamma.high, abs_delta.high, market.tick, market.cost_ticks);
-    return abs_residual.low > band && FuturesOrderQuantity(-residual.low) == order &&
+    return (abs_residual.low > band || OutsidePercentageCap(position, abs_residual.low, policy)) &&
+           FuturesOrderQuantity(-residual.low) == order &&
            FuturesOrderQuantity(-residual.high) == order;
 }
 

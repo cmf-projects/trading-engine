@@ -40,7 +40,7 @@ struct TestSocket {
     ~TestSocket() { close(fd); }
 };
 
-enum class Finish { BetweenLegs, Flat, EarlyEnd, Unhedged };
+enum class Finish { BetweenLegs, Flat, EarlyEnd, Unhedged, UnhedgedBeforeFill };
 
 void RunEpisode(const std::filesystem::path& root, const std::string& name, Finish finish) {
     te::Config cfg;
@@ -57,8 +57,9 @@ void RunEpisode(const std::filesystem::path& root, const std::string& name, Fini
     cfg.exit_mode = te::ExitMode::HoldVsClose;
     cfg.holding_seconds = 3600;
     cfg.rv_bars = 1;
-    cfg.hedge_band = finish == Finish::Unhedged ? 10 : .5;
-    cfg.delta_ns = finish == Finish::Unhedged ? 250 * kMs : 30 * kMs;
+    const bool unhedged = finish == Finish::Unhedged || finish == Finish::UnhedgedBeforeFill;
+    cfg.hedge_band = unhedged ? 10 : .5;
+    cfg.delta_ns = unhedged ? 250 * kMs : 30 * kMs;
     cfg.hedge_cost.method = te::HedgeCostMethod::MonteCarlo;
     cfg.hedge_cost.paths = 4;
     te::MarketTime clock;
@@ -145,21 +146,25 @@ void RunEpisode(const std::filesystem::path& root, const std::string& name, Fini
             tick(entry_at, {100, 40});
             queue_fill(kOption, BusSide::Buy);
             tick(entry_at + delay, {100, 40});
-            if (finish != Finish::Unhedged) {
+            if (!unhedged) {
                 queue_fill(kFuture, BusSide::Sell);
                 tick(entry_at + 2 * delay, {100, 40});
             }
             Require(orders.empty(), "unexpected order after entry");
             if (finish != Finish::EarlyEnd) {
-                const auto last_entry_tick = entry_at + (finish == Finish::Unhedged ? delay : 2 * delay);
+                const auto last_entry_tick = entry_at + (unhedged ? delay : 2 * delay);
                 for (auto time = last_entry_tick + kStep; time < close_at; time += kStep) {
                     tick(time, {100, 40});
                     Require(orders.empty(), "closed before the entry horizon");
                 }
                 tick(close_at, {100, 40});
                 queue_fill(kOption, BusSide::Sell);
+                if (finish == Finish::UnhedgedBeforeFill) {
+                    Require(end(), "could not send End before option sale filled");
+                    return;
+                }
                 tick(close_at + delay, {100, 40});
-                if (finish != Finish::Unhedged) {
+                if (!unhedged) {
                     queue_fill(kFuture, BusSide::Buy);
                     if (finish == Finish::Flat) {
                         tick(close_at + 2 * delay, {100, 40});
@@ -177,7 +182,7 @@ void RunEpisode(const std::filesystem::path& root, const std::string& name, Fini
     });
     const auto result = te::RunFeed(conn, cfg, MakeCreateOk(name, names.out_name, names.in_name));
     venue.get();
-    const bool interrupted = finish == Finish::BetweenLegs;
+    const bool interrupted = finish == Finish::BetweenLegs || finish == Finish::UnhedgedBeforeFill;
     Require(result.ok != interrupted, "unexpected feed result for " + name + ": " + result.error);
     if (interrupted) {
         Require(result.error.find("final trading window") != std::string::npos, "missing unfinished exit error");
@@ -186,10 +191,13 @@ void RunEpisode(const std::filesystem::path& root, const std::string& name, Fini
     const std::string summary((std::istreambuf_iterator<char>(report)), {});
     const auto expected = interrupted ? 1 : finish == Finish::EarlyEnd ? 2 : 0;
     Require(summary.contains("open_positions " + std::to_string(expected) + "\n"), "wrong number of open legs");
-    if (expected > 0) {
+    if (finish == Finish::BetweenLegs || finish == Finish::EarlyEnd) {
         Require(summary.contains(std::string("open ") + kFuture + " -1 "), "missing actual futures short");
     }
-    if (finish == Finish::EarlyEnd) {
+    if (finish == Finish::UnhedgedBeforeFill) {
+        Require(summary.contains("fills 1\n"), "only the option purchase should have filled");
+    }
+    if (finish == Finish::EarlyEnd || finish == Finish::UnhedgedBeforeFill) {
         Require(summary.contains(std::string("open ") + kOption + " 1 "), "missing actual option long");
     }
 }
@@ -208,6 +216,7 @@ int main(int argc, char** argv) {
         std::pair{"flat", Finish::Flat},
         std::pair{"early-end", Finish::EarlyEnd},
         std::pair{"unhedged", Finish::Unhedged},
+        std::pair{"unhedged-before-fill", Finish::UnhedgedBeforeFill},
     };
     for (const auto& [name, finish] : cases) {
         try {
