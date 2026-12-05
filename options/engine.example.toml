@@ -34,8 +34,11 @@ timezone = "Europe/Berlin"
 weekdays_only = true
 open_minute = 60
 close_minute = 1380
-option_expiry_minute = 900
+# EUCO допускает упражнение до 16:00. Сделки в истекающей серии завершаются в 15:00.
+option_expiry_minute = 960
+option_last_trade_minute = 900
 future_expiry_minute = 900
+future_last_trade_minute = 900
 # Нормировка годовой RV. Закрытые даты исключаются из будущей сетки отдельно.
 sessions_per_year = 252
 # Даты полного закрытия биржи в YYYYMMDD. Заполни по календарю своей поставки.

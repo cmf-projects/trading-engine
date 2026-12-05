@@ -428,7 +428,7 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
     const int size = EntryQuantity();
     const double years = entry.holding_seconds / kSecondsPerYear;
     if (size == 0 || !Pos(forward, fair_vol, years, expiry) || years > expiry ||
-        !node.future->fresh(now, svi_max_quote_age_ns)) {
+        !node.future->fresh(now, svi_max_quote_age_ns) || !clock.CanTrade(node.expiry, true, now)) {
         return {};
     }
     const double risk_years = clock.TradingSeconds(now, entry.holding_seconds) / clock.AnnualTradingSeconds();
@@ -543,16 +543,21 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     }
     const auto* node = ActiveExpiry(market.chain, expiry_date);
     const int date = node ? node->expiry : expiry_date;
-    const auto expiry_ns = clock.Expiry(quote.option_expiry ? quote.option_expiry : date);
+    const int maturity = quote.option_expiry ? quote.option_expiry : date;
+    const auto last_trade_ns = clock.LastTrade(maturity);
     const long double horizon_end = *first_fill + std::ceil(entry.holding_seconds * kNanosecondsPerSecond);
-    const long double latest_order = expiry_ns
-        ? expiry_ns - std::min(expiry_ns, expiry_order_lead_ns)
+    const long double latest_order = last_trade_ns
+        ? last_trade_ns - std::min(last_trade_ns, expiry_order_lead_ns)
         : std::numeric_limits<std::uint64_t>::max();
     decision.deadline_ns = static_cast<std::uint64_t>(std::min(horizon_end, latest_order));
     const bool due = market.time_ns >= *decision.deadline_ns;
     decision.remaining_seconds = due ? 0 : (*decision.deadline_ns - market.time_ns) / 1e9;
     if (market.option_order_pending) {
         decision.reason = "option_ioc_pending";
+        return;
+    }
+    if (!clock.CanTrade(maturity, true, market.time_ns)) {
+        decision.reason = "option_session_ended";
         return;
     }
     const auto reduce = [&](std::string_view reason) {
@@ -786,7 +791,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
         option_tick = std::min(option_tick, tick);
         const double gap = slot->level - fair_vol;
-        if (pnl_entry || !can_choose || std::abs(gap) < edge_in) {
+        if (pnl_entry || !can_choose || std::abs(gap) < edge_in || !clock.CanTrade(date, true, market.time_ns)) {
             return *slot;
         }
         const bool closer_strike = winner && std::abs(std::abs(gap) - std::abs(best_gap)) <= 1e-15 &&

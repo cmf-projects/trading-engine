@@ -1408,24 +1408,36 @@ void TestHoldVsCloseFillClock() {
 }
 
 void TestHoldVsCloseExpiryDeadline() {
-    constexpr std::uint64_t second = 1'000'000'000ULL;
-    const std::uint64_t expiry = te::CalendarDays(20260615) * 86400ULL * second;
+    constexpr std::uint64_t second = te::kNanosecondsPerSecond;
+    constexpr int date = 20260615;
     auto strategy = MakeStrategy();
+    te::MarketTimeSettings times;
+    times.option_expiry_minute = 960;
+    times.option_last_trade_minute = 900;
+    strategy.clock.Configure(times);
     strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
     strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
     strategy.entry.holding_seconds = 3600;
+    strategy.expiry_order_lead_ns = 2 * second;
     auto future = MakeBook(99, 101);
     auto call = MakeBook(Premium(.2), Premium(.2));
     call.asks.clear();
-    call.bid_time_ns = expiry;
     const auto chain = MakeChain(future, call);
     te::Market market{chain};
-    market.filled = {.option = 1, .first_long_fill_ns = expiry - 300 * second};
-    market.time_ns = expiry;
-    strategy.expiry = 0;
+    const auto cutoff = strategy.clock.LastTrade(date);
+    market.filled = {.option = 1, .first_long_fill_ns = cutoff - 300 * second};
+    market.time_ns = cutoff - 2 * second;
+    call.bid_time_ns = market.time_ns;
+    strategy.expiry = strategy.clock.Tenor(date, market.time_ns);
+    CHECK(strategy.expiry > 0);
     const auto target = strategy.OnTick(market, market.filled);
-    CHECK(target.option == 0 && strategy.exit_decision->deadline_ns == expiry &&
+    CHECK(target.option == 0 && strategy.exit_decision->deadline_ns == cutoff - 2 * second &&
           strategy.exit_decision->reason == "close_deadline");
+    market.time_ns = cutoff;
+    call.bid_time_ns = market.time_ns;
+    strategy.expiry = strategy.clock.Tenor(date, market.time_ns);
+    CHECK(strategy.OnTick(market, market.filled).option == 1 &&
+          strategy.exit_decision->reason == "option_session_ended");
 }
 
 void TestInitialHedgeAgainstOrder() {

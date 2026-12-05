@@ -177,15 +177,25 @@ void TestMarketTime() {
         const auto day = sys_days{year{2026} / June / date};
         return static_cast<std::uint64_t>(duration_cast<nanoseconds>((day + hours{hour}).time_since_epoch()).count());
     };
-    CHECK(clock.Expiry(20260612) == timestamp(12, 13));
-    CHECK(std::abs(clock.Tenor(20260612, timestamp(12, 12)) * te::kSecondsPerYear - 3600) < 1e-9);
+    CHECK(clock.Expiry(20260612) == timestamp(12, 14));
+    CHECK(clock.LastTrade(20260612) == timestamp(12, 13));
+    CHECK(clock.Expiry(20260615, false) == clock.LastTrade(20260615, false));
+    const auto cutoff = clock.LastTrade(20260612);
+    CHECK(clock.CanTrade(20260612, true, cutoff - 2, 1));
+    CHECK(!clock.CanTrade(20260612, true, cutoff - 1, 1));
+    CHECK(!clock.CanTrade(20260612, true, cutoff));
+    CHECK(!clock.CanTrade(20260612, true, timestamp(12, 14) + 1));
+    CHECK(clock.Tenor(20260612, timestamp(12, 14) + 1) < 0);
+    CHECK(std::abs(clock.Tenor(20260612, timestamp(12, 13)) * te::kSecondsPerYear - 3600) < 1e-9);
     CHECK(!clock.SameSession(timestamp(12, 20), timestamp(15, 0)));
     CHECK(clock.TradingSeconds(timestamp(12, 20), 53 * 3600.) == 3600);
     CHECK(clock.AnnualTradingSeconds() == 252 * 22 * 3600);
     std::ostringstream serialized;
     te::WriteConfig(serialized, config);
     const auto saved = WriteTemp(serialized.str());
-    CHECK(te::LoadConfig(saved).market_time.closed_dates == std::vector<int>{20260615});
+    const auto market_time = te::LoadConfig(saved).market_time;
+    CHECK(market_time.closed_dates == std::vector<int>{20260615});
+    CHECK(market_time.option_last_trade_minute == 900 && market_time.future_last_trade_minute == 900);
     ::unlink(saved.c_str());
 }
 

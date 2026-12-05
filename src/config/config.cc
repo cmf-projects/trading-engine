@@ -67,7 +67,7 @@ namespace {
 void ReadMarketTime(const toml::table& root, Config& cfg) {
     auto& clock = cfg.market_time;
     if (cfg.class_code == "XEUR" && (cfg.sec_code == "FCEU" || cfg.sec_code == "EUCO")) {
-        clock = {"Europe/Berlin", 60, 1380, 900, 900, true, 252, {}};
+        clock = {"Europe/Berlin", 60, 1380, 960, 900, true, 252, {}, 900, 900};
     }
     if (root.contains("market_time")) {
         const auto* table = root["market_time"].as_table();
@@ -86,6 +86,12 @@ void ReadMarketTime(const toml::table& root, Config& cfg) {
         clock.close_minute = minute("close_minute", clock.close_minute);
         clock.option_expiry_minute = minute("option_expiry_minute", clock.option_expiry_minute);
         clock.future_expiry_minute = minute("future_expiry_minute", clock.future_expiry_minute);
+        if (table->contains("option_last_trade_minute")) {
+            clock.option_last_trade_minute = minute("option_last_trade_minute", clock.option_expiry_minute);
+        }
+        if (table->contains("future_last_trade_minute")) {
+            clock.future_last_trade_minute = minute("future_last_trade_minute", clock.future_expiry_minute);
+        }
         if (table->contains("weekdays_only")) {
             const auto* value = (*table)["weekdays_only"].as_boolean();
             if (!value) throw std::runtime_error("market_time.weekdays_only must be boolean");
@@ -373,12 +379,19 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
     for (int date : clock.closed_dates) {
         closed_dates.push_back(date);
     }
-    root.insert("market_time", toml::table{
+    toml::table market_time{
         {"timezone", clock.timezone}, {"weekdays_only", clock.weekdays_only},
         {"open_minute", clock.open_minute}, {"close_minute", clock.close_minute},
         {"option_expiry_minute", clock.option_expiry_minute}, {"future_expiry_minute", clock.future_expiry_minute},
         {"sessions_per_year", clock.sessions_per_year}, {"closed_dates", std::move(closed_dates)},
-    });
+    };
+    if (clock.option_last_trade_minute) {
+        market_time.insert("option_last_trade_minute", *clock.option_last_trade_minute);
+    }
+    if (clock.future_last_trade_minute) {
+        market_time.insert("future_last_trade_minute", *clock.future_last_trade_minute);
+    }
+    root.insert("market_time", std::move(market_time));
 
     if (cfg.has_strategy) {
         toml::table strategy{
