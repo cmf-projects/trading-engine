@@ -277,15 +277,15 @@ struct SviNodes {
 };
 
 const VolMisprice::QuoteVolFilter* FilteredQuote(VolMisprice::QuoteVolFilter& sample, OptionRight side,
-        double strike, const Book& book, const Touch& touch, double forward, double t, double discount,
-        double prior, double q, std::uint64_t now) {
+        double strike, const Book& book, const Touch& touch, double forward, double t,
+        const VolMisprice& strategy, std::uint64_t now) {
     if (sample.last_prediction_ns && now < *sample.last_prediction_ns) {
         return nullptr;
     }
     // The initial level prior has one minute of process uncertainty.
     const double elapsed = sample.last_prediction_ns
         ? static_cast<double>(now - *sample.last_prediction_ns) / kNanosecondsPerSecond : 60.;
-    const double process_rate = q * q;
+    const double process_rate = strategy.q * strategy.q;
     if (!PredictVol(sample, process_rate * elapsed)) {
         return nullptr;
     }
@@ -300,6 +300,7 @@ const VolMisprice::QuoteVolFilter* FilteredQuote(VolMisprice::QuoteVolFilter& sa
     sample.bid = touch.bid;
     sample.ask = touch.ask;
     sample.usable = false;
+    const double discount = strategy.discount;
     const auto iv_bid = ImpliedVol(side, forward, strike, t, touch.bid, discount);
     const auto iv_ask = ImpliedVol(side, forward, strike, t, touch.ask, discount);
     const auto iv_mid = ImpliedVol(side, forward, strike, t, std::midpoint(touch.bid, touch.ask), discount);
@@ -307,12 +308,12 @@ const VolMisprice::QuoteVolFilter* FilteredQuote(VolMisprice::QuoteVolFilter& sa
         return nullptr;
     }
     if (!(sample.level > 0)) {
-        sample.level = prior > 0 ? prior : *iv_mid;
+        sample.level = strategy.fair_vol > 0 ? strategy.fair_vol : *iv_mid;
     }
     const auto oldest = std::min({now, book.bid_time_ns.value_or(now), book.ask_time_ns.value_or(now)});
     const double age = static_cast<double>(now - oldest) / kNanosecondsPerSecond;
     const double half_width = .5 * (*iv_ask - *iv_bid);
-    const double variance = std::max(1e-14, half_width * half_width) + process_rate * age;
+    const double variance = std::max(strategy.kalman_r_floor, half_width * half_width) + process_rate * age;
     sample.usable = CorrectVol(sample, *iv_mid, variance);
     return sample.usable ? &sample : nullptr;
 }
@@ -335,7 +336,7 @@ void FitOtherExpiry(VolMisprice& strategy, const ExpiryNode& node, std::uint64_t
                     return {};
                 }
                 const auto* slot = FilteredQuote(state.filters[{row.strike, side}], side, row.strike, *book,
-                                                 *quote, forward, t, strategy.discount, strategy.fair_vol, strategy.q, now);
+                                                 *quote, forward, t, strategy, now);
                 if (!slot) {
                     return {};
                 }
@@ -391,7 +392,7 @@ std::vector<GammaQuote> VolMisprice::GammaQuotes(const Market& market) {
                     } else if (!use_svi) {
                         auto& saved = diagnostic_filters_[date][{k, side}];
                         const auto* filtered =
-                            FilteredQuote(saved, side, k, *book, {*bid, *ask}, f, t, discount, fair_vol, q, now);
+                            FilteredQuote(saved, side, k, *book, {*bid, *ask}, f, t, *this, now);
                         if (filtered) {
                             market_iv = filtered->level;
                         }
@@ -772,7 +773,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         auto& sample = slice ? slice->filters[{strike_k, side}]
                              : current ? filter : FindSide(book->component_id, strike_k, side).filter;
         const auto* slot = FilteredQuote(sample, side, strike_k, *book, *option, forward,
-                                         option_tenor(date), discount, fair_vol, q, market.time_ns);
+                                         option_tenor(date), *this, market.time_ns);
         if (!slot) {
             return std::nullopt;
         }

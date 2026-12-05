@@ -345,6 +345,28 @@ void TestKalmanUsesElapsedTimeAndNewOptionQuotes() {
     }
 }
 
+void TestKalmanObservationVarianceFloor() {
+    constexpr auto second = te::kNanosecondsPerSecond;
+    for (bool svi : {false, true}) {
+        auto strategy = MakeStrategy();
+        strategy.use_svi = svi;
+        strategy.fair_vol = .35;
+        strategy.q = .01;
+        strategy.kalman_r_floor = .004;
+        auto future = MakeBook(100, 100);
+        auto option = MakeBook(Premium(.20), Premium(.20));
+        future.bid_time_ns = future.ask_time_ns = 2 * second;
+        option.bid_time_ns = option.ask_time_ns = second;
+        const auto chain = MakeChain(future, option);
+        (void)strategy.OnTick({chain, 2 * second}, {.option = 1});
+        const double predicted_variance = 60 * strategy.q * strategy.q;
+        const double observation_variance = strategy.kalman_r_floor + strategy.q * strategy.q;
+        const double gain = predicted_variance / (predicted_variance + observation_variance);
+        CHECK(Near(strategy.filter.level, .35 + gain * (.20 - .35), 3e-6));
+        CHECK(Near(strategy.filter.variance, (1 - gain) * predicted_variance, 1e-15));
+    }
+}
+
 void TestEntryResidualLimit() {
     auto strategy = MakeStrategy();
     strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
@@ -2458,6 +2480,7 @@ int main() {
     TestFuturePositionStays();
     TestGapDoesNotDiluteRv();
     TestKalmanUsesElapsedTimeAndNewOptionQuotes();
+    TestKalmanObservationVarianceFloor();
     TestEntryResidualLimit();
     TestEachStrikeBidAskMidVol();
     TestObservationNoise();

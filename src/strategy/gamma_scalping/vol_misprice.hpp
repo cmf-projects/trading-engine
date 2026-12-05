@@ -124,6 +124,7 @@ public:
     // Standard deviation of IV per second, in absolute vol. 0.001 is 0.1
     // percentage point per second.
     double q = 0.001;
+    double kalman_r_floor = kDefaultKalmanRFloor;
     QuoteVolFilter filter;
     SmileValidation validation_totals;
     std::uint64_t restricted_ticks = 0;

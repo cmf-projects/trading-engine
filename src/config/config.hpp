@@ -10,6 +10,8 @@
 
 namespace te {
 
+inline constexpr double kDefaultKalmanRFloor = 1e-14;
+
 enum class EntryMode { IvGap, ExpectedPnl };
 enum class ExitMode { IvGap, HoldVsClose };
 
@@ -101,6 +103,7 @@ struct Config : OptionEntrySettings {
     std::optional<double> hedge_max_residual_delta;
     int rv_bars = 15;
     double strategy_q = 0.001;
+    double kalman_r_floor = kDefaultKalmanRFloor;
     bool full_diagnostics = true;
     std::string dump_dir = "dump";
     int dump_batch_trades = 20;

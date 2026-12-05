@@ -578,6 +578,7 @@ FeedResult RunFeed(ControlConn& conn, const Config& cfg, const transport::Create
     strategy.live_hedge_band = strategy.UsesFixedHedgeBand() ? strategy.hedge_band : 0.5;
     strategy.rv_bars = cfg.rv_bars;
     strategy.q = cfg.strategy_q;
+    strategy.kalman_r_floor = cfg.kalman_r_floor;
     LOG_INFO("strategy mode={} edge_in={} edge_out={} qty={} hedge_band={} q={}", cfg.strategy_mode, strategy.edge_in,
              strategy.edge_out, strategy.qty, strategy.hedge_band, strategy.q);
 

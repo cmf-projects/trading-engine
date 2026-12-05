@@ -274,6 +274,13 @@ Config LoadConfig(const std::string& path) {
         if (!(cfg.strategy_q >= 0 && std::isfinite(cfg.strategy_q * cfg.strategy_q))) {
             throw std::runtime_error("toml: q must be non-negative with finite variance");
         }
+        if (strategy->contains("kalman_r_floor")) {
+            const auto floor = (*strategy)["kalman_r_floor"].value<double>();
+            if (!floor || !std::isfinite(*floor) || *floor <= 0) {
+                throw std::runtime_error("toml: kalman_r_floor must be finite and positive");
+            }
+            cfg.kalman_r_floor = *floor;
+        }
         integer("qty", cfg.qty);
         integer("position_limit", cfg.position_limit);
         integer("rv_bars", cfg.rv_bars);
@@ -380,6 +387,7 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
             {"exit_mode", cfg.exit_mode == ExitMode::HoldVsClose ? "hold_vs_close" : "iv_gap"},
             {"exit_pnl_buffer", cfg.exit_pnl_buffer},
             {"q", cfg.strategy_q},
+            {"kalman_r_floor", cfg.kalman_r_floor},
             {"edge_in", cfg.edge_in},
             {"edge_out", cfg.edge_out},
             {"qty", cfg.qty},

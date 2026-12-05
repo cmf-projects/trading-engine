@@ -40,6 +40,14 @@ void ExpectThrow(const std::string& body, const char* what) {
     ::unlink(path.c_str());
 }
 
+void TestKalmanObservationVarianceFloor() {
+    const std::string header = "uds_path='/tmp/x'\npopulation_id='test'\n[strategy]\n";
+    ExpectThrow(header + "kalman_r_floor=0", "kalman_r_floor");
+    ExpectThrow(header + "kalman_r_floor=-0.01", "kalman_r_floor");
+    ExpectThrow(header + "kalman_r_floor=inf", "kalman_r_floor");
+    ExpectThrow(header + "kalman_r_floor='small'", "kalman_r_floor");
+}
+
 void TestConfigRoundTrip() {
     const auto input = WriteTemp(R"toml(
 uds_path = '/tmp/socket "quoted".sock'
@@ -60,6 +68,7 @@ entry_mode = "expected_pnl"
 holding_seconds = 123456.78901234567
 exit_mode = "hold_vs_close"
 exit_pnl_buffer = 1.25
+kalman_r_floor = 0.000004
 hedge_spread_mode = "p90"
 hedge_spread_window_days = 3
 hedge_max_residual_pct = 1.25
@@ -89,6 +98,7 @@ model_path = '/tmp/model "quoted".json'
     te::WriteConfig(text, source);
     const auto result = te::LoadConfig(WriteTemp(text.str()));
     CHECK(result.has_strategy && !result.full_diagnostics);
+    CHECK(source.kalman_r_floor == 0.000004 && result.kalman_r_floor == source.kalman_r_floor);
     CHECK(result.exit_mode == te::ExitMode::HoldVsClose && result.exit_pnl_buffer == 1.25);
     CHECK(result.uds_path == source.uds_path && result.dataset == source.dataset);
     CHECK(result.fut_dataset == source.fut_dataset && result.opt_dataset == source.opt_dataset);
@@ -302,6 +312,7 @@ void TestMissingFile() {
 int main() {
     TestReadsBothKeys();
     TestConfigRoundTrip();
+    TestKalmanObservationVarianceFloor();
     TestSmileReductionPolicy();
     TestHedgeSpreadMode();
     TestEntryConfig();
