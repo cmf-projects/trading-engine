@@ -70,19 +70,20 @@ void ApplyUpdate(Book& book, const transport::BusBookUpdate& update, std::uint64
     update_side(book.asks, update.asks, book.ask_time_ns, false);
 }
 
-SlotBooks& EnsureSlot(std::vector<SlotBooks>& slots, std::uint32_t slot_id) {
-    for (SlotBooks& slot : slots) {
-        if (slot.slot_id == slot_id) {
-            return slot;
+}  // namespace
+
+SlotBooks& Books::EnsureSlot(std::uint32_t slot_id) {
+    const auto [it, created] = slot_positions_.try_emplace(slot_id, slots_.size());
+    if (created) {
+        try {
+            slots_.emplace_back().slot_id = slot_id;
+        } catch (...) {
+            slot_positions_.erase(it);
+            throw;
         }
     }
-    SlotBooks created;
-    created.slot_id = slot_id;
-    slots.push_back(std::move(created));
-    return slots.back();
+    return slots_[it->second];
 }
-
-}  // namespace
 
 Book* Books::EnsureBook(SlotBooks& slot, const std::string& id) {
     const auto found = slot.book_positions_.find(id);
@@ -111,7 +112,7 @@ void Books::Apply(const transport::BusTick& tick) {
         std::min(tick.n_books, static_cast<std::uint32_t>(tick.books.size()));
 
     for (const transport::BusSlotTick& slot_tick : tick.slots) {
-        SlotBooks& slot = EnsureSlot(slots_, slot_tick.slot_id);
+        SlotBooks& slot = EnsureSlot(slot_tick.slot_id);
         // Shared keyframe only. Later ticks leave n_books at 0.
         if (n_shared > 0) {
             for (std::uint32_t i = 0; i < n_shared; ++i) {
@@ -143,7 +144,7 @@ void Books::Apply(const transport::BusTick& tick) {
 }
 
 void Books::Prepare(std::uint32_t slot_id, std::span<const std::string> component_ids) {
-    SlotBooks& slot = EnsureSlot(slots_, slot_id);
+    SlotBooks& slot = EnsureSlot(slot_id);
     slot.prepared = false;
     slot.books.clear();
     slot.book_positions_.clear();
@@ -208,7 +209,7 @@ void Books::Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_o
                  const HedgeFutureBinding* hedge) {
     for (SlotBooks& slot : slots_) {
         if (slot.slot_id == slot_id) {
-            slot.chain = BindChain(*this, slot_id, legs, by_option_expiry, hedge);
+            slot.chain = slot.BoundChain(legs, by_option_expiry, hedge);
             return;
         }
     }

@@ -55,9 +55,16 @@ std::string Read(const std::filesystem::path& path) {
     return std::string(std::istreambuf_iterator<char>(stream), {});
 }
 
-void CheckMixedEnd(const std::filesystem::path& root) {
+struct ReplayOutputs {
+    std::vector<std::vector<std::uint8_t>> order_batches;
+    std::map<std::filesystem::path, std::string> files;
+};
+
+ReplayOutputs CheckMixedEnd(const std::filesystem::path& root, std::uint32_t workers) {
+    ReplayOutputs outputs;
     const std::string id = "multi-feed";
-    const auto cfg = MakeConfig(root, id);
+    auto cfg = MakeConfig(root, id);
+    cfg.workers = workers;
     te::MarketTime clock;
     clock.Configure(cfg.slots.front().market_time);
     const auto cutoff = clock.LastTrade(20260615);
@@ -82,7 +89,9 @@ void CheckMixedEnd(const std::filesystem::path& root) {
                 BusTick frame{};
                 frame.pop_ts_ns = time;
                 const BusBookUpdate future{kFuture, BusBookPatchKind::Keyframe, {{future_price, 5}}, {{future_price, 5}}};
-                const BusBookUpdate option{kOption, BusBookPatchKind::Keyframe, {{{0, 45}, 5}}, {{{0, 45}, 5}}};
+                const BusPrice option_price = time > close_at ? BusPrice{0, 55} : BusPrice{0, 45};
+                const BusBookUpdate option{kOption, BusBookPatchKind::Keyframe,
+                                           {{option_price, 5}}, {{option_price, 5}}};
                 if (initial) {
                     frame.books = {future};
                     frame.n_books = 1;
@@ -101,7 +110,9 @@ void CheckMixedEnd(const std::filesystem::path& root) {
                 Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(frame)), "Tick failed");
                 BusOrderBatch batch;
                 auto reply = receive();
+                auto& bytes = outputs.order_batches.emplace_back();
                 if (reply == BusMsgType::OrderBatch) {
+                    bytes = payload;
                     Require(DecodeBusOrderBatch(payload.data(), payload.size(), batch), "bad OrderBatch");
                     Require(bus.TrySend(BusMsgType::OrdersAck, EncodeBusOrdersAck({.status = AckStatus::Ok, .message = {}})),
                             "OrdersAck failed");
@@ -114,6 +125,7 @@ void CheckMixedEnd(const std::filesystem::path& root) {
             Require(tick(entry_at - 60'000 * kMs, {100, 0}, true).empty(), "unexpected warmup order");
             const auto buys = tick(entry_at, {100, 40});
             Require(buys.size() == 2, "expected both entry orders in the same batch");
+            Require(buys[0].slot_id == 1 && buys[1].slot_id == 7, "batch is not ordered by slot ID");
             Require(buys.front().client_order_id == buys.back().client_order_id, "expected independent local IDs");
             for (const auto& b : buys) {
                 Require((b.slot_id == 1 || b.slot_id == 7) && b.component_id == kOption && b.side == BusSide::Buy,
@@ -130,17 +142,23 @@ void CheckMixedEnd(const std::filesystem::path& root) {
             for (const auto& sell : sells) {
                 Require(sell.side == BusSide::Sell && sell.qty == 1 && sell.component_id == kOption, "incorrect exit");
                 if (sell.slot_id == 7) {
-                    fills[7].push_back({sell.client_order_id, BusExecType::Fill, kOption, sell.price, 1, 0});
+                    fills[7].push_back({sell.client_order_id, BusExecType::Fill, kOption, {0, 55}, 1, 0});
                 }
             }
             Require(tick(close_at + 300 * kMs, {100, 40}).empty(), "order after final close");
             Require(bus.TrySend(BusMsgType::End, {}), "End failed");
         });
     Require(!result.ok && result.error.contains("final trading window"), "expected unfinished exit in slot 1");
+    Require(result.ticks == static_cast<int>(outputs.order_batches.size()) && result.orders == 4 && result.trades == 4,
+            "incorrect tick, order or execution report counts");
     const auto dir = root / id;
-    Require(Read(dir / "1/summary.txt").contains("open_positions 1\n"), "slot 1 lost its long");
-    Require(Read(dir / "7/summary.txt").contains("open_positions 0\n"), "slot 7 is still long");
-    Require(Read(dir / "7/summary.txt").contains("fills 2\n"), "slot 7 fill count is wrong");
+    const auto held = Read(dir / "1/summary.txt");
+    Require(held.contains("open_positions 1\n") && held.contains("\npnl 0.1\n"),
+            "slot 1 lost its long or its mark-to-market PnL");
+    const auto closed = Read(dir / "7/summary.txt");
+    Require(closed.contains("open_positions 0\n"), "slot 7 is still long");
+    Require(closed.contains("fills 2\n") && closed.contains("realized_pnl 0.1\n"),
+            "slot 7 fill count or realized PnL is wrong");
     Require(Read(dir / "8/summary.txt").contains("fills 0\n"), "idle slot inherited a fill");
     Require(!Read(dir / "8/trades_train.tsv").contains("\nfill\t"), "idle slot has a trade");
     Require(!result.books.Find(8, kOption), "slot 8 saw another slot's option");
@@ -149,6 +167,69 @@ void CheckMixedEnd(const std::filesystem::path& root) {
         auto n = std::to_string(slot);
         Require(index.contains("test\tv" + n + "\t" + n + "\t" + n + "/\t" + status + "\t"),
                 "wrong index row for slot " + n);
+    }
+    outputs.files["strategies.tsv"] = index;
+    for (const auto& slot : cfg.slots) {
+        for (const auto name : {"config.toml", "model.toml", "summary.txt", "trades_train.tsv",
+                                "option_spread_estimates.tsv"}) {
+            const auto file = std::filesystem::path(std::to_string(slot.slot_id)) / name;
+            outputs.files[file] = Read(dir / file);
+        }
+    }
+    return outputs;
+}
+
+void CheckWorkerEquivalence(const std::filesystem::path& root) {
+    const auto sequential = CheckMixedEnd(root, 1);
+    for (auto workers : {2u, 4u, 0u}) {
+        const auto parallel = CheckMixedEnd(root, workers);
+        const auto label = " with workers=" + std::to_string(workers);
+        Require(sequential.order_batches == parallel.order_batches, "per-tick order batches changed" + label);
+        for (const auto& [file, expected] : sequential.files) {
+            Require(parallel.files.at(file) == expected, file.string() + " changed" + label);
+        }
+    }
+}
+
+void CheckWorkerFailure(const std::filesystem::path& root) {
+    const std::string id = "worker-failure";
+    auto cfg = MakeConfig(root, id);
+    cfg.workers = 2;
+    for (bool fail : {true, false}) {
+        const auto result = te::test::RunFeedFixture(cfg, cfg.slots.front().uds_path, id,
+            [&](SpscBus& bus, const auto& receive, const auto&) {
+                Require(receive() == BusMsgType::Open, "missing Open on pooled replay");
+                const auto dir = root / id;
+                if (fail) {
+                    for (auto slot : {"1", "7"}) {
+                        std::filesystem::create_directory(dir / slot / "option_spread_estimates.tsv");
+                    }
+                }
+                Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(MakeBusOpenOk(id, 3))), "OpenAck failed");
+                BusTick tick{};
+                tick.pop_ts_ns = 1000;
+                for (auto slot : {7u, 8u, 1u}) tick.slots.push_back({.slot_id = slot, .books = {}, .trades = {}});
+                Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "Tick failed");
+                if (fail) {
+                    Require(receive() == BusMsgType::Close, "failed decisions must close before another batch or Advance");
+                    for (auto slot : {"1", "7"}) {
+                        std::filesystem::remove(dir / slot / "option_spread_estimates.tsv");
+                    }
+                } else {
+                    Require(receive() == BusMsgType::Advance, "healthy replay did not advance");
+                    Require(bus.TrySend(BusMsgType::End, {}), "End failed");
+                }
+            });
+        if (fail) {
+            Require(!result.ok && result.error.contains("slot 1") && result.error.contains("1000"),
+                    "missing ordered slot failure or timestamp");
+            const auto index = Read(root / id / "strategies.tsv");
+            for (auto slot : {"1", "7", "8"}) {
+                Require(index.contains(std::string(slot) + "/\tincomplete\t"), "missing interrupted slot outcome");
+            }
+        } else {
+            Require(result.ok && result.ticks == 1, "pool or directory locks survived failed replay");
+        }
     }
 }
 
@@ -220,7 +301,8 @@ int main() {
     const auto* path = mkdtemp(pattern);
     if (!path) return 1;
     try {
-        CheckMixedEnd(path);
+        CheckWorkerEquivalence(path);
+        CheckWorkerFailure(path);
         CheckFailedModelReload(path);
         for (auto fault : {Fault::AckCount, Fault::AckId, Fault::Missing, Fault::Duplicate, Fault::Unknown, Fault::ShortSecond}) {
             CheckInvalidFrame(path, fault);

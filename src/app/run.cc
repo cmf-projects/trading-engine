@@ -11,7 +11,14 @@
 #include "transport/shm_queue.hpp"
 #include "transport/spsc_bus.hpp"
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
+#include <exception>
+#include <thread>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -297,13 +304,13 @@ struct InstrumentState {
     std::vector<LegDesc> legs;
     int last_day = 0;
 
-    void Update(Books&, const SlotBooks&, VolMisprice&, std::uint64_t now, int day,
+    void Update(SlotBooks&, VolMisprice&, std::uint64_t now, int day,
                 double tick_size, bool hedge_released, bool keep_expiry, const HedgeFutureBinding* hedge);
 
 private:
     std::size_t known_books = 0;
     void NoteInstrument(const std::string&, double tick_size);
-    [[nodiscard]] bool DropExpired(Books&, std::uint32_t slot_id, const MarketTime&, std::uint64_t now);
+    [[nodiscard]] bool DropExpired(SlotBooks&, const MarketTime&, std::uint64_t now);
 };
 
 // Only newly appended book shells reach this function.
@@ -321,7 +328,7 @@ void InstrumentState::NoteInstrument(const std::string& id, double tick_size) {
 #endif
 }
 
-bool InstrumentState::DropExpired(Books& books, std::uint32_t slot_id, const MarketTime& clock, std::uint64_t now) {
+bool InstrumentState::DropExpired(SlotBooks& slot, const MarketTime& clock, std::uint64_t now) {
     std::unordered_set<std::string> expired;
     for (const auto& leg : legs) {
         if (leg.expiry > 0 && now >= clock.Expiry(leg.expiry, leg.kind != LegKind::Future)) {
@@ -334,12 +341,12 @@ bool InstrumentState::DropExpired(Books& books, std::uint32_t slot_id, const Mar
     if (expired.empty()) {
         return false;
     }
-    books.DropMany(slot_id, expired);
+    slot.DropMany(expired);
     std::erase_if(legs, [&](const LegDesc& leg) { return expired.contains(leg.component_id); });
     return true;
 }
 
-void InstrumentState::Update(Books& books, const SlotBooks& slot, VolMisprice& strategy,
+void InstrumentState::Update(SlotBooks& slot, VolMisprice& strategy,
                              std::uint64_t now, int day, double tick_size, bool hedge_released,
                              bool keep_expiry, const HedgeFutureBinding* hedge) {
     // Apply appends each newly visible book once. Expiry removals happen only below.
@@ -351,12 +358,12 @@ void InstrumentState::Update(Books& books, const SlotBooks& slot, VolMisprice& s
                                     now >= strategy.clock.Expiry(strategy.expiry_date, strategy.UsesOptionExpiry());
     bool dropped = false;
     if ((new_books || day != last_day || past_active_expiry) && !(keep_expiry && past_active_expiry)) {
-        dropped = DropExpired(books, slot.slot_id, strategy.clock, now);
+        dropped = DropExpired(slot, strategy.clock, now);
     }
     last_day = day;
     known_books = slot.books.size();
     if (new_books || dropped || hedge_released) {
-        books.Bind(slot.slot_id, legs, strategy.UsesOptionExpiry(), hedge);
+        slot.chain = slot.BoundChain(legs, strategy.UsesOptionExpiry(), hedge);
     }
     if (!keep_expiry) strategy.BindExpiry(slot.chain, day, now);
 }
@@ -431,7 +438,10 @@ struct SlotRuntime {
     VolMisprice strategy;
     OrderState orders;
     InstrumentState instruments;
-    const SlotBooks* books = nullptr;
+    SlotBooks* books = nullptr;
+    transport::BusOrderBatch batch;
+    Status decision;
+    std::exception_ptr decision_exception;
     const transport::BusSlotTick* frame = nullptr;
     bool hedge_released = false;
     bool dump_open = false;
@@ -441,8 +451,8 @@ struct SlotRuntime {
 
 using Slots = std::map<std::uint32_t, SlotRuntime>;
 
-Status Decide(SlotRuntime& state, Books& books, const SlotBooks& slot, std::uint64_t now,
-              int day, transport::BusOrderBatch& batch) {
+Status Decide(SlotRuntime& state, std::uint64_t now, int day) {
+    auto& slot = *state.books;
     auto& strategy = state.strategy;
     auto& orders = state.orders;
     const bool pnl_exit = strategy.entry.exit_mode == ExitMode::HoldVsClose;
@@ -464,14 +474,150 @@ Status Decide(SlotRuntime& state, Books& books, const SlotBooks& slot, std::uint
         return Err("expiry " + std::to_string(expired) + " passed with open positions or unresolved IOC orders");
     }
     const auto* hedge = orders.portfolio_hedge ? &*orders.portfolio_hedge : nullptr;
-    state.instruments.Update(books, slot, strategy, now, day, state.tick_size, state.hedge_released,
+    state.instruments.Update(slot, strategy, now, day, state.tick_size, state.hedge_released,
                              keep_expiry, hedge);
     CollectOrders(strategy, slot, orders, now, state.dump);
     if (strategy.exit_decision && strategy.exit_decision->reason == "option_close_window_missed") {
         return Err("last executable option close was missed");
     }
-    return orders.AppendOrders(batch, now, strategy.clock, strategy.ioc_timing.match_delay_ns, portfolio, state.dump);
+    return orders.AppendOrders(state.batch, now, strategy.clock, strategy.ioc_timing.match_delay_ns, portfolio, state.dump);
 }
+
+unsigned AvailableCpus() noexcept {
+#ifdef __linux__
+    cpu_set_t mask;
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        const int available = CPU_COUNT(&mask);
+        if (available > 0) return static_cast<unsigned>(available);
+    }
+#endif
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+
+// The caller participates in each tick. Background threads only access their
+// assigned slots between publication of the generation and the completion count.
+class SlotDecisions {
+public:
+    SlotDecisions(Slots& slots, std::uint32_t requested_workers) {
+        ordered_.reserve(slots.size());
+        for (auto& [id, state] : slots) ordered_.push_back(&state);
+        const auto requested = requested_workers ? requested_workers : AvailableCpus();
+        const auto participants = std::min<std::size_t>(requested, slots.size());
+        threads_.reserve(participants - 1);
+        try {
+            for (std::size_t i = 1; i < participants; ++i) {
+                threads_.emplace_back([this, i] { WorkerLoop(i); });
+            }
+            LOG_INFO("strategy pool slots={} workers={}", ordered_.size(), participants);
+        } catch (...) {
+            Stop();
+            throw;
+        }
+    }
+
+    ~SlotDecisions() { Stop(); }
+    SlotDecisions(const SlotDecisions&) = delete;
+    SlotDecisions& operator=(const SlotDecisions&) = delete;
+
+    Status Run(std::uint64_t now) {
+        now_ = now;
+        day_ = ClockDay(now);
+        if (threads_.empty()) {
+            for (auto* slot : ordered_) Evaluate(*slot);
+        } else {
+            next_.store(threads_.size() + 1, std::memory_order_relaxed);
+            remaining_.store(threads_.size(), std::memory_order_relaxed);
+            Publish();
+            Work(0);
+            auto remaining = remaining_.load(std::memory_order_acquire);
+            while (remaining) {
+                remaining_.wait(remaining, std::memory_order_relaxed);
+                remaining = remaining_.load(std::memory_order_acquire);
+            }
+        }
+        for (auto* slot : ordered_) {
+            if (slot->decision_exception) {
+                try {
+                    std::rethrow_exception(slot->decision_exception);
+                } catch (const std::exception& e) {
+                    slot->decision = std::unexpected(e.what());
+                } catch (...) {
+                    slot->decision = std::unexpected("unknown strategy exception");
+                }
+            }
+            if (!slot->decision) return Err("slot " + std::to_string(slot->books->slot_id) + ": " + slot->decision.error());
+        }
+        return {};
+    }
+
+    const transport::BusOrderBatch& Orders() {
+        if (ordered_.size() == 1) return ordered_.front()->batch;
+        merged_.orders.clear();
+        std::size_t count = 0;
+        for (const auto* slot : ordered_) count += slot->batch.orders.size();
+        if (count == 0) return merged_;
+        merged_.orders.reserve(count);
+        for (auto* slot : ordered_) {
+            for (auto& order : slot->batch.orders) merged_.orders.push_back(std::move(order));
+        }
+        return merged_;
+    }
+
+private:
+    void Evaluate(SlotRuntime& slot) noexcept {
+        try {
+            slot.batch.orders.clear();
+            slot.decision = Decide(slot, now_, day_);
+        } catch (...) {
+            slot.decision_exception = std::current_exception();
+        }
+    }
+
+    void Work(std::size_t first) noexcept {
+        // Give each participant one slot up front. Remaining slots go to the
+        // next available thread when strategy costs differ.
+        Evaluate(*ordered_[first]);
+        if (threads_.size() + 1 < ordered_.size()) {
+            for (;;) {
+                const auto i = next_.fetch_add(1, std::memory_order_relaxed);
+                if (i >= ordered_.size()) return;
+                Evaluate(*ordered_[i]);
+            }
+        }
+    }
+
+    void WorkerLoop(std::size_t first) noexcept {
+        std::uint64_t observed = 0;
+        for (;;) {
+            generation_.wait(observed, std::memory_order_acquire);
+            observed = generation_.load(std::memory_order_acquire);
+            if (stopping_) return;
+            Work(first);
+            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) remaining_.notify_one();
+        }
+    }
+
+    void Publish() noexcept {
+        generation_.fetch_add(1, std::memory_order_release);
+        generation_.notify_all();
+    }
+
+    void Stop() noexcept {
+        if (threads_.empty()) return;
+        stopping_ = true;
+        Publish();
+        for (auto& thread : threads_) thread.join();
+    }
+
+    std::vector<SlotRuntime*> ordered_;
+    std::vector<std::thread> threads_;
+    transport::BusOrderBatch merged_;
+    std::uint64_t now_ = 0;
+    int day_ = 0;
+    bool stopping_ = false;
+    std::atomic<std::uint64_t> generation_{0};
+    std::atomic<std::size_t> next_{0}, remaining_{0};
+};
 
 Status MatchTickSlots(Slots& slots, const transport::BusTick& tick) {
     for (auto& [id, state] : slots) state.frame = nullptr;
@@ -488,7 +634,7 @@ Status MatchTickSlots(Slots& slots, const transport::BusTick& tick) {
 }
 
 Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& result, Slots& slots,
-                  transport::BusOrderBatch& batch) {
+                  SlotDecisions& decisions) {
 #if CMF_HOT_LOG
     const auto t0 = std::chrono::steady_clock::now();
 #endif
@@ -497,7 +643,7 @@ Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& re
     if (result.ticks == 0) {
         // The slot set is fixed after this first validated frame. Individual
         // book vectors can grow while their owning SlotBooks stay in place.
-        for (const SlotBooks& books : result.books.slots()) slots.at(books.slot_id).books = &books;
+        for (auto& [id, state] : slots) state.books = &result.books.At(id);
     }
     const int trades = CountTrades(tick);
     result.trades += trades;
@@ -523,18 +669,11 @@ Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& re
     const auto t2 = std::chrono::steady_clock::now();
     const auto t3 = t2;
 #endif
-    batch.orders.clear();
-    const int day = ClockDay(tick.pop_ts_ns);
-    for (auto& [id, state] : slots) {
-        auto status = Attempt([&] {
-            return Decide(state, result.books, *state.books, tick.pop_ts_ns, day, batch);
-        });
-        if (!status) return Err("slot " + std::to_string(id) + ": " + status.error());
-    }
+    if (auto status = decisions.Run(tick.pop_ts_ns); !status) return status;
 #if CMF_HOT_LOG
     const auto t4 = std::chrono::steady_clock::now();
 #endif
-    if (auto status = SendOrders(link, batch, result); !status) return status;
+    if (auto status = SendOrders(link, decisions.Orders(), result); !status) return status;
     transport::EncodeBusAdvanceInto(link.encode_buf);
     if (!link.to_venue.TrySend(transport::BusMsgType::Advance, link.encode_buf)) {
         return Err("Advance send failed");
@@ -590,9 +729,9 @@ Status CheckEnd(const SlotRuntime& state, std::uint64_t now) {
     return {};
 }
 
-Status DriveTicks(FeedLink& link, FeedResult& result, Slots& slots, std::uint64_t& now) {
+Status DriveTicks(FeedLink& link, FeedResult& result, Slots& slots, std::uint64_t& now, std::uint32_t workers) {
     transport::BusTick tick;
-    transport::BusOrderBatch batch;
+    SlotDecisions decisions(slots, workers);
     transport::BusMsgType type{};
     for (;;) {
         if (!Recv(link.from_venue, type, link.payload, kBusWait)) return Err("recv timeout");
@@ -624,7 +763,7 @@ Status DriveTicks(FeedLink& link, FeedResult& result, Slots& slots, std::uint64_
             }
             return Err("bad Tick");
         }
-        if (auto status = HandleTick(link, tick, result, slots, batch); !status) return status;
+        if (auto status = HandleTick(link, tick, result, slots, decisions); !status) return status;
     }
 }
 
@@ -746,7 +885,7 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
             return std::unexpected("slot initialization failed");
         }
         if (auto status = OpenPopulation(*link, population); !status) return status;
-        if (auto status = DriveTicks(*link, result, slots, now); !status) return status;
+        if (auto status = DriveTicks(*link, result, slots, now, population.workers); !status) return status;
         return FinishSession(conn, population.slots.front().population_id, result);
     });
     close.reset();

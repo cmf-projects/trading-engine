@@ -256,7 +256,14 @@ PopulationConfig LoadPopulationConfig(const std::string& path) {
     String(shared, "fut_dataset", "population");
     String(shared, "opt_dataset", "population");
     const auto& run = Table(root, "run", "run");
-    CheckKeys(run, {"mode", "dump_dir"}, "run.");
+    CheckKeys(run, {"mode", "dump_dir", "workers"}, "run.");
+    PopulationConfig result{{}, true};
+    if (const auto workers = run["workers"]; workers) {
+        const auto count = workers.value<std::uint32_t>();
+        if (!workers.is_integer() || !count)
+            throw std::runtime_error("run.workers must be an integer between 0 and 4294967295");
+        result.workers = *count;
+    }
     const auto mode = String(run, "mode", "run");
     if (mode != "train" && mode != "frozen" && mode != "adaptive")
         throw std::runtime_error("run.mode must be train, frozen or adaptive");
@@ -272,7 +279,6 @@ PopulationConfig LoadPopulationConfig(const std::string& path) {
         throw std::runtime_error(std::string("population: ") + ex.what());
     }
 
-    PopulationConfig result{{}, true};
     std::set<std::uint32_t> ids;
     for (const auto& [key, value] : strategies) {
         const std::string name(key.str());
@@ -313,12 +319,10 @@ void WritePopulationConfig(std::ostream& out, const PopulationConfig& population
         WriteConfig(out, first);
         return;
     }
-    const auto effective = EffectivePopulationTable(population);
-    if (population.source && population.source->effective == effective) {
-        out << population.source->hierarchy << '\n';
-    } else {
-        out << effective << '\n';
-    }
+    auto output = EffectivePopulationTable(population);
+    if (population.source && population.source->effective == output) output = population.source->hierarchy;
+    output["run"].as_table()->insert_or_assign("workers", population.workers);
+    out << output << '\n';
 }
 
 }  // namespace te

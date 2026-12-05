@@ -63,9 +63,13 @@ struct SlotBooks {
 
     [[nodiscard]] const Book* Find(const std::string& component_id) const;
 
+    // Both operations touch this slot only. Rebind after dropping any books.
+    void DropMany(const std::unordered_set<std::string>& component_ids);
+    [[nodiscard]] Chain BoundChain(std::span<const LegDesc> legs, bool by_option_expiry,
+                                   const HedgeFutureBinding* hedge) const;
+
 private:
     friend class Books;
-    void DropMany(const std::unordered_set<std::string>& component_ids);
     // Offsets survive vector reallocations when a new instrument arrives.
     std::unordered_map<std::string, std::size_t> book_positions_;
 };
@@ -87,6 +91,8 @@ public:
     void DropMany(std::uint32_t slot_id, const std::unordered_set<std::string>& component_ids);
 
     void Apply(const transport::BusTick& tick);
+    // References remain stable while subsequent frames retain the same slot set.
+    [[nodiscard]] SlotBooks& At(std::uint32_t slot_id) { return slots_.at(slot_positions_.at(slot_id)); }
 
     [[nodiscard]] const Chain* chain(std::uint32_t slot_id) const;
 
@@ -96,7 +102,9 @@ public:
 
 private:
     static Book* EnsureBook(SlotBooks&, const std::string& component_id);
+    SlotBooks& EnsureSlot(std::uint32_t slot_id);
     std::vector<SlotBooks> slots_;
+    std::unordered_map<std::uint32_t, std::size_t> slot_positions_;
 };
 
 // Prepared books of the slot. Pointers address those shells.

@@ -194,10 +194,16 @@ std::optional<LegDesc> DescribeEncoded(std::string_view component_id, double tic
 
 Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry,
                 const HedgeFutureBinding* hedge) {
+    const auto it = std::ranges::find(books.slots(), slot_id, &SlotBooks::slot_id);
+    return it == books.slots().end() ? Chain{} : it->BoundChain(legs, by_option_expiry, hedge);
+}
+
+Chain SlotBooks::BoundChain(std::span<const LegDesc> legs, bool by_option_expiry,
+                            const HedgeFutureBinding* hedge) const {
     std::vector<Leg> ready;
     ready.reserve(legs.size());
     for (const LegDesc& desc : legs) {
-        const Book* book = books.Find(slot_id, desc.component_id);
+        const Book* book = Find(desc.component_id);
         if (book == nullptr) {
             continue;
         }

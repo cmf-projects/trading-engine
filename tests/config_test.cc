@@ -380,6 +380,7 @@ void TestPopulationExample() {
     auto legacy = PopulationFrom("uds_path='/tmp/s'\npopulation_id='compare'\n");
     CHECK(!legacy.multi && legacy.slots.size() == 1 && legacy.slots[0].slot_id == 1);
     CHECK(legacy.slots[0].smile.dynamics.model_path == "smile_dynamics.json");
+    CHECK(legacy.workers == 0 && PopulationText(legacy).find("workers") == std::string::npos);
 
     const auto example = std::filesystem::path(__FILE__).parent_path().parent_path() / "options/engine-multi.example.toml";
     const auto population = te::LoadPopulationConfig(example.string());
@@ -445,6 +446,23 @@ void TestPopulationInheritance() {
     CHECK(PopulationFrom(PopulationText(edited)).slots[0].qty == 9);
 }
 
+void TestPopulationWorkers() {
+    const auto header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
+    const std::string group = "[strategies.a]\nstrategy.qty=12\n[strategies.a.variants.b]\nslot_id=1\n";
+    auto original = PopulationFrom(header + group);
+    CHECK(original.workers == 0);
+    for (const std::uint32_t count : {0u, 1u, 4u, UINT32_MAX}) {
+        const auto loaded = PopulationFrom(header + "workers=" + std::to_string(count) + "\n" + group);
+        CHECK(loaded.workers == count && PopulationFrom(PopulationText(loaded)).workers == count);
+        original.workers = count;
+        const auto extended = PopulationFrom(PopulationText(original) + "[strategies.a.variants.c]\nslot_id=2\n");
+        CHECK(extended.workers == count && extended.slots.at(1).qty == 12);
+        te::PopulationConfig constructed{original.slots, true};
+        constructed.workers = count;
+        CHECK(PopulationFrom(PopulationText(constructed)).workers == count);
+    }
+}
+
 void TestPopulationValidation() {
     const std::string header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
     const std::string variant = "[strategies.a.variants.b]\nslot_id=4\n";
@@ -461,6 +479,11 @@ void TestPopulationValidation() {
             }
         }
     };
+    for (const auto invalid : {"-1", "4294967296", "1.0", "true", "'2'", "[]"}) {
+        reject(header + "workers=" + invalid + "\n" + variant, {"run.workers"});
+    }
+    reject(header + "[strategies.a]\nworkers=2\n" + variant, {"strategies.a.workers", "slot_id=4"});
+    reject(header + variant + "workers=2", {"strategies.a.variants.b.workers", "slot_id=4"});
     reject(header, {"strategies"});
     reject(header + "[strategies]", {"strategies"});
     reject(header + "[strategies.a.variants]", {"strategies.a.variants"});
@@ -531,6 +554,7 @@ int main() {
     TestMissingFile();
     TestPopulationExample();
     TestPopulationInheritance();
+    TestPopulationWorkers();
     TestPopulationValidation();
     TestGammaMultipliers();
     ExpectThrow("uds_path = \"/tmp/x.sock\"\n", "population_id");
