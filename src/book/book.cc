@@ -215,13 +215,17 @@ const Chain* Books::chain(std::uint32_t slot_id) const {
     return nullptr;
 }
 
+const Book* SlotBooks::Find(const std::string& component_id) const {
+    const auto found = book_positions_.find(component_id);
+    return found == book_positions_.end() ? nullptr : &books[found->second];
+}
+
 const Book* Books::Find(std::uint32_t slot_id, const std::string& component_id) const {
     for (const SlotBooks& slot : slots_) {
         if (slot.slot_id != slot_id) {
             continue;
         }
-        const auto found = slot.book_positions_.find(component_id);
-        return found == slot.book_positions_.end() ? nullptr : &slot.books[found->second];
+        return slot.Find(component_id);
     }
     return nullptr;
 }

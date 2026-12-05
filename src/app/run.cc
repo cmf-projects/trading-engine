@@ -322,7 +322,8 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
                    std::uint64_t time_ns, SessionDump& dump) {
     auto& intentions = orders.intentions;
     intentions.clear();
-    const Position seen = SeenPosition(orders.filled, orders.live);
+    const auto pending = SummarizePendingOrders(orders.filled, orders.live);
+    const Position& seen = pending.accounted;
     for (const SlotBooks& slot : books.slots()) {
         if (strategy.expiry_date != 0) {
             strategy.expiry = YearFraction(strategy.expiry_date, time_ns);
@@ -331,15 +332,9 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         market.full_diagnostics = dump.FullDiagnostics();
         market.filled = orders.filled;
         market.accounted_position = seen;
-        market.option_order_pending = std::ranges::any_of(orders.live, [](const auto& item) {
-            return item.second.option && item.second.leaves > 0;
-        });
-        market.option_sell_pending = std::ranges::any_of(orders.live, [](const auto& item) {
-            return item.second.option && item.second.sign < 0 && item.second.leaves > 0;
-        });
-        market.future_order_pending = std::ranges::any_of(orders.live, [](const auto& item) {
-            return !item.second.option && item.second.leaves > 0;
-        });
+        market.option_order_pending = pending.option;
+        market.option_sell_pending = pending.option_sell;
+        market.future_order_pending = pending.future;
         const double strike_before = strategy.strike;
         const OptionRight right_before = strategy.right;
         const Target target = strategy.OnTick(market, orders.filled);
@@ -353,7 +348,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
                 dump.NoteSvi(slot.slot_id, time_ns, strategy);
             }
         } else {
-            dump.NoteBooks(slot.slot_id, slot.books);
+            dump.NoteBooks(slot);
         }
         if (strategy.strike > 0.0 &&
             (strategy.strike != strike_before || strategy.right != right_before)) {
@@ -471,7 +466,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
                 return Err("bad End");
             }
             for (const SlotBooks& slot : result.books.slots()) {
-                dump.NoteBooks(slot.slot_id, slot.books);
+                dump.NoteBooks(slot);
             }
             return {};
         }
@@ -491,7 +486,7 @@ void CollectOrders(VolMisprice& strategy, const Books& books, OrderState& orders
         if (Status status = HandleTick(link, tick, result, strategy, orders, instruments, tick_size, dump);
             !status) {
             for (const SlotBooks& slot : result.books.slots()) {
-                dump.NoteBooks(slot.slot_id, slot.books);
+                dump.NoteBooks(slot);
             }
             return status;
         }

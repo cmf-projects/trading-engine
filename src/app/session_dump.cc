@@ -255,7 +255,7 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
                "\thedge_cost_method\texpected_hedge_count\texpected_hedge_volume\tinitial_hedge_cost"
                "\texpected_rebalance_cost\texpected_closing_hedge_cost\texpected_hedge_cost"
                "\texpected_pnl_before_hedge\thedge_cost_stddev\thedge_cost_p50\thedge_cost_p90"
-               "\thedge_cost_p95\thedge_cost_us\tfew_expected_rebalances\n";
+               "\thedge_cost_p95\thedge_cost_us\tfew_expected_rebalances\thedge_cost_per_contract\n";
     }
     for (const auto& q : rows) {
         const auto& id = q.book->component_id;
@@ -285,7 +285,7 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
             << '\t' << (h ? h->total() : NAN) << '\t' << (d ? d->pnl.net() : NAN)
             << '\t' << (h ? h->stddev : NAN) << '\t' << (h ? h->p50 : NAN)
             << '\t' << (h ? h->p90 : NAN) << '\t' << (h ? h->p95 : NAN) << '\t' << (h ? h->elapsed_us : NAN)
-            << '\t' << (h && h->few_expected_rebalances) << '\n';
+            << '\t' << (h && h->few_expected_rebalances) << '\t' << (d ? d->hedge_cost_per_contract : NAN) << '\n';
     }
 }
 void SessionDump::NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy) {
@@ -411,33 +411,29 @@ void SessionDump::NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::ui
     }
 }
 
-void SessionDump::NoteBooks(std::uint32_t slot_id, const std::vector<Book>& books) {
-    const auto it = slots_.find(slot_id);
-    if (it == slots_.end() || it->second.positions.empty()) {
+void SessionDump::NoteBooks(const SlotBooks& books) {
+    const auto slot = slots_.find(books.slot_id);
+    if (slot == slots_.end()) {
         return;
     }
-    Slot& slot = it->second;
-    for (const Book& book : books) {
-        if (book.bids.empty() || book.asks.empty()) {
+    // Even while flat, refresh the mark for a later fill on a one-sided book.
+    for (auto& [instrument, holding] : slot->second.positions) {
+        const Book* book = books.Find(instrument);
+        if (!book || book->bids.empty() || book->asks.empty()) {
             continue;
         }
-        auto holding = slot.positions.find(book.component_id);
-        if (holding == slot.positions.end()) {
-            continue;
+        const auto bid = PriceToDouble(book->bids.front().price, tick_size_);
+        const auto ask = PriceToDouble(book->asks.front().price, tick_size_);
+        if (bid && ask && *ask >= *bid) {
+            holding.mark = 0.5 * (*bid + *ask);
         }
-        const std::optional<double> bid = PriceToDouble(book.bids.front().price, tick_size_);
-        const std::optional<double> ask = PriceToDouble(book.asks.front().price, tick_size_);
-        if (!bid || !ask || !(*ask >= *bid)) {
-            continue;
-        }
-        holding->second.mark = 0.5 * (*bid + *ask);
     }
 }
 
 void SessionDump::NoteRisk(const SlotBooks& books, std::uint64_t now, const VolMisprice& strategy,
                            Position filled, const ChainQuote& quote) {
     auto& slot = SlotFor(books.slot_id);
-    NoteBooks(books.slot_id, books.books);
+    NoteBooks(books);
     auto& out = slot.risk_log;
     if (!out.is_open()) {
         out.open(LogPath(books.slot_id, &Slot::risk_log));

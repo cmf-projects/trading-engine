@@ -78,6 +78,7 @@ public:
         std::string_view result;
         std::optional<HedgeForecast> hedge;
         double expected_net_pnl = NAN;
+        double hedge_cost_per_contract = NAN;
     };
     std::unordered_map<const Book*, EntryDecision> entry_decisions;
     struct ExitDecision {

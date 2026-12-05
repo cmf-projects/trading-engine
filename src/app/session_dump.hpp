@@ -31,7 +31,7 @@ public:
     void NoteFill(std::uint32_t slot_id, std::uint64_t time_ns, std::uint64_t order_id, std::string instrument,
                   std::uint64_t qty, transport::BusPrice price, const LiveOrder& order);
     // Last two-sided mid of an instrument that already has a fill. Empty sides keep the previous mid.
-    void NoteBooks(std::uint32_t slot_id, const std::vector<Book>& books);
+    void NoteBooks(const SlotBooks& books);
     [[nodiscard]] bool FullDiagnostics() const { return cfg_.full_diagnostics; }
     void NoteOptionSpreads(const SlotBooks&, std::uint64_t now);
     void NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows,

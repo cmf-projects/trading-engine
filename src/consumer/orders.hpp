@@ -42,6 +42,16 @@ void OrdersForTarget(const Target& want, const Position& have, const Book* optio
 void ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position& position,
                    std::uint64_t time_ns);
 
+struct PendingOrders {
+    Position accounted;
+    bool option = false;
+    bool option_sell = false;
+    bool future = false;
+};
+
+[[nodiscard]] PendingOrders SummarizePendingOrders(const Position& filled,
+    const std::unordered_map<std::uint64_t, LiveOrder>& live);
+
 [[nodiscard]] Position SeenPosition(const Position& filled,
                                     const std::unordered_map<std::uint64_t, LiveOrder>& live);
 

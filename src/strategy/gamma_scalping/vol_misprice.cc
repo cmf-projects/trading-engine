@@ -467,7 +467,7 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
             if (!rv) {
                 return;
             }
-            entry_decisions.emplace(book, EntryDecision{*pnl, *rv, "outscored", {}, NAN});
+            entry_decisions.emplace(book, EntryDecision{*pnl, *rv, "outscored", {}, NAN, market.cost_per_contract});
             choices.push_back({book, level.strike, side, tick, node.expiry});
             contracts.push_back(MakeHedgeContract(spec, side, node.expiry, entry.FuturesPerDelta(id, size),
                                                   greeks, smile));

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <random>
 
 namespace te {
@@ -272,14 +273,36 @@ void AddMass(PriceCell& cell, double position, double probability) {
 constexpr int kStepRadius = 8;
 constexpr double kCellWidth = .5;
 constexpr double kTailStddev = 7;
+const double kBinnedStddev = std::sqrt(1 - kCellWidth * kCellWidth / 12);
 const auto kGaussianCdf = [] {
     std::array<double, 2 * kStepRadius + 2> boundaries{};
-    const double denominator = std::sqrt(2 * (1 - kCellWidth * kCellWidth / 12));
     for (int j = -kStepRadius; j < kStepRadius; ++j)
-        boundaries[j + kStepRadius + 1] = .5 * std::erfc(-(j + .5) * kCellWidth / denominator);
+        boundaries[j + kStepRadius + 1] = NormalCdf((j + .5) * kCellWidth / kBinnedStddev);
     boundaries.back() = 1;
     return boundaries;
 }();
+
+struct OrderBoundary {
+    double cell_offset;
+    int next_order;
+};
+
+// Only refine halves whose endpoints imply different orders. Subdivision also
+// handles cells containing several rounding thresholds.
+template <typename OrderAt>
+void FindOrderBoundaries(double left, double right, int before, int after, const OrderAt& order_at,
+                         std::vector<OrderBoundary>& boundaries, int depth) {
+    if (before == after)
+        return;
+    const double middle = std::midpoint(left, right);
+    if (depth == 0) {
+        boundaries.push_back({middle, after});
+        return;
+    }
+    const int order = order_at(middle);
+    FindOrderBoundaries(left, middle, before, order, order_at, boundaries, depth - 1);
+    FindOrderBoundaries(middle, right, order, after, order_at, boundaries, depth - 1);
+}
 
 bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, const HedgeBandPolicy& policy,
                      int step, double opening, double log_strike, HedgeForecast& out) {
@@ -295,54 +318,112 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
         return false;
     const int extent = static_cast<int>(cells_per_side);
     std::vector<PriceCell> current(2 * extent + 1), next(current.size());
+    PriceCell incoming;
+    std::vector<OrderBoundary> boundaries;
     current[extent].push_back({opening, 1});
+    const auto book_trade = [&](PriceCell& cell, double position, int order, double mass) {
+        if (mass > 0) {
+            out.count += mass * (order != 0);
+            out.volume += mass * std::abs(order);
+            AddMass(cell, position + order, mass);
+        }
+    };
     int previous_radius = 0;
     double log_mean = 0;
+    bool valid = true;
     for (double t = step; t < market.holding_seconds; t += step) {
         log_mean += drift;
-        const int radius = jump == 0 ? 0 : std::min(previous_radius + jump,
-            static_cast<int>(std::ceil(kTailStddev * std::sqrt(t / step) / kCellWidth)));
-        // Propagate the distribution of inventory from the previous review to
-        // this review, then apply the same order rule as the live engine.
-        for (int i = -radius; i <= radius; ++i) {
-            const double log_return = log_mean + i * width;
+        const bool first = t == step;
+        const double years = t / kSecondsPerYear;
+        // When d1 barely moves across later cells, interpolate the already
+        // evaluated vanilla greeks instead of repricing at every bisection.
+        const bool interpolate = !first && !c.dynamics &&
+            width <= .02 * c.option.vol * std::sqrt(c.option.expiry - years);
+        const int radius = jump == 0 ? 0 :
+            static_cast<int>(std::ceil(kTailStddev * std::sqrt(t / step) / kCellWidth));
+        const auto greeks_at = [&](double grid_point) {
+            const double log_return = log_mean + grid_point * width;
             const auto greeks = ReviewGreeks(c, log_strike,
-                                            {market.forward * std::exp(log_return), log_return, t / kSecondsPerYear});
-            if (!Finite(greeks.delta * c.futures_per_delta, greeks.gamma * c.futures_per_delta))
-                return false;
-
-            auto& incoming = next[i + extent];
-            for (int j = std::max(-previous_radius, i - jump); j <= std::min(previous_radius, i + jump); ++j) {
-                // Fold forward levels outside the retained range into its edge cells.
-                const int low = i == -radius ? -jump : i - j;
-                const int high = i == radius ? jump : i - j;
-                const double weight = jump == 0 ? 1 : kGaussianCdf[high + jump + 1] - kGaussianCdf[low + jump];
+                {market.forward * std::exp(log_return), log_return, years});
+            valid &= Finite(greeks.delta * c.futures_per_delta, greeks.gamma * c.futures_per_delta);
+            return greeks;
+        };
+        auto left = greeks_at(-radius - .5);
+        for (int i = -radius; i <= radius; ++i) {
+            const auto center = greeks_at(i);
+            const auto right = jump == 0 ? center : greeks_at(i + .5);
+            const int first_source = first ? 0 : std::max(-previous_radius, i - jump);
+            const int last_source = first ? 0 : std::min(previous_radius, i + jump);
+            // The first review starts at the known forward. Subsequent reviews
+            // start from cell centres and use the binning variance correction.
+            const auto lower_cdf = [&](int j) {
+                if (i == -radius)
+                    return 0.;
+                if (first)
+                    return NormalCdf((i - .5) * kCellWidth);
+                return kGaussianCdf[i - j + jump];
+            };
+            incoming.clear();
+            for (int j = first_source; j <= last_source; ++j) {
+                const double upper = i == radius ? 1. : first
+                    ? NormalCdf((i + .5) * kCellWidth) : kGaussianCdf[i - j + jump + 1];
+                const double weight = upper - lower_cdf(j);
                 for (const auto& state : current[j + extent]) {
                     const double mass = weight * state.probability;
                     if (mass > 0)
                         AddMass(incoming, state.position, mass);
                 }
             }
-            // Different starting inventories can land at the same target.
-            // Merge them after charging the corresponding turnover.
-            size_t distinct = 0;
-            for (const auto state : incoming) {
-                const int order = DecideDeltaHedge(policy, c.futures_per_delta, greeks, state.position,
-                                                  market.tick, market.cost_ticks).order;
-                out.count += state.probability * (order != 0);
-                out.volume += state.probability * std::abs(order);
-                const double position = state.position + order;
-                const auto end = incoming.begin() + distinct;
-                const auto found = std::find_if(incoming.begin(), end, [position](const auto& merged) {
-                    return merged.position == position;
-                });
-                if (found == end)
-                    incoming[distinct++] = {position, state.probability};
-                else
-                    found->probability += state.probability;
+            auto& priced = next[i + extent];
+            for (const auto& [position, probability] : incoming) {
+                const auto order_for = [&](DeltaGamma greeks) {
+                    return DecideDeltaHedge(policy, c.futures_per_delta, greeks, position,
+                                           market.tick, market.cost_ticks).order;
+                };
+                const int middle_order = order_for(center);
+                const int left_order = jump == 0 ? middle_order : order_for(left);
+                const int right_order = jump == 0 ? middle_order : order_for(right);
+                if (left_order == middle_order && middle_order == right_order) {
+                    book_trade(priced, position, middle_order, probability);
+                    continue;
+                }
+                const auto order_at = [&](double offset) {
+                    if (!interpolate)
+                        return order_for(greeks_at(i + offset));
+                    const auto& edge = offset < 0 ? left : right;
+                    const double fraction = 2 * std::abs(offset);
+                    return order_for({std::lerp(center.delta, edge.delta, fraction),
+                                      std::lerp(center.gamma, edge.gamma, fraction)});
+                };
+                boundaries.clear();
+                // Later transitions already approximate the source by its cell centre.
+                const int depth = first ? 22 : 13;
+                FindOrderBoundaries(-.5, 0., left_order, middle_order, order_at, boundaries, depth);
+                FindOrderBoundaries(0., .5, middle_order, right_order, order_at, boundaries, depth);
+                double allocated = 0;
+                int order = left_order;
+                for (const auto& [offset, next_order] : boundaries) {
+                    double below = 0;
+                    for (int j = first_source; j <= last_source; ++j) {
+                        const auto& source = current[j + extent];
+                        const auto state = std::ranges::find(source, position, &InventoryMass::position);
+                        if (state != source.end()) {
+                            const double sigma = first ? 1. : kBinnedStddev;
+                            const double cdf = NormalCdf((i - j + offset) * kCellWidth / sigma);
+                            below += (cdf - lower_cdf(j)) * state->probability;
+                        }
+                    }
+                    below = std::clamp(below, allocated, probability);
+                    book_trade(priced, position, order, below - allocated);
+                    allocated = below;
+                    order = next_order;
+                }
+                book_trade(priced, position, order, probability - allocated);
             }
-            incoming.resize(distinct);
+            left = right;
         }
+        if (!valid)
+            return false;
         for (int i = -previous_radius; i <= previous_radius; ++i)
             current[i + extent].clear();
         current.swap(next);
