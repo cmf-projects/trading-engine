@@ -5,9 +5,9 @@ uds_path = "/tmp/cmf-population.sock"
 # Venue accepts [A-Za-z0-9_-] only. The id becomes part of the shm queue name.
 population_id = "te-1"
 
-# Absolute so listen (any cwd) and venue can both open the deliveries.
-fut_dataset = "/home/alexander/Projects/backtest-engine/data-xeur/fut"
-opt_dataset = "/home/alexander/Projects/backtest-engine/data-xeur/opt"
+# Paths are relative to the venue working directory (backtest-engine).
+fut_dataset = "data-xeur/fut"
+opt_dataset = "data-xeur/opt"
 class_code = "XEUR"
 sec_code = "FCEU"
 tick_size = "0.0001"

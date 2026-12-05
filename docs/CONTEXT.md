@@ -14,7 +14,7 @@
 
 ## Запуск
 
-Для сборки JSON-чекпоинтов нужны заголовки json-c и pkg-config. Для тестов replay требуется Python 3.11 или новее.
+Для сборки JSON-чекпоинтов нужны заголовки json-c и pkg-config. Для сборки и запуска пары `population_venue` и `listen` достаточно C++-окружения с зависимостями обоих проектов. Если CMake находит Python 3.11 или новее, он также добавляет в CTest проверку `compare_hedge_replay`.
 
 Оба процесса обязательны. Сначала venue, потом `listen`. Сокет в обоих конфигах один и тот же, по умолчанию `/tmp/cmf-population.sock`. Если прошлый venue умер и сокет остался, его удаляют до нового старта.
 
@@ -35,7 +35,7 @@ cmake -S . -B build && cmake --build build --target listen -j
 CONFIG=options/engine-june.toml ./build/listen
 ```
 
-`listen` аргументов не принимает. Файл конфига — переменная `CONFIG`. Без неё берётся `options/engine.toml`. Рабочий каталог — корень репозитория, чтобы `dump/` лежал рядом с исходниками.
+`listen` аргументов не принимает. Файл конфига — переменная `CONFIG`. Без неё берётся `options/engine.toml`. Запускай `listen` из корня `trading-engine`, чтобы `dump/` лежал рядом с исходниками. В `engine.toml` и `engine-june.toml` пути к данным заданы относительно рабочего каталога venue — корня `backtest-engine`.
 
 Июньский цикл, на котором уже есть филы: `options/engine-june.toml`, данные `backtest-engine/data-xeur/june/{fut,opt}`, `population_id` `6f1c2a40-7b3e-4d1a-9c55-2e8a0b7d4f11`. Шаг часов venue в этом файле `step_ns = 100000000` (100 мс). `options/train-june.toml` для этого прогона не используется: там другой шаг и ключи, которые `listen` не применяет.
 

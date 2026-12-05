@@ -194,10 +194,14 @@ te_bench(kalman_bench te_vector_filter)
 te_bench(gamma_cost_bench te_strategy)
 te_bench(hedge_cost_bench te_strategy)
 te_bench(hedge_forecast_bench te_strategy)
-find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
-add_test(NAME compare_hedge_replay
-  COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_hedge_replay_test.py
-          $<TARGET_FILE:hedge_forecast_bench>)
+find_package(Python3 3.11 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME compare_hedge_replay
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_hedge_replay_test.py
+            $<TARGET_FILE:hedge_forecast_bench>)
+else()
+  message(STATUS "Skipping compare_hedge_replay test (requires Python 3.11+)")
+endif()
 te_bench(break_even_bench te_strategy)
 te_bench(dynamic_hedge_bench te_strategy)
 te_bench(discrete_hedge_bench te_strategy)
