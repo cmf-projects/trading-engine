@@ -29,11 +29,12 @@ namespace {
 }  // namespace
 
 std::optional<double> BreakEvenWithCost(double gamma, double forward, double theta, double round_trip,
-                                        double holding_years) {
-    if (!Pos(gamma, forward, holding_years) || !NonNeg(round_trip) || !Finite(theta)) {
+                                        double holding_years, std::optional<double> variance_years) {
+    const double risk_years = variance_years.value_or(holding_years);
+    if (!Pos(gamma, forward, holding_years, risk_years) || !NonNeg(round_trip) || !Finite(theta)) {
         return {};
     }
-    const long double exposure = static_cast<long double>(gamma) * forward * forward * holding_years;
+    const long double exposure = static_cast<long double>(gamma) * forward * forward * risk_years;
     const long double carry = static_cast<long double>(std::abs(theta)) * holding_years + round_trip;
     return IfFinite(static_cast<double>(std::sqrt(2 * carry / exposure)));
 }

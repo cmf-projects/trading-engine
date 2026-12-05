@@ -1,5 +1,7 @@
 #include "consumer/orders.hpp"
 
+#include <limits>
+
 namespace te {
 namespace {
 
@@ -28,9 +30,16 @@ void OrdersForTarget(const Target& want, const Position& have, const Book* optio
     Push(out, future, FuturesOrderQuantity(want.future - have.future));
 }
 
-void ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position& position,
-                   std::uint64_t time_ns) {
+TradeApplication ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position& position,
+                               std::uint64_t time_ns) {
     if (trade.exec_type == transport::BusExecType::Fill) {
+        if (trade.leaves >= order.leaves) {
+            return TradeApplication::Ignored;
+        }
+        if (trade.qty != order.leaves - trade.leaves ||
+            trade.qty > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+            return TradeApplication::Invalid;
+        }
         const int signed_qty = order.sign * static_cast<int>(trade.qty);
         if (order.option) {
             const int before = position.option;
@@ -49,11 +58,13 @@ void ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position&
             position.future += signed_qty;
         }
         order.leaves = trade.leaves;
-        return;
+        return TradeApplication::Applied;
     }
-    if (trade.exec_type == transport::BusExecType::Cancel) {
+    if (trade.exec_type == transport::BusExecType::Cancel && order.leaves > 0) {
         order.leaves = 0;
+        return TradeApplication::Applied;
     }
+    return TradeApplication::Ignored;
 }
 
 PendingOrders SummarizePendingOrders(const Position& filled,

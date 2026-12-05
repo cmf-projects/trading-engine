@@ -31,10 +31,12 @@ double Number(json_object* row, const char* key) {
 } // namespace
 std::map<int, DynamicsState> LoadDynamics(const DynamicsOptions& d) {
     Json doc(json_object_from_file(d.model_path.c_str()), json_object_put);
-    if (!doc || json_object_get_int(Field(doc.get(), "version", json_type_int)) != 1 ||
+    if (!doc || json_object_get_int(Field(doc.get(), "version", json_type_int)) != 2 ||
         std::string_view(json_object_get_string(Field(doc.get(), "model", json_type_string))) !=
-            "raw_svi_iv_rls") {
-        throw std::runtime_error("missing or incompatible dynamics checkpoint: " + d.model_path);
+            "raw_svi_iv_rls" ||
+        std::string_view(json_object_get_string(Field(doc.get(), "variance_roll", json_type_string))) !=
+            "fixed_anchor_iv") {
+        throw std::runtime_error("missing or incompatible dynamics checkpoint (retrain with fixed anchor IV): " + d.model_path);
     }
     auto rows = Field(doc.get(), "expiries", json_type_object);
     std::map<int, DynamicsState> states;
@@ -65,9 +67,9 @@ std::map<int, DynamicsState> LoadDynamics(const DynamicsOptions& d) {
 }
 void SaveDynamics(const DynamicsOptions& d, const std::map<int, DynamicsSlice>& states) {
     Json root(json_object_new_object(), json_object_put);
-    json_object_object_add(root.get(), "version", json_object_new_int(1));
+    json_object_object_add(root.get(), "version", json_object_new_int(2));
     json_object_object_add(root.get(), "model", json_object_new_string("raw_svi_iv_rls"));
-    json_object_object_add(root.get(), "variance_roll", json_object_new_string("fixed_total_variance"));
+    json_object_object_add(root.get(), "variance_roll", json_object_new_string("fixed_anchor_iv"));
     auto rows = json_object_new_object();
     json_object_object_add(root.get(), "expiries", rows);
     for (const auto& [date, slice] : states) {

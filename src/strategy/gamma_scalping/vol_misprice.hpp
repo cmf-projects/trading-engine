@@ -13,10 +13,8 @@
 // Deeper levels stay on the book. The option bid, ask, and mid become implied
 // vol. The mid and the width IV(ask)-IV(bid) go into that side's Kalman filter.
 // The remembered level is compared with realized vol of the futures mid.
-// Each step of at least one bar adds r^2 to the sum and the elapsed bars to
-// the count, including a gap. Nothing is dropped. fair_vol =
-// sqrt(sum(r^2) / bars * bars_per_year) once at least rv_bars bars have
-// elapsed. 1230 * 365 is a year of trading minutes.
+// Adjacent fresh minute samples within a session contribute a squared return.
+// Annualization uses the observed elapsed trading time and the configured trading year.
 // The remembered level is compared with that fair_vol:
 //   level >= fair + edge_in  -> target -qty options
 //   level <= fair - edge_in  -> target +qty options
@@ -65,8 +63,9 @@ public:
     // Last realized vol. Zero until at least rv_bars bars have been accumulated.
     double fair_vol = 0;
     int rv_bars = 15;
-    std::uint64_t bar_ns = 60'000'000'000ULL;
-    double bars_per_year = 1230.0 * 365.0;
+    std::uint64_t bar_ns = 60 * kNanosecondsPerSecond;
+    MarketTime clock;
+    std::uint64_t expiry_order_lead_ns = 0;
     double edge_in = 0.01;
     double edge_out = 0.003;
     int qty = 1;
@@ -99,15 +98,15 @@ public:
     std::vector<GammaQuote> GammaQuotes(const Market&);
     SviOptions svi_options;
     std::uint64_t svi_max_quote_age_ns = 60'000'000'000ULL;
-    struct SviQuoteFilter {
-        VolFilter filter;
-        std::optional<std::uint64_t> bid_time, ask_time;
-        double bid = 0, ask = 0, forward = 0;
+    struct QuoteVolFilter : VolFilter {
+        std::optional<std::uint64_t> last_prediction_ns, bid_time, ask_time;
+        double bid = 0, ask = 0;
+        bool usable = false;
     };
     struct ExpiryFit {
         RawSviSmile smile;
         // Independent scalar Kalman histories by strike and right.
-        std::map<std::pair<double, OptionRight>, SviQuoteFilter> filters;
+        std::map<std::pair<double, OptionRight>, QuoteVolFilter> filters;
     };
     std::map<int, ExpiryFit> svi_expiries;
     bool allow_reduce_on_invalid_smile = true;
@@ -125,14 +124,15 @@ public:
     // Standard deviation of IV per second, in absolute vol. 0.001 is 0.1
     // percentage point per second.
     double q = 0.001;
-    VolFilter filter;
+    QuoteVolFilter filter;
     SmileValidation validation_totals;
     std::uint64_t restricted_ticks = 0;
     std::uint64_t blocked_option_targets = 0;
     // Clears the accumulated returns, fair_vol, and the filter.
     void Reset();
+    [[nodiscard]] bool UsesOptionExpiry() const { return use_svi || entry.entry_mode == EntryMode::ExpectedPnl; }
     // Called only after positions and orders on the old expiry are flat.
-    void BindExpiry(const Chain&, int day);
+    void BindExpiry(const Chain&, int day, std::uint64_t now = 0);
 
     [[nodiscard]] Target OnTick(const Market& market, Position position) override;
 
@@ -164,14 +164,14 @@ private:
     std::optional<std::uint64_t> spread_minute_;
     std::optional<double> historical_spread_ticks_;
 
-    void NoteFuture(double mid, std::uint64_t time_ns);
+    void NoteFuture(double mid, std::uint64_t time_ns, std::uint64_t quote_ns);
     // Kalman level of a call or put that is not the contract in `filter`.
     // `filter` itself is the level of strike/right once one has been chosen.
     struct SideLevel {
         std::string component_id;
         double strike = 0;
         OptionRight right = OptionRight::Call;
-        VolFilter filter;
+        QuoteVolFilter filter;
     };
     std::vector<SideLevel> sides_;
     std::string option_component_id_;
@@ -186,7 +186,7 @@ private:
     };
     std::unordered_map<const Book*, CandidateGreeks> candidate_greeks_;
     // Quotes outside the legacy trading filter (warm-up and inactive expiries).
-    std::map<int, std::map<std::pair<double, OptionRight>, SviQuoteFilter>> diagnostic_filters_;
+    std::map<int, std::map<std::pair<double, OptionRight>, QuoteVolFilter>> diagnostic_filters_;
     [[nodiscard]] SideLevel& FindSide(std::string_view component_id, double strike, OptionRight side);
 
     bool quoted_ = false;
@@ -194,7 +194,9 @@ private:
     double last_mid_ = 0;
     std::uint64_t last_bar_ns_ = 0;
     double sumsq_ = 0;
-    double n_bars_ = 0;
+    double observed_seconds_ = 0;
+    int n_bars_ = 0;
+    std::uint64_t last_rv_quote_ns_ = 0;
 };
 
 }  // namespace te

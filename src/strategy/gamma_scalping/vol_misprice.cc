@@ -1,4 +1,5 @@
 #include "strategy/gamma_scalping/vol_misprice.hpp"
+#include "strategy/gamma_scalping/realized_vol.hpp"
 
 #include "book/book.hpp"
 #include "strategy/gamma_scalping/numeric.hpp"
@@ -123,8 +124,7 @@ void VolMisprice::Reset() {
     spread_component_.clear();
     spread_minute_.reset();
     historical_spread_ticks_.reset();
-    filter.level = 0.0;
-    filter.variance = 0.0;
+    filter = {};
     fair_vol = 0.0;
     validation_totals = {};
     restricted_ticks = 0;
@@ -134,11 +134,16 @@ void VolMisprice::Reset() {
     last_mid_ = 0.0;
     last_bar_ns_ = 0;
     sumsq_ = 0.0;
-    n_bars_ = 0.0;
+    n_bars_ = 0;
+    observed_seconds_ = 0;
+    last_rv_quote_ns_ = 0;
 }
 
-void VolMisprice::BindExpiry(const Chain& chain, int day) {
-    if (expiry_date != 0 && day <= expiry_date) {
+void VolMisprice::BindExpiry(const Chain& chain, int day, std::uint64_t now) {
+    const auto eligible = [&](int date) {
+        return now != 0 ? clock.Expiry(date, UsesOptionExpiry()) > now : date >= day;
+    };
+    if (expiry_date != 0 && eligible(expiry_date)) {
         return;
     }
     if (expiry_date != 0) {
@@ -155,10 +160,12 @@ void VolMisprice::BindExpiry(const Chain& chain, int day) {
         last_bar_ns_ = 0;
         sumsq_ = 0;
         n_bars_ = 0;
+        observed_seconds_ = 0;
+        last_rv_quote_ns_ = 0;
         live_hedge_band = UsesFixedHedgeBand() ? hedge_band : 0.5;
     }
     for (const auto& node : chain.expiries) {
-        if (node.expiry >= day && node.future && !node.strikes.empty()) {
+        if (eligible(node.expiry) && node.future && !node.strikes.empty()) {
             expiry_date = node.expiry;
             break;
         }
@@ -189,34 +196,31 @@ VolMisprice::SideLevel& VolMisprice::FindSide(std::string_view component_id, dou
     return sides_.back();
 }
 
-void VolMisprice::NoteFuture(double mid, std::uint64_t time_ns) {
-    if (!Pos(mid)) {
+void VolMisprice::NoteFuture(double mid, std::uint64_t time_ns, std::uint64_t quote_ns) {
+    if (!Pos(mid) || bar_ns == 0 || rv_bars <= 0) {
         return;
     }
-    if (!has_mid_) {
-        last_mid_ = mid;
-        last_bar_ns_ = time_ns;
-        has_mid_ = true;
+    if (has_mid_ && (time_ns < last_bar_ns_ || time_ns - last_bar_ns_ < bar_ns ||
+                     quote_ns <= last_rv_quote_ns_)) {
         return;
     }
-    if (bar_ns == 0 || time_ns < last_bar_ns_ || time_ns - last_bar_ns_ < bar_ns) {
-        return;
-    }
-    const std::uint64_t dt = time_ns - last_bar_ns_;
-    const double r = std::log(mid / last_mid_);
-    const double bars = static_cast<double>(dt / bar_ns);
+    const auto interval = time_ns - last_bar_ns_;
+    const bool adjacent = has_mid_ && interval / bar_ns == 1 && clock.SameSession(last_bar_ns_, time_ns);
+    const auto r = adjacent ? LogReturn(last_mid_, mid) : std::nullopt;
+    has_mid_ = true;
     last_mid_ = mid;
     last_bar_ns_ = time_ns;
-    if (!std::isfinite(r) || !(bars > 0.0) || rv_bars <= 0 || !(bars_per_year > 0.0)) {
+    last_rv_quote_ns_ = quote_ns;
+    if (!r) {
         return;
     }
-    const bool ready = fair_vol > 0.0;
-    sumsq_ += r * r;
-    n_bars_ += bars;
-    if (n_bars_ < static_cast<double>(rv_bars)) {
+    sumsq_ += *r * *r;
+    observed_seconds_ += static_cast<double>(interval) / kNanosecondsPerSecond;
+    if (++n_bars_ < rv_bars) {
         return;
     }
-    fair_vol = std::sqrt(std::max(sumsq_, 0.0) / n_bars_ * bars_per_year);
+    const bool ready = fair_vol > 0;
+    fair_vol = std::sqrt(sumsq_ / observed_seconds_ * clock.AnnualTradingSeconds());
     if (!ready && !(filter.level > 0.0)) {
         filter.level = fair_vol;
     }
@@ -233,22 +237,6 @@ void ApplyGap(VolMisprice& strategy, Target& target, double gap) {
     }
     const int limit = std::max(strategy.position_limit, 0);
     target.option = std::clamp(target.option, -limit, limit);
-}
-
-// False when this touch has no usable mid vol. Updates `slot` when it does.
-bool Observe(VolFilter& slot, OptionRight side, double strike_k, const Touch& option, double forward,
-             double expiry, double discount, bool initialize_from_mid = false) {
-    const double mid = 0.5 * (option.bid + option.ask);
-    const auto iv_bid = ImpliedVol(side, forward, strike_k, expiry, option.bid, discount);
-    const auto iv_ask = ImpliedVol(side, forward, strike_k, expiry, option.ask, discount);
-    const auto iv_mid = ImpliedVol(side, forward, strike_k, expiry, mid, discount);
-    if (!iv_bid || !iv_ask || !iv_mid || !(*iv_ask >= *iv_bid)) {
-        return false;
-    }
-    if (initialize_from_mid && !(slot.level > 0.0)) {
-        slot.level = *iv_mid;
-    }
-    return UpdateVol(slot, *iv_mid, *iv_ask - *iv_bid);
 }
 
 namespace {
@@ -287,28 +275,45 @@ struct SviNodes {
     }
 };
 
-// A still-fresh book is usable for the fit, but an unchanged measurement
-// cannot further reduce the Kalman uncertainty. A changed forward reprices IV.
-const VolFilter* FilteredQuote(VolMisprice::SviQuoteFilter& sample, OptionRight side, double strike,
-                               const Book& book, const Touch& touch, double forward, double t, double discount,
-                               double prior) {
-    if (sample.forward != forward || sample.bid_time != book.bid_time_ns || sample.ask_time != book.ask_time_ns ||
-        sample.bid != touch.bid || sample.ask != touch.ask) {
-        auto updated = sample.filter;
-        if (updated.level == 0) {
-            updated.level = prior;
-        }
-        if (!Observe(updated, side, strike, touch, forward, t, discount, true)) {
-            return nullptr;
-        }
-        sample.filter = updated;
-        sample.bid_time = book.bid_time_ns;
-        sample.ask_time = book.ask_time_ns;
-        sample.bid = touch.bid;
-        sample.ask = touch.ask;
-        sample.forward = forward;
+const VolMisprice::QuoteVolFilter* FilteredQuote(VolMisprice::QuoteVolFilter& sample, OptionRight side,
+        double strike, const Book& book, const Touch& touch, double forward, double t, double discount,
+        double prior, double q, std::uint64_t now) {
+    if (sample.last_prediction_ns && now < *sample.last_prediction_ns) {
+        return nullptr;
     }
-    return &sample.filter;
+    // The initial level prior has one minute of process uncertainty.
+    const double elapsed = sample.last_prediction_ns
+        ? static_cast<double>(now - *sample.last_prediction_ns) / kNanosecondsPerSecond : 60.;
+    const double process_rate = q * q;
+    if (!PredictVol(sample, process_rate * elapsed)) {
+        return nullptr;
+    }
+    const bool first = !sample.last_prediction_ns;
+    sample.last_prediction_ns = now;
+    if (!first && sample.bid_time == book.bid_time_ns && sample.ask_time == book.ask_time_ns &&
+        sample.bid == touch.bid && sample.ask == touch.ask) {
+        return sample.usable ? &sample : nullptr;
+    }
+    sample.bid_time = book.bid_time_ns;
+    sample.ask_time = book.ask_time_ns;
+    sample.bid = touch.bid;
+    sample.ask = touch.ask;
+    sample.usable = false;
+    const auto iv_bid = ImpliedVol(side, forward, strike, t, touch.bid, discount);
+    const auto iv_ask = ImpliedVol(side, forward, strike, t, touch.ask, discount);
+    const auto iv_mid = ImpliedVol(side, forward, strike, t, std::midpoint(touch.bid, touch.ask), discount);
+    if (!iv_bid || !iv_ask || !iv_mid || *iv_ask < *iv_bid) {
+        return nullptr;
+    }
+    if (!(sample.level > 0)) {
+        sample.level = prior > 0 ? prior : *iv_mid;
+    }
+    const auto oldest = std::min({now, book.bid_time_ns.value_or(now), book.ask_time_ns.value_or(now)});
+    const double age = static_cast<double>(now - oldest) / kNanosecondsPerSecond;
+    const double half_width = .5 * (*iv_ask - *iv_bid);
+    const double variance = std::max(1e-14, half_width * half_width) + process_rate * age;
+    sample.usable = CorrectVol(sample, *iv_mid, variance);
+    return sample.usable ? &sample : nullptr;
 }
 
 void FitOtherExpiry(VolMisprice& strategy, const ExpiryNode& node, std::uint64_t now, double t,
@@ -329,7 +334,7 @@ void FitOtherExpiry(VolMisprice& strategy, const ExpiryNode& node, std::uint64_t
                     return {};
                 }
                 const auto* slot = FilteredQuote(state.filters[{row.strike, side}], side, row.strike, *book,
-                                                 *quote, forward, t, strategy.discount, strategy.fair_vol);
+                                                 *quote, forward, t, strategy.discount, strategy.fair_vol, strategy.q, now);
                 if (!slot) {
                     return {};
                 }
@@ -349,7 +354,7 @@ void FitOtherExpiry(VolMisprice& strategy, const ExpiryNode& node, std::uint64_t
 std::vector<GammaQuote> VolMisprice::GammaQuotes(const Market& market) {
     std::vector<GammaQuote> rows;
     const auto now = market.time_ns;
-    std::erase_if(diagnostic_filters_, [&](const auto& entry) { return YearFraction(entry.first, now) <= 0; });
+    std::erase_if(diagnostic_filters_, [&](const auto& entry) { return clock.Tenor(entry.first, now) <= 0; });
     for (const auto& node : market.chain.expiries) {
         const auto future = Best(node.future, node.future_tick);
         const double f = future && node.future->fresh(now, svi_max_quote_age_ns)
@@ -358,7 +363,7 @@ std::vector<GammaQuote> VolMisprice::GammaQuotes(const Market& market) {
         for (const auto& strike_node : node.strikes) {
             const double k = strike_node.strike;
             const int date = strike_node.option_expiry ? strike_node.option_expiry : node.expiry;
-            const double t = YearFraction(date, now);
+            const double t = clock.Tenor(date, now);
             if (!Pos(t, k)) {
                 continue;
             }
@@ -385,7 +390,7 @@ std::vector<GammaQuote> VolMisprice::GammaQuotes(const Market& market) {
                     } else if (!use_svi) {
                         auto& saved = diagnostic_filters_[date][{k, side}];
                         const auto* filtered =
-                            FilteredQuote(saved, side, k, *book, {*bid, *ask}, f, t, discount, fair_vol);
+                            FilteredQuote(saved, side, k, *book, {*bid, *ask}, f, t, discount, fair_vol, q, now);
                         if (filtered) {
                             market_iv = filtered->level;
                         }
@@ -424,6 +429,10 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
         !node.future->fresh(now, svi_max_quote_age_ns)) {
         return {};
     }
+    const double risk_years = clock.TradingSeconds(now, entry.holding_seconds) / clock.AnnualTradingSeconds();
+    if (!(risk_years > 0)) {
+        return {};
+    }
     std::vector<OptionChoice> choices;
     std::vector<HedgeContract> contracts;
     double best_pnl = 0;
@@ -458,19 +467,28 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
             }
             const double gamma = greeks.value->gamma * (size * scale);
             const double theta = greeks.value->theta * (size * scale);
-            const auto pnl = PriceLongOption(forward, gamma, theta, fair_vol, years, cost->total);
+            const auto pnl = PriceLongOption(forward, gamma, theta, fair_vol, years, cost->total, risk_years);
             // Futures hedge costs only reduce the candidate's net PnL.
             if (!pnl || (!full_diagnostics && !(pnl->net() > 0))) {
                 return;
             }
-            const auto rv = BreakEvenWithCost(gamma, forward, theta, cost->total, years);
+            const auto rv = BreakEvenWithCost(gamma, forward, theta, cost->total, years, risk_years);
             if (!rv) {
                 return;
             }
-            entry_decisions.emplace(book, EntryDecision{*pnl, *rv, "outscored", {}, NAN, market.cost_per_contract});
+            auto& decision = entry_decisions.emplace(
+                book, EntryDecision{*pnl, *rv, "outscored", {}, NAN, market.cost_per_contract}).first->second;
+            const double futures_per_delta = entry.FuturesPerDelta(id, size);
+            if (const auto limit = ResidualLimit(futures_per_delta * greeks.delta())) {
+                const auto initial = DecideDeltaHedge(*this, futures_per_delta, {greeks.delta(), greeks.gamma()},
+                                                      0, market.tick, market.cost_ticks);
+                if (std::abs(initial.residual + initial.order) > *limit) {
+                    decision.result = "initial_delta_limit";
+                    return;
+                }
+            }
             choices.push_back({book, level.strike, side, tick, node.expiry});
-            contracts.push_back(MakeHedgeContract(spec, side, node.expiry, entry.FuturesPerDelta(id, size),
-                                                  greeks, smile));
+            contracts.push_back(MakeHedgeContract(spec, side, node.expiry, futures_per_delta, greeks, smile));
         };
         consider(OptionRight::Call, level.call, level.call_tick);
         consider(OptionRight::Put, level.put, level.put_tick);
@@ -523,13 +541,12 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     }
     const auto* node = ActiveExpiry(market.chain, expiry_date);
     const int date = node ? node->expiry : expiry_date;
-    const int expiration_day = date > 0 ? CalendarDays(date) : 0;
-    constexpr std::uint64_t ns_per_day = 86'400'000'000'000ULL;
-    const long double horizon_end = *first_fill + std::ceil(entry.holding_seconds * 1e9L);
-    const long double expiration_end = expiration_day > 0
-        ? static_cast<long double>(expiration_day) * ns_per_day
-        : static_cast<long double>(std::numeric_limits<std::uint64_t>::max());
-    decision.deadline_ns = static_cast<std::uint64_t>(std::min(horizon_end, expiration_end));
+    const auto expiry_ns = clock.Expiry(quote.option_expiry ? quote.option_expiry : date);
+    const long double horizon_end = *first_fill + std::ceil(entry.holding_seconds * kNanosecondsPerSecond);
+    const long double latest_order = expiry_ns
+        ? expiry_ns - std::min(expiry_ns, expiry_order_lead_ns)
+        : std::numeric_limits<std::uint64_t>::max();
+    decision.deadline_ns = static_cast<std::uint64_t>(std::min(horizon_end, latest_order));
     const bool due = market.time_ns >= *decision.deadline_ns;
     decision.remaining_seconds = due ? 0 : (*decision.deadline_ns - market.time_ns) / 1e9;
     if (market.option_order_pending) {
@@ -580,10 +597,12 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     const Black76 spec{inputs.forward, strike, iv, expiry, discount};
     const auto greeks = dynamics.Greeks(date, right, spec, smile);
     const double position_scale = filled.option * scale;
-    const double years = std::min(decision.remaining_seconds / kSecondsPerYear, expiry);
+    const double holding_seconds = std::min(decision.remaining_seconds, expiry * kSecondsPerYear);
+    const double years = holding_seconds / kSecondsPerYear;
+    const double risk_years = clock.TradingSeconds(market.time_ns, holding_seconds) / clock.AnnualTradingSeconds();
     const auto option_pnl = greeks.value
         ? PriceLongOption(inputs.forward, greeks.value->gamma * position_scale, greeks.value->theta * position_scale,
-                          inputs.rv, years, 0)
+                          inputs.rv, years, 0, risk_years)
         : std::nullopt;
     if (!option_pnl) {
         decision.reason = "missing_or_invalid_greeks";
@@ -596,7 +615,7 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
         auto contract = MakeHedgeContract(spec, right, date, futures_per_delta, greeks, smile);
         contract.starting_position = filled.future;
         auto horizon = inputs;
-        horizon.holding_seconds = std::min(decision.remaining_seconds, expiry * kSecondsPerYear);
+        horizon.holding_seconds = holding_seconds;
         const auto forecast = ForecastHedges(std::span(&contract, 1), horizon, *this, entry.hedge_cost);
         if (!forecast.front()) {
             decision.reason = "invalid_hedge_forecast";
@@ -669,7 +688,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         if (fresh_forward && position.option == 0 && position.future != 0 && !market.option_order_pending) {
             apply_hedge(0, {}, HedgeAction::Flatten);
         }
-        NoteFuture(forward, market.time_ns);
+        if (fresh_forward || !node->future->bid_time_ns || !node->future->ask_time_ns) {
+            NoteFuture(forward, market.time_ns, std::max(node->future->bid_time_ns.value_or(market.time_ns),
+                                                       node->future->ask_time_ns.value_or(market.time_ns)));
+        }
     }
     if (use_svi) {
         std::erase_if(svi_expiries, [&](const auto& entry) {
@@ -684,7 +706,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             if (&other == node && update_market && fair_vol > 0) {
                 continue;
             }
-            const double t = &other == node ? expiry : YearFraction(other.expiry, market.time_ns);
+            const double t = &other == node ? expiry : clock.Tenor(other.expiry, market.time_ns);
             FitOtherExpiry(*this, other, market.time_ns, t, observed_iv_);
         }
     }
@@ -694,7 +716,8 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
                                     entry.futures_fee_per_contract, 0, true})
             : std::nullopt;
         return HedgeForecastMarket{fresh_forward ? forward : NAN, fair_vol, entry.holding_seconds,
-                                   node ? node->future_tick : NAN, cost_ticks, trade ? trade->cost_per_contract : NAN};
+                                   node ? node->future_tick : NAN, cost_ticks, trade ? trade->cost_per_contract : NAN,
+                                   &clock, market.time_ns};
     };
     const auto evaluate = [&](const RawSviSmile* smile, bool restricted) {
         if (evaluate_exit) {
@@ -718,8 +741,11 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     active.put_iv.reserve(node->strikes.size());
     std::map<int, SmileQuotes> nearby;
     const auto option_tenor = [&](int date) {
-        return date == 0 || date == node->expiry
-            ? expiry : expiry + (CalendarDays(date) - CalendarDays(node->expiry)) / 365.0;
+        const bool option_expiry = UsesOptionExpiry();
+        if (date == 0 || (option_expiry && date == node->expiry)) {
+            return expiry;
+        }
+        return expiry + (clock.Tenor(date, 0) - clock.Tenor(node->expiry, 0, option_expiry));
     };
     double option_tick = std::numeric_limits<double>::infinity();
     bool touched_current = false;
@@ -739,19 +765,12 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         if (!fresh) {
             return std::nullopt;
         }
-        const VolFilter* slot;
-        if (slice) {
-            slot = FilteredQuote(slice->filters[{strike_k, side}], side, strike_k, *book, *option, forward, expiry,
-                                 discount, fair_vol);
-            if (!slot) {
-                return std::nullopt;
-            }
-        } else {
-            auto& signal = current ? filter : FindSide(book->component_id, strike_k, side).filter;
-            if (!Observe(signal, side, strike_k, *option, forward, option_tenor(date), discount)) {
-                return std::nullopt;
-            }
-            slot = &signal;
+        auto& sample = slice ? slice->filters[{strike_k, side}]
+                             : current ? filter : FindSide(book->component_id, strike_k, side).filter;
+        const auto* slot = FilteredQuote(sample, side, strike_k, *book, *option, forward,
+                                         option_tenor(date), discount, fair_vol, q, market.time_ns);
+        if (!slot) {
+            return std::nullopt;
         }
         observed_iv_[book] = slot->level;
         if (current) {
@@ -858,7 +877,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     if (winner) {
         if (slice) {
             const auto saved = slice->filters.find({winner->strike, winner->right});
-            filter = saved == slice->filters.end() ? VolFilter{} : saved->second.filter;
+            filter = saved == slice->filters.end() ? QuoteVolFilter{} : saved->second;
         } else if (winner->book != quote.option) {
             if (strike > 0.0) {
                 FindSide(option_component_id_, strike, right).filter = filter;
@@ -889,6 +908,9 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         ApplyGap(*this, target, filter.level - fair_vol);
         if (pnl_entry) {
             target.option = std::clamp(target.option, std::min(0, position.option), std::max(0, position.option));
+        } else if ((position.option > 0 && target.option < 0) ||
+                   (position.option < 0 && target.option > 0)) {
+            target.option = 0;
         }
         if (restricted) {
             const int requested = target.option;

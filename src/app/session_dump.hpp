@@ -76,6 +76,15 @@ private:
         double long_premium = 0, peak_long_premium = 0;
         double long_premium_pnl = 0, peak_premium_pnl = 0, option_commission = 0, option_spread = 0;
         std::size_t option_fills_without_mid = 0;
+        struct Risk {
+            std::uint64_t time_ns = 0;
+            std::string future;
+            double residual = NAN, forward = NAN;
+            bool above_limit = false;
+            double seconds = 0, above_seconds = 0, absolute = 0, squared = 0, maximum = 0;
+            double delta_pnl = 0, increment_mean = 0, increment_m2 = 0;
+            std::size_t increments = 0;
+        } risk;
         bool unit_scale = true, short_option_opened = false;
         std::size_t fill_count = 0;
         std::uint64_t first_fill_time = 0, last_fill_time = 0;

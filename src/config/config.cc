@@ -64,6 +64,53 @@ namespace {
     return static_cast<std::uint64_t>(value);
 }
 
+void ReadMarketTime(const toml::table& root, Config& cfg) {
+    auto& clock = cfg.market_time;
+    if (cfg.class_code == "XEUR" && (cfg.sec_code == "FCEU" || cfg.sec_code == "EUCO")) {
+        clock = {"Europe/Berlin", 60, 1380, 900, 900, true, 252, {}};
+    }
+    if (root.contains("market_time")) {
+        const auto* table = root["market_time"].as_table();
+        if (!table) {
+            throw std::runtime_error("market_time must be a table");
+        }
+        clock.timezone = OptionalString(*table, "timezone", clock.timezone);
+        const auto minute = [&](const char* key, int fallback) {
+            const auto value = OptionalI64(*table, key, fallback);
+            if (value < 0 || value > 1440) {
+                throw std::runtime_error(std::string("invalid market_time.") + key);
+            }
+            return static_cast<int>(value);
+        };
+        clock.open_minute = minute("open_minute", clock.open_minute);
+        clock.close_minute = minute("close_minute", clock.close_minute);
+        clock.option_expiry_minute = minute("option_expiry_minute", clock.option_expiry_minute);
+        clock.future_expiry_minute = minute("future_expiry_minute", clock.future_expiry_minute);
+        if (table->contains("weekdays_only")) {
+            const auto* value = (*table)["weekdays_only"].as_boolean();
+            if (!value) throw std::runtime_error("market_time.weekdays_only must be boolean");
+            clock.weekdays_only = value->get();
+        }
+        if (table->contains("sessions_per_year")) {
+            const auto value = (*table)["sessions_per_year"].value<double>();
+            if (!value) throw std::runtime_error("market_time.sessions_per_year must be numeric");
+            clock.sessions_per_year = *value;
+        }
+        if (table->contains("closed_dates")) {
+            const auto* dates = (*table)["closed_dates"].as_array();
+            if (!dates) throw std::runtime_error("market_time.closed_dates must be an array");
+            for (const auto& date : *dates) {
+                const auto* value = date.as_integer();
+                if (!value || value->get() < 19700101 || value->get() > 99991231) {
+                    throw std::runtime_error("invalid market_time.closed_dates entry");
+                }
+                clock.closed_dates.push_back(static_cast<int>(value->get()));
+            }
+        }
+    }
+    MarketTime{}.Configure(clock);
+}
+
 void ReadHedgeCost(const toml::table& root, HedgeCostSettings& cfg) {
     if (!root.contains("hedge_cost")) return;
     const auto* table = root["hedge_cost"].as_table();
@@ -122,6 +169,7 @@ Config LoadConfig(const std::string& path) {
     cfg.opt_dataset = OptionalString(table, "opt_dataset", cfg.opt_dataset);
     cfg.class_code = OptionalString(table, "class_code", cfg.class_code);
     cfg.sec_code = OptionalString(table, "sec_code", cfg.sec_code);
+    ReadMarketTime(table, cfg);
     cfg.tick_size = OptionalString(table, "tick_size", cfg.tick_size);
     cfg.md_lag_ns = OptionalU64(table, "md_lag_ns", cfg.md_lag_ns);
     cfg.delta_ns = OptionalU64(table, "delta_ns", cfg.delta_ns);
@@ -214,7 +262,18 @@ Config LoadConfig(const std::string& path) {
             }
             cfg.hedge_max_residual_pct = pct;
         }
+        if (strategy->contains("hedge_max_residual_delta")) {
+            double limit = -1;
+            number("hedge_max_residual_delta", limit);
+            if (!(limit >= 0 && std::isfinite(limit))) {
+                throw std::runtime_error("toml: hedge_max_residual_delta must be finite and non-negative");
+            }
+            cfg.hedge_max_residual_delta = limit;
+        }
         number("q", cfg.strategy_q);
+        if (!(cfg.strategy_q >= 0 && std::isfinite(cfg.strategy_q * cfg.strategy_q))) {
+            throw std::runtime_error("toml: q must be non-negative with finite variance");
+        }
         integer("qty", cfg.qty);
         integer("position_limit", cfg.position_limit);
         integer("rv_bars", cfg.rv_bars);
@@ -302,6 +361,18 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
         }
     }
 
+    const auto& clock = cfg.market_time;
+    toml::array closed_dates;
+    for (int date : clock.closed_dates) {
+        closed_dates.push_back(date);
+    }
+    root.insert("market_time", toml::table{
+        {"timezone", clock.timezone}, {"weekdays_only", clock.weekdays_only},
+        {"open_minute", clock.open_minute}, {"close_minute", clock.close_minute},
+        {"option_expiry_minute", clock.option_expiry_minute}, {"future_expiry_minute", clock.future_expiry_minute},
+        {"sessions_per_year", clock.sessions_per_year}, {"closed_dates", std::move(closed_dates)},
+    });
+
     if (cfg.has_strategy) {
         toml::table strategy{
             {"mode", cfg.strategy_mode},
@@ -326,6 +397,9 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
         }
         if (cfg.hedge_max_residual_pct) {
             strategy.insert("hedge_max_residual_pct", *cfg.hedge_max_residual_pct);
+        }
+        if (cfg.hedge_max_residual_delta) {
+            strategy.insert("hedge_max_residual_delta", *cfg.hedge_max_residual_delta);
         }
         toml::table dump{
             {"dir", cfg.dump_dir},

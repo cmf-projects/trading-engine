@@ -80,12 +80,15 @@ te::HedgeForecast ReplayGrid(std::span<const ObservedDelta> observations, int st
                              const te::HedgeForecastMarket& market, const te::HedgeBandPolicy& policy) {
     te::HedgeForecast result;
     double position = 0;
-    double next_review = 0;
+    const auto reviews = te::HedgeReviewTimes(market, step);
+    auto review = reviews.begin();
     bool initial = true;
     for (const auto& [elapsed, delta] : observations) {
-        if (elapsed < next_review)
+        if (!initial && (review == reviews.end() || elapsed < *review))
             continue;
-        next_review = (std::floor(elapsed / step) + 1) * step;
+        while (review != reviews.end() && *review <= elapsed) {
+            ++review;
+        }
         const int order = te::DecideDeltaHedge(policy, 1, {delta, 0}, position, market.tick, market.cost_ticks).order;
         if (initial) {
             result.initial = std::abs(order) * market.cost_per_contract;
@@ -103,8 +106,12 @@ te::HedgeForecast ReplayGrid(std::span<const ObservedDelta> observations, int st
 }
 
 // Compare forecasts from identical entry snapshots supplied by the replay script.
-void ReplayForecasts() {
-    std::cout << "episode\tstep_seconds\tmethod\trebalance_lots\tinitial_lots\tclosing_lots\tstatus\n";
+void ReplayForecasts(const te::Config* cfg = nullptr) {
+    std::cout << "episode\tstep_seconds\tmethod\trebalance_lots\tinitial_lots\tclosing_lots\tstatus\tp90\tp95\n";
+    te::MarketTime clock;
+    if (cfg) {
+        clock.Configure(cfg->market_time);
+    }
     std::string episode;
     double strike, iv, tenor, scale, band;
     char side;
@@ -117,6 +124,13 @@ void ReplayForecasts() {
             throw std::runtime_error("invalid replay snapshot");
         }
         market.cost_per_contract = 1;
+        auto historical_market = market;
+        if (cfg) {
+            if (!(std::cin >> market.time_ns >> historical_market.time_ns >> historical_market.holding_seconds)) {
+                throw std::runtime_error("missing replay clock");
+            }
+            market.clock = historical_market.clock = &clock;
+        }
         std::vector<ObservedDelta> observations(count);
         for (auto& [elapsed, delta] : observations) {
             if (!(std::cin >> elapsed >> delta))
@@ -128,6 +142,9 @@ void ReplayForecasts() {
         const te::HedgeContract contract{option, right, scale, g.delta, g.gamma, {}};
         te::HedgeBandPolicy policy;
         policy.hedge_band = band;
+        if (cfg) {
+            policy.hedge_max_residual_delta = cfg->hedge_max_residual_delta;
+        }
         const bool after_expiry = market.holding_seconds > tenor * te::kSecondsPerYear;
         for (const int step : {600, 120, 60, 30, 10}) {
             const auto write = [&](std::string_view method, const te::HedgeForecast* out, std::string_view status) {
@@ -137,14 +154,14 @@ void ReplayForecasts() {
                 } else {
                     std::cout << "nan\tnan\tnan";
                 }
-                std::cout << '\t' << status << '\n';
+                std::cout << '\t' << status << '\t' << (out ? out->p90 : NAN) << '\t' << (out ? out->p95 : NAN) << '\n';
             };
             if (after_expiry) {
                 write("historical_grid", nullptr, "after_expiry");
             } else if (observations.empty()) {
                 write("historical_grid", nullptr, "missing_observations");
             } else {
-                const auto historical = ReplayGrid(observations, step, market, policy);
+                const auto historical = ReplayGrid(observations, step, historical_market, policy);
                 write("historical_grid", &historical, "ok");
             }
             for (const auto method : kMethods) {
@@ -166,7 +183,10 @@ int main(int argc, char** argv) {
     std::cout << std::setprecision(10);
     if (argc == 2 && std::string_view(argv[1]) == "--replay")
         ReplayForecasts();
-    else if (argc == 2 && std::string_view(argv[1]) == "--long")
+    else if (argc == 3 && std::string_view(argv[1]) == "--replay") {
+        const auto cfg = te::LoadConfig(argv[2]);
+        ReplayForecasts(&cfg);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--long")
         Benchmark(72. * 3600, 11, {1});
     else
         Benchmark(3600, 101, {30, 40, 50});

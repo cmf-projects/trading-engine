@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config/smile_settings.hpp"
+#include "config/market_time.hpp"
 #include <cstdint>
 #include <iosfwd>
 #include <optional>
@@ -89,6 +90,7 @@ struct Config : OptionEntrySettings {
     int qty = 1;
     int position_limit = 1;
     SmileSettings smile;
+    MarketTimeSettings market_time;
     bool allow_reduce_on_invalid_smile = true;
     double hedge_band = 0.2;
     double hedge_cost_ticks = 1;
@@ -96,6 +98,7 @@ struct Config : OptionEntrySettings {
     std::uint32_t hedge_spread_window_days = 7;
     double hedge_multiple = 12;
     std::optional<double> hedge_max_residual_pct;
+    std::optional<double> hedge_max_residual_delta;
     int rv_bars = 15;
     double strategy_q = 0.001;
     bool full_diagnostics = true;

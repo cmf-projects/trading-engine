@@ -396,6 +396,41 @@ void Convergence() {
           4 * std::hypot(fine.stddev / std::sqrt(mc.paths), sample.stddev / std::sqrt(small.paths)));
 }
 
+void TradingClockAndAnchorIv() {
+    using namespace std::chrono;
+    te::MarketTime clock;
+    clock.Configure({"Europe/Berlin", 60, 1380, 900, 900, true, 252, {}});
+    const auto friday = sys_days{year{2026} / June / 12} + hours{20} + minutes{30};
+    const auto start = static_cast<std::uint64_t>(duration_cast<nanoseconds>(friday.time_since_epoch()).count());
+    constexpr double review_hours = 51;
+    constexpr double holding_hours = review_hours + .25;
+    te::HedgeForecastMarket market{100, 0, holding_hours * 3600, .01, 1, 1, &clock, start};
+    auto contract = Contract(2000, 99.95);
+    contract.option.expiry = 4. * 86400 / te::kSecondsPerYear;
+    const auto entry = te::PriceDeltaGamma(contract.right, contract.option);
+    contract.delta = entry.delta;
+    contract.gamma = entry.gamma;
+    auto later = contract.option;
+    later.expiry -= review_hours * 3600 / te::kSecondsPerYear;
+    const auto at_review = te::PriceDeltaGamma(contract.right, later);
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = .55;
+    const auto open = te::DecideDeltaHedge(policy, contract.futures_per_delta, entry, 0, market.tick, market.cost_ticks);
+    const auto order = te::DecideDeltaHedge(policy, contract.futures_per_delta, at_review, open.order,
+                                           market.tick, market.cost_ticks).order;
+    CHECK(order != 0);
+    auto effective = contract;
+    effective.dynamics = te::FrozenSmileDynamics{
+        {contract.option.vol * contract.option.vol * contract.option.expiry, 0, 0, 0, .2}, 0, 0};
+    for (auto method : kForecastMethods) {
+        const te::HedgeCostSettings cfg{true, method, 16, 3600, 42};
+        const auto standard = Forecast(contract, market, .55, cfg);
+        const auto modeled = Forecast(effective, market, .55, cfg);
+        CHECK(standard.volume == std::abs(order) && standard.closing == std::abs(open.order + order));
+        CHECK(modeled.volume == standard.volume && modeled.total() == standard.total());
+    }
+}
+
 void HeldInventory() {
     const te::HedgeForecastMarket market{100, .3, 3600, .01, 1, 2};
     for (auto method : kForecastMethods) {
@@ -516,7 +551,7 @@ void ReachableLiquidation() {
         auto spec = c.option;
         spec.forward = f;
         spec.expiry -= years;
-        spec.vol = std::sqrt(.04 / spec.expiry) + 2.5 * std::log(f / market.forward);
+        spec.vol = std::sqrt(.04 / c.option.expiry) + 2.5 * std::log(f / market.forward);
         const auto g = te::PriceGreeks(c.right, spec);
         return g.delta + g.vega * 2.5 / f;
     };
@@ -565,6 +600,7 @@ int main() {
     DiscreteReviewGrid();
     Convergence();
     HeldInventory();
+    TradingClockAndAnchorIv();
     ReachableLiquidation();
     return failures != 0;
 }

@@ -20,6 +20,9 @@ struct VolFilter {
     double process_var = kVolProcessVar;
 };
 
+[[nodiscard]] bool PredictVol(VolFilter& filter, double variance_increment);
+[[nodiscard]] bool CorrectVol(VolFilter& filter, double iv_mid, double measurement_variance);
+
 // False when the observation is non-finite or the width is negative.
 // The filter is left unchanged in that case.
 [[nodiscard]] bool UpdateVol(VolFilter& filter, double iv_mid, double iv_width);

@@ -1,4 +1,5 @@
 #include "book/chain.hpp"
+#include "common/time.hpp"
 
 #include "book/book.hpp"
 #include "log/log.hpp"
@@ -229,8 +230,8 @@ Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDe
 
 double YearFraction(int yyyymmdd, std::uint64_t now_ns) {
     const int days = CalendarDays(yyyymmdd);
-    constexpr double day_ns = 86400.0 * 1e9;
-    return days > 0 ? (days * day_ns - static_cast<double>(now_ns)) / (365.0 * day_ns) : 0.0;
+    constexpr double day_ns = static_cast<double>(kSecondsPerDay) * kNanosecondsPerSecond;
+    return days > 0 ? (days * day_ns - static_cast<double>(now_ns)) / (kSecondsPerYear * kNanosecondsPerSecond) : 0.0;
 }
 
 namespace {

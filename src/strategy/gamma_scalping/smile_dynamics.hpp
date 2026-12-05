@@ -26,6 +26,7 @@ struct DynamicsSlice {
     struct Anchor {
         RawSvi smile;
         double forward;
+        double expiry;
         std::uint64_t time;
     };
     std::optional<Anchor> previous;

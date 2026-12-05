@@ -69,6 +69,12 @@ void TestFillThenCancelRestoresSeenPosition() {
     fill.leaves = 1;
     te::ApplyOwnTrade(fill, live.at(7), filled, 1);
     CHECK(filled.option == 1);
+    CHECK(te::ApplyOwnTrade(fill, live.at(7), filled, 2) == te::TradeApplication::Ignored);
+    auto incomplete = fill;
+    incomplete.qty = 2;
+    incomplete.leaves = 0;
+    CHECK(te::ApplyOwnTrade(incomplete, live.at(7), filled, 2) == te::TradeApplication::Invalid);
+    CHECK(filled.option == 1 && live.at(7).leaves == 1);
     pending = te::SummarizePendingOrders(filled, live);
     CHECK(pending.accounted.option == 0 && pending.option && pending.option_sell);
 

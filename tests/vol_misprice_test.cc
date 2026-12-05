@@ -99,7 +99,7 @@ transport::BusPrice Fine(double price) {
 // Minute log returns of the futures mid whose realized vol is 0.20.
 // Returns the clock of the last sample. The futures mid is back at 100.
 std::uint64_t WarmRv(te::VolMisprice& strategy) {
-    const double r = 0.20 / std::sqrt(strategy.bars_per_year);
+    const double r = 0.20 / std::sqrt(strategy.clock.AnnualTradingSeconds() / (strategy.bar_ns / 1e9));
     double mid = 100;
     te::Book option;
     option.bids.push_back({Grid(1), 1});
@@ -312,7 +312,61 @@ void TestFuturePositionStays() {
     CHECK(Near(target.future, -0.4, 1e-15));
 }
 
-void TestGapAccumulates() {
+void TestKalmanUsesElapsedTimeAndNewOptionQuotes() {
+    constexpr auto second = te::kNanosecondsPerSecond;
+    for (bool svi : {false, true}) {
+        auto actual = MakeStrategy();
+        actual.use_svi = svi;
+        actual.fair_vol = .35;
+        auto future = MakeBook(100, 100);
+        auto option = MakeBook(Premium(.195), Premium(.205));
+        const auto chain = MakeChain(future, option);
+        future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = second;
+        const te::Position held{.option = 1};
+        (void)actual.OnTick({chain, second}, held);
+        const double first = actual.filter.level;
+        const double first_variance = actual.filter.variance;
+        for (int duplicate = 0; duplicate < 8; ++duplicate) {
+            (void)actual.OnTick({chain, second}, held);
+        }
+        CHECK(actual.filter.level == first && actual.filter.variance == first_variance);
+        auto sparse = actual;
+        future.bids.front().price = future.asks.front().price = Grid(100.01);
+        future.bid_time_ns = future.ask_time_ns = 2 * second;
+        (void)actual.OnTick({chain, 2 * second}, held);
+        (void)actual.OnTick({chain, 3 * second}, held);
+        (void)sparse.OnTick({chain, 3 * second}, held);
+        CHECK(actual.filter.level == first && sparse.filter.level == first);
+        CHECK(Near(actual.filter.variance, first_variance + 2 * actual.q * actual.q, 1e-15));
+        CHECK(Near(actual.filter.variance, sparse.filter.variance, 1e-15));
+        option.bid_time_ns = option.ask_time_ns = 4 * second;
+        (void)actual.OnTick({chain, 4 * second}, held);
+        CHECK(actual.filter.level != first);
+    }
+}
+
+void TestEntryResidualLimit() {
+    auto strategy = MakeStrategy();
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.holding_seconds = 3600;
+    strategy.fair_vol = .35;
+    strategy.hedge_band = 10;
+    auto future = MakeBook(100, 100);
+    auto call = MakeBook(Premium(.20), Premium(.20));
+    call.component_id = "OPTION";
+    constexpr auto now = te::kNanosecondsPerSecond;
+    future.bid_time_ns = future.ask_time_ns = call.bid_time_ns = call.ask_time_ns = now;
+    const auto chain = MakeChain(future, call);
+    te::Market market{chain, now};
+    strategy.hedge_max_residual_delta = .4;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    CHECK(strategy.entry_decisions.at(&call).result == "initial_delta_limit");
+    strategy.hedge_max_residual_delta = .5;
+    CHECK(strategy.OnTick(market, {}).option == 1);
+    CHECK(strategy.OnTick(market, {.option = 1}).future == -1);
+}
+
+void TestGapDoesNotDiluteRv() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
     const double before = strategy.fair_vol;
@@ -324,7 +378,7 @@ void TestGapAccumulates() {
     market.time_ns = now + 5 * strategy.bar_ns;
     (void)strategy.OnTick(market, {});
     CHECK(strategy.fair_vol > 0.0);
-    CHECK(strategy.fair_vol < before);
+    CHECK(strategy.fair_vol == before);
 }
 
 double PremiumAt(te::OptionRight right, double strike, double vol) {
@@ -1069,6 +1123,22 @@ void TestProtectiveHedgeAfterPartialCloseFill() {
     te::ApplyOwnTrade(fill, hedge, filled, market.time_ns);
     CHECK(filled.future == -1 && tick().future == 0);
     CHECK(orders.size() == 1 && orders.front().component_id == "FUT" && orders.front().qty == 1);
+}
+
+void TestGapFlipWaitsForFlatHedge() {
+    auto strategy = MakeStrategy();
+    strategy.qty = strategy.position_limit = 5;
+    strategy.fair_vol = .20;
+    auto future = MakeBook(100, 100);
+    auto option = MakeBook(Premium(.30), Premium(.30));
+    const auto chain = MakeChain(future, option);
+    te::Market market{chain, 100};
+    future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = market.time_ns;
+    const te::Position long_option{.option = 5, .future = -3};
+    CHECK(strategy.OnTick(market, long_option).option == 0);
+    const auto waiting = strategy.OnTick(market, {.future = -3});
+    CHECK(waiting.option == 0 && waiting.future == 0);
+    CHECK(strategy.OnTick(market, {}).option == -5);
 }
 
 void TestFlatOptionHedgeGates() {
@@ -1847,13 +1917,15 @@ void TestSmileRestrictsNewExposure(bool allow_reduce) {
     // Normal exit and hedge with a bad wing and no reversal signal.
     left = MakeBook(10.1, 10.1);
     middle = MakeBook(Premium(0.20), Premium(0.20));
+    market.time_ns += te::kNanosecondsPerSecond;
     const auto exit = strategy.OnTick(market, {.option = -1});
     CHECK(exit.option == (allow_reduce ? 0 : -1) && exit.future > 0.5 && strategy.restricted_ticks == 4);
-    CHECK(strategy.blocked_option_targets == (allow_reduce ? 3u : 4u));
+    CHECK(strategy.blocked_option_targets == (allow_reduce ? 2u : 4u));
 
-    // Only the interpolated curve fails for collinear nodes.
+    // Only the interpolated curve fails for nearly collinear nodes.
     left = MakeBook(15, 15);
-    middle = MakeBook(10, 10);
+    middle = MakeBook(9.999, 9.999);
+    market.time_ns += te::kNanosecondsPerSecond;
     const auto violations = strategy.validation_totals.nodes.butterfly.count;
     CHECK(strategy.OnTick(market, {}).option == 0);
     CHECK(strategy.validation_totals.nodes.butterfly.count == violations);
@@ -1863,9 +1935,9 @@ void TestSmileRestrictsNewExposure(bool allow_reduce) {
     strategy.qty = 2;
     // A fresh valid slice permits new risk immediately.
     auto single_chain = MakeChain(future, middle);
-    te::Market single{single_chain};
+    te::Market single{single_chain, market.time_ns};
     CHECK(strategy.OnTick(single, {}).option == -2);
-    CHECK(strategy.OnTick(single, {.option = 1}).option == -2);
+    CHECK(strategy.OnTick(single, {.option = 1}).option == 0);
     strategy.Reset();
     CHECK(strategy.restricted_ticks == 0 && strategy.validation_totals.spline.butterfly.count == 0);
 }
@@ -2224,7 +2296,7 @@ void TestIocUsesTheSelectedMaturity() {
         moved_later.component_id = "call-18";
         const auto rebuilt = make_chain(future, moved_earlier, moved_later, !reverse);
         const te::Position held{.option = -1, .future = .54};
-        const auto close = strategy.OnTick({rebuilt, 0, false, true, held}, held);
+        const auto close = strategy.OnTick({rebuilt, te::kNanosecondsPerSecond, false, true, held}, held);
         CHECK(close.quote.option == &moved_later && close.option == 0);
         CHECK(strategy.validation_totals.nodes.invalid == 0);
     }
@@ -2256,13 +2328,15 @@ void TestPendingGapExitKeepsItsContract() {
         CHECK(strategy.OnTick({chain}, {}).option == 2 && strategy.strike == 100);
         current = option(100, .2, "call-100");
         alternate = option(105, .15, "call-105");
+        std::uint64_t time_ns = 0;
         te::Position filled{.option = 2};
         std::unordered_map<std::uint64_t, te::LiveOrder> live{
             {1, {.option = true, .sign = -1, .leaves = 2}},
             {2, {.option = false, .sign = -1, .leaves = 1}},
         };
         const auto tick = [&] {
-            te::Market market{chain};
+            time_ns += te::kNanosecondsPerSecond;
+            te::Market market{chain, time_ns};
             market.option_order_pending = live.contains(1);
             market.future_order_pending = live.contains(2);
             const auto target = strategy.OnTick(market, filled);
@@ -2313,7 +2387,9 @@ int main() {
     TestZeroBandFollowsGamma();
     TestHedgeSpreadModes();
     TestFuturePositionStays();
-    TestGapAccumulates();
+    TestGapDoesNotDiluteRv();
+    TestKalmanUsesElapsedTimeAndNewOptionQuotes();
+    TestEntryResidualLimit();
     TestEachStrikeBidAskMidVol();
     TestObservationNoise();
     TestProcessNoiseFormula();
@@ -2328,6 +2404,7 @@ int main() {
     TestFlattenHedgeAfterOptionFill();
     TestProtectiveHedgeAfterPartialCloseFill();
     TestFlatOptionHedgeGates();
+    TestGapFlipWaitsForFlatHedge();
     TestExitPnLArithmetic();
     TestHoldVsCloseOverridesGap();
     TestHoldVsCloseHedgeCosts();

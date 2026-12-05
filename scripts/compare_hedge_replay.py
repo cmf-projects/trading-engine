@@ -3,12 +3,13 @@
 import argparse
 import csv
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
-from math import ceil, isfinite
+from datetime import datetime, timedelta, timezone
+from math import ceil, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, median
 import subprocess
 import tomllib
+from zoneinfo import ZoneInfo
 
 
 NS = 10**9
@@ -28,15 +29,18 @@ def decision_time(fill):
     return int(fill.get("decision_time_ns") or fill["time_ns"])
 
 
-def expiry_timestamp(row):
+def expiry_timestamp(row, clock=None):
     date = row.get("expiry")
     if date and date not in ("0", "-"):
-        return int(datetime.strptime(date, "%Y%m%d").replace(tzinfo=timezone.utc).timestamp()) * NS
+        zone = ZoneInfo(clock["timezone"]) if clock else timezone.utc
+        minute = clock["option_expiry_minute"] if clock else 0
+        expiry = datetime.strptime(date, "%Y%m%d") + timedelta(minutes=minute)
+        return int(expiry.replace(tzinfo=zone).timestamp()) * NS
     return None
 
 
-def settle_episode(episode, fills, future_point_value, fee):
-    expiry = expiry_timestamp(episode["entry"])
+def settle_episode(episode, fills, future_point_value, fee, clock=None):
+    expiry = expiry_timestamp(episode["entry"], clock)
     entry_fill = int(episode["entry"]["time_ns"])
     exit_fill = int(episode["exit"]["time_ns"]) if episode["exit"] else None
     costs = dict.fromkeys(COMPONENTS, 0.)
@@ -66,7 +70,7 @@ def settle_episode(episode, fills, future_point_value, fee):
                 after_expiry_lots=after_expiry_lots)
 
 
-def episodes(trades, future_point_value, fee):
+def episodes(trades, future_point_value, fee, clock=None):
     episode = None
     futures = []
     for fill in trades:
@@ -80,7 +84,7 @@ def episodes(trades, future_point_value, fee):
             start = decision_time(fill)
             if episode is not None:
                 yield settle_episode(episode, (f for f in futures if decision_time(f) < start),
-                                     future_point_value, fee)
+                                     future_point_value, fee, clock)
             futures = [f for f in futures if decision_time(f) >= start]
             episode = {"entry": fill, "exit": None}
         elif (signed == -1 and episode is not None and episode["exit"] is None
@@ -89,7 +93,7 @@ def episodes(trades, future_point_value, fee):
         else:
             raise ValueError("expected a single option lot and flat inventory between entries")
     if episode is not None:
-        yield settle_episode(episode, futures, future_point_value, fee)
+        yield settle_episode(episode, futures, future_point_value, fee, clock)
 
 
 def number(row, field):
@@ -117,32 +121,37 @@ def original_window(episode, expiry_ns, holding_ns, tick_ns):
 
 def compare_original(entries):
     print("entry_method\tcomponent\tepisodes\tactual_cost\tforecast_cost\tbias_per_episode\tMAE_per_episode"
-          "\tP90_coverage\tP90_episodes")
+          "\tP90_coverage\tP90_episodes\tRMSE_per_episode\tP95_coverage\tP95_episodes")
     for method, pairs in sorted(entries.items()):
         for component, column in zip((*COMPONENTS, "total"), (*FORECAST_COSTS, "expected_hedge_cost")):
-            priced = [(actual[component], number(snapshot, column), number(snapshot, "hedge_cost_p90"))
+            priced = [(actual[component], number(snapshot, column), number(snapshot, "hedge_cost_p90"),
+                       number(snapshot, "hedge_cost_p95"))
                       for actual, snapshot in pairs if isfinite(number(snapshot, column))]
             if not priced:
                 continue
-            errors = [expected - actual for actual, expected, _ in priced]
-            coverage = [actual <= p90 for actual, _, p90 in priced
-                        if method == "monte_carlo" and component == "total" and isfinite(p90)]
-            fraction = mean(coverage) if coverage else float("nan")
+            errors = [expected - actual for actual, expected, _, _ in priced]
+            p90 = [actual <= limit for actual, _, limit, _ in priced
+                   if method == "monte_carlo" and component == "total" and isfinite(limit)]
+            p95 = [actual <= limit for actual, _, _, limit in priced
+                   if method == "monte_carlo" and component == "total" and isfinite(limit)]
             print(f"{method}\t{component}\t{len(priced)}\t{sum(x[0] for x in priced):.8g}\t"
                   f"{sum(x[1] for x in priced):.8g}\t{mean(errors):.8g}\t{mean(map(abs, errors)):.8g}\t"
-                  f"{fraction:.8g}\t{len(coverage)}")
+                  f"{mean(p90) if p90 else float('nan'):.8g}\t{len(p90)}\t"
+                  f"{sqrt(mean(error**2 for error in errors)):.8g}\t"
+                  f"{mean(p95) if p95 else float('nan'):.8g}\t{len(p95)}")
 
 
 def replay(slot, binary, band):
     with (slot / "config.toml").open("rb") as stream:
         config = tomllib.load(stream)
+    market_time = config.get("market_time")
     strategy = config["strategy"]
     dump = strategy["dump"]
     if strategy["qty"] != 1 or config["smile"]["greeks_mode"] != "market":
         raise ValueError("expected a one-lot replay with market IV")
     future_value = dump.get("future_multiplier", 1.) * dump.get("future_fx_to_pnl", 1.)
     sample = list(episodes(rows(slot / f'trades_{strategy["mode"]}.tsv', 3),
-                           future_value, dump.get("futures_fee_per_contract", 0.)))
+                           future_value, dump.get("futures_fee_per_contract", 0.), market_time))
     wanted = {(x["entry"]["decision_time_ns"], x["entry"]["instrument"]) for x in sample}
     clocks = {clock for clock, _ in wanted}
     snapshots = {}
@@ -176,7 +185,7 @@ def replay(slot, binary, band):
         entry = episode["entry"]
         clock = entry["decision_time_ns"]
         snapshot = snapshots.get((clock, entry["instrument"]))
-        expiry_ns = episode["expiry"] or expiry_timestamp(snapshot or {})
+        expiry_ns = episode["expiry"] or expiry_timestamp(snapshot or {}, market_time)
         holding = number(snapshot or {}, "holding_seconds")
         if not isfinite(holding):
             holding = number(strategy, "holding_seconds")
@@ -222,14 +231,16 @@ def replay(slot, binary, band):
         opt_fx = dump.get("option_fx_overrides", {}).get(snapshot["instrument"], dump.get("option_fx_to_pnl", 1.))
         scale = float(snapshot["multiplier"]) * opt_fx / future_value
         duration = (end - start) / NS
+        forecast_duration = (end - int(clock)) / NS if market_time else duration
         inputs = (number(snapshot, "strike"), number(snapshot, "iv"), tenor, scale, band,
-                  number(snapshot, "forward"), number(snapshot, "forecast_rv"), duration,
+                  number(snapshot, "forward"), number(snapshot, "forecast_rv"), forecast_duration,
                   float(config["tick_size"]), strategy["hedge_cost_ticks"])
         if not all(map(isfinite, inputs)):
             exclusions["invalid_snapshot"] += 1
             print(f"excluded_episode={start} reason=invalid_snapshot")
             continue
-        arguments.append(" ".join(map(str, (index, snapshot["right"], *inputs, len(observations)))))
+        clock_inputs = (clock, start, duration) if market_time else ()
+        arguments.append(" ".join(map(str, (index, snapshot["right"], *inputs, len(observations), *clock_inputs))))
         arguments.extend(f"{elapsed} {delta}" for elapsed, delta in observations)
         included[str(index)] = (episode, unit, duration)
 
@@ -241,7 +252,10 @@ def replay(slot, binary, band):
     estimates = defaultdict(list)
     priced_episodes = set()
     if arguments:
-        run = subprocess.run([str(binary.resolve()), "--replay"], input="\n".join(arguments) + "\n",
+        command = [str(binary.resolve()), "--replay"]
+        if market_time:
+            command.append(str(slot / "config.toml"))
+        run = subprocess.run(command, input="\n".join(arguments) + "\n",
                              text=True, capture_output=True, check=True)
         for row in csv.DictReader(run.stdout.splitlines(), delimiter="\t"):
             episode, unit, _ = included[row["episode"]]
@@ -251,7 +265,8 @@ def replay(slot, binary, band):
                 continue
             lots = sum(float(row[field]) for field in ("initial_lots", "rebalance_lots", "closing_lots"))
             expected = lots * unit
-            estimates[(int(row["step_seconds"]), row["method"])].append((expected, episode["actual"], lots))
+            p90, p95 = (number(row, name) * unit for name in ("p90", "p95"))
+            estimates[(int(row["step_seconds"]), row["method"])].append((expected, episode["actual"], lots, p90, p95))
             if row["method"] != "historical_grid":
                 priced_episodes.add(row["episode"])
     actuals = [value for key, value in included.items() if key in priced_episodes]
@@ -265,10 +280,17 @@ def replay(slot, binary, band):
           f"actual_lots={sum(x[0]['lots'] for x in actuals)}")
     if exclusions:
         print("exclusion_reasons " + " ".join(f"{reason}={n}" for reason, n in sorted(exclusions.items())))
-    print("step_seconds\tmethod\ttotal_cost\tMAE_per_episode\ttotal_lots\tepisodes\tactual_cost")
+    print("step_seconds\tmethod\ttotal_cost\tMAE_per_episode\ttotal_lots\tepisodes\tactual_cost"
+          "\tbias_per_episode\tRMSE_per_episode\tP90_coverage\tP90_episodes\tP95_coverage\tP95_episodes")
     for (step, method), values in sorted(estimates.items(), reverse=True):
+        errors = [expected - actual for expected, actual, _, _, _ in values]
+        p90 = [actual <= bound for _, actual, _, bound, _ in values if isfinite(bound)]
+        p95 = [actual <= bound for _, actual, _, _, bound in values if isfinite(bound)]
         print(f"{step}\t{method}\t{sum(x[0] for x in values):.8g}\t{mean(abs(x[0] - x[1]) for x in values):.8g}"
-              f"\t{sum(x[2] for x in values):.8g}\t{len(values)}\t{sum(x[1] for x in values):.8g}")
+              f"\t{sum(x[2] for x in values):.8g}\t{len(values)}\t{sum(x[1] for x in values):.8g}\t"
+              f"{mean(errors):.8g}\t{sqrt(mean(error**2 for error in errors)):.8g}\t"
+              f"{mean(p90) if p90 else float('nan'):.8g}\t{len(p90)}\t"
+              f"{mean(p95) if p95 else float('nan'):.8g}\t{len(p95)}")
 
 
 if __name__ == "__main__":
