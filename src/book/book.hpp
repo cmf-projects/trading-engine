@@ -61,6 +61,8 @@ struct SlotBooks {
     bool prepared = false;
     Chain chain;
 
+    [[nodiscard]] const Book* Find(const std::string& component_id) const;
+
 private:
     friend class Books;
     // Offsets survive vector reallocations when a new instrument arrives.

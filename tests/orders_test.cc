@@ -53,11 +53,14 @@ void TestSkipsEmptyTouchAndTinyHedge() {
 }
 
 void TestFillThenCancelRestoresSeenPosition() {
-    te::Position filled;
-    te::LiveOrder order{.option = true, .sign = 1, .leaves = 2};
+    te::Position filled{.option = 2};
+    te::LiveOrder order{.option = true, .sign = -1, .leaves = 2};
     std::unordered_map<std::uint64_t, te::LiveOrder> live;
     live.emplace(7, order);
-    CHECK(te::SeenPosition(filled, live).option == 2);
+    live.emplace(8, te::LiveOrder{.sign = 1, .leaves = 2});
+    auto pending = te::SummarizePendingOrders(filled, live);
+    CHECK(pending.accounted.option == 0 && pending.accounted.future == 2);
+    CHECK(pending.option && pending.option_sell && pending.future);
 
     transport::BusTrade fill;
     fill.client_order_id = 7;
@@ -66,13 +69,17 @@ void TestFillThenCancelRestoresSeenPosition() {
     fill.leaves = 1;
     te::ApplyOwnTrade(fill, live.at(7), filled, 1);
     CHECK(filled.option == 1);
-    CHECK(te::SeenPosition(filled, live).option == 2);
+    pending = te::SummarizePendingOrders(filled, live);
+    CHECK(pending.accounted.option == 0 && pending.option && pending.option_sell);
 
     transport::BusTrade cancel;
     cancel.client_order_id = 7;
     cancel.exec_type = transport::BusExecType::Cancel;
     te::ApplyOwnTrade(cancel, live.at(7), filled, 2);
     CHECK(live.at(7).leaves == 0);
+    pending = te::SummarizePendingOrders(filled, live);
+    CHECK(pending.accounted.option == 1 && !pending.option && !pending.option_sell);
+    CHECK(pending.accounted.future == 2 && pending.future);
     CHECK(filled.option == 1);
 }
 

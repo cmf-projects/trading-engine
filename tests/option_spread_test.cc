@@ -78,6 +78,20 @@ std::string Read(const std::filesystem::path& p) {
     content << file.rdbuf();
     return content.str();
 }
+void UpdateBook(te::Books& books, const std::string& id, int bid, int ask, std::uint64_t time = 100) {
+    transport::BusBookUpdate update{
+        .component_id = id, .kind = transport::BusBookPatchKind::Keyframe,
+        .bids = {{.price = {.whole = bid}, .qty = 1}}, .asks = {},
+    };
+    if (ask > 0) {
+        update.asks.push_back({.price = {.whole = ask}, .qty = 1});
+    }
+    transport::BusTick tick;
+    tick.pop_ts_ns = time;
+    tick.slots.push_back({.slot_id = 1, .n_books = 1, .books = {update}, .trades = {}});
+    books.Apply(tick);
+}
+
 void TestLedger() {
     char dir[] = "/tmp/option-spread-test-XXXXXX";
     CHECK(mkdtemp(dir));
@@ -103,11 +117,11 @@ void TestLedger() {
         te::SessionDump dump(cfg, 1);
         auto book = MakeBook(8, 12);
         book.component_id = id;
-        te::SlotBooks slot;
-        slot.slot_id = 1;
-        slot.books.push_back(book);
-        te::Leg leg{&slot.books[0], 1, te::LegKind::Call, 20260612, 1.170};
-        slot.chain = te::BuildChain(std::span(&leg, 1));
+        te::Books books;
+        UpdateBook(books, id, 8, 12);
+        const te::LegDesc leg{id, 1, te::LegKind::Call, 20260612, 1.170};
+        books.Bind(1, std::span(&leg, 1));
+        const auto& slot = books.slots().front();
         dump.NoteOptionSpreads(slot, 100);
         dump.NoteFill(1, 101, 1, id, 1, {12, 0},
                       {.option = true, .sign = 1, .decision_mid = 10, .decision_time_ns = 100});
@@ -125,7 +139,7 @@ void TestLedger() {
         forecast.rebalance = 25;
         forecast.closing = 75;
         strategy.entry_decisions.emplace(&book, te::VolMisprice::EntryDecision{
-            {202, -2, 5}, .2, "selected", forecast, 20});
+            {202, -2, 5}, .2, "selected", forecast, 20, 1.25});
         const te::GammaQuote q{&book, 20260612, te::OptionRight::Call, 100, 100, 12, .2, {}};
         dump.NoteGamma(1, 112, std::span(&q, 1), strategy);
         dump.NoteFill(1, 120, 3, "future", 2, {11, 0}, {.option=false, .sign=1, .decision_mid=10});
@@ -139,7 +153,8 @@ void TestLedger() {
         CHECK(summary.find(std::string("\n") + key + " -167.5\n") != summary.npos);
     }
     const auto gamma = Read(path / "gamma_scores.tsv");
-    CHECK(gamma.find("expected_hedge_cost") != gamma.npos);
+    CHECK(gamma.find("hedge_cost_per_contract\n") != gamma.npos);
+    CHECK(gamma.ends_with("\t1.25\n"));
     CHECK(gamma.find("\tselected\tanalytical\t0\t0\t75\t25\t75\t175\t195\t") != gamma.npos);
     auto risk = Read(path / "hedge_risk.tsv");
     CHECK(risk.find("\t-61.5\t") != risk.npos && risk.find("\t-124.5\t") != risk.npos);
@@ -173,11 +188,11 @@ void TestLedgerBatchesAndReversal() {
     dump.NoteFill(1, 101, 2, fut, 1, {20, 0}, {.sign = 1, .decision_mid = 19});
     dump.NoteFill(1, 102, 3, opt, 1, {12, 0}, {.option = true, .sign = -1, .decision_mid = 13});
     dump.NoteFill(1, 103, 4, opt, 3, {8, 0}, {.option = true, .sign = -1});
-    auto mark = MakeBook(8, 10);
-    mark.component_id = opt;
-    dump.NoteBooks(1, {mark});
-    mark.asks.clear();
-    dump.NoteBooks(1, {mark});
+    te::Books books;
+    UpdateBook(books, opt, 8, 10);
+    dump.NoteBooks(books.slots().front());
+    UpdateBook(books, opt, 8, 0);
+    dump.NoteBooks(books.slots().front());
     CHECK(dump.Finish(te::VolMisprice{}));
 
     const auto summary = Read(path / "summary.txt");
@@ -193,6 +208,31 @@ void TestLedgerBatchesAndReversal() {
     const auto first = rows.find("fill\t100\t1\t");
     CHECK(first != rows.npos && rows.find("fill\t100\t1\t", first + 1) == rows.npos);
     CHECK(rows.find("\tnan\t1\t2\tnan\t2.5\tnan\tQUOTE\n") != rows.npos);
+    std::filesystem::remove_all(dir);
+}
+
+void TestFlatInstrumentKeepsUpdatingItsMark() {
+    char dir[] = "/tmp/flat-mark-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    te::Config cfg;
+    cfg.dump_dir = dir;
+    const std::string fut = "FUT";
+    te::Books books;
+    te::SessionDump dump(cfg, 1);
+    dump.NoteFill(1, 100, 1, fut, 1, {100, 0}, {.sign = 1, .decision_mid = 100});
+    UpdateBook(books, fut, 99, 101);
+    dump.NoteBooks(books.slots().front());
+    dump.NoteFill(1, 101, 2, fut, 1, {101, 0}, {.sign = -1, .decision_mid = 101});
+    UpdateBook(books, fut, 109, 111);
+    dump.NoteBooks(books.slots().front());
+    UpdateBook(books, fut, 109, 0);
+    dump.NoteFill(1, 102, 3, fut, 1, {109, 0}, {.sign = -1});
+    dump.NoteBooks(books.slots().front());
+    CHECK(dump.Finish(te::VolMisprice{}));
+    const auto summary = Read(std::filesystem::path(dir) / cfg.population_id / "1" / "summary.txt");
+    CHECK(summary.find("\nrealized_pnl 1\n") != summary.npos);
+    CHECK(summary.find("\npnl 0\n") != summary.npos);
+    CHECK(summary.find("open FUT -1 109 110\n") != summary.npos);
     std::filesystem::remove_all(dir);
 }
 
@@ -307,6 +347,7 @@ int main() {
     TestFill();
     TestLedger();
     TestLedgerBatchesAndReversal();
+    TestFlatInstrumentKeepsUpdatingItsMark();
     TestHedgeRiskUsesExecutedPosition();
     TestDumpReuseAndFinalFailure();
     return failures ? 1 : 0;

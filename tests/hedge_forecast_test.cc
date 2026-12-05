@@ -86,6 +86,48 @@ void Edges() {
     CHECK(flat.count == 0 && flat.p50 == 20 && flat.p90 == 20 && flat.p95 == 20 && flat.stddev == 0);
 }
 
+void AnalyticalSplitsCellsAtHedgeBoundary() {
+    constexpr double band = .55;
+    constexpr double tenor = 30. / 365;
+    constexpr double step = 60;
+    const te::HedgeForecastMarket market{100, .30, 61, .01, 1, 1};
+    const te::HedgeCostSettings analytical{true, te::HedgeCostMethod::Analytical, 1, 60, 42};
+    // Phi(d1) = 0.55 at this standard normal quantile.
+    constexpr double threshold_z = .12566134685507416;
+    const double initial_width = .2 * std::sqrt(tenor);
+    const double review_width = .2 * std::sqrt(tenor - step / te::kSecondsPerYear);
+    const double diffusion = market.rv * std::sqrt(step / te::kSecondsPerYear);
+    for (auto right : {te::OptionRight::Call, te::OptionRight::Put}) {
+        const double z = static_cast<int>(right) * threshold_z;
+        for (double offset : {-2.53e-5, 2.53e-5}) {
+            const double strike = market.forward * std::exp(.5 * initial_width * initial_width
+                                                           - (z + offset) * initial_width);
+            const te::Black76 option{market.forward, strike, .2, tenor, 1};
+            const auto g = te::PriceDeltaGamma(right, option);
+            const te::HedgeContract contract{option, right, 1, g.delta, g.gamma, {}};
+            const auto forecast = Forecast(contract, market, band, analytical);
+            if (std::abs(g.delta) > band) {
+                // The started hedge can unwind only when abs(delta) falls below 0.45.
+                const double cut = std::log(strike / market.forward) - z * review_width
+                                   - .5 * review_width * review_width;
+                const double probability = .5 * std::erfc(-static_cast<int>(right) *
+                    (cut + .5 * diffusion * diffusion) / (std::sqrt(2.) * diffusion));
+                CHECK(forecast.initial == 1);
+                CHECK(std::abs(forecast.rebalance - probability) < 1e-7);
+                CHECK(std::abs(forecast.closing - (1 - probability)) < 1e-7);
+            } else {
+                const double cut = std::log(strike / market.forward) + z * review_width
+                                   - .5 * review_width * review_width;
+                const double probability = .5 * std::erfc(static_cast<int>(right) *
+                    (cut + .5 * diffusion * diffusion) / (std::sqrt(2.) * diffusion));
+                CHECK(forecast.initial == 0);
+                CHECK(std::abs(forecast.rebalance - probability) < 1e-7);
+                CHECK(std::abs(forecast.closing - probability) < 1e-7);
+            }
+        }
+    }
+}
+
 void AnalyticalIsIndependentOfSampling() {
     const auto contract = Contract(1000);
     const te::HedgeForecastMarket market{100, .3, 3600, .01, 1, 2};
@@ -516,6 +558,7 @@ void ReachableLiquidation() {
 } // namespace
 int main() {
     Edges();
+    AnalyticalSplitsCellsAtHedgeBoundary();
     AnalyticalIsIndependentOfSampling();
     DecisionAndLimits();
     PathsAndDistribution();

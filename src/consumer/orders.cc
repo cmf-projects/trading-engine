@@ -56,18 +56,28 @@ void ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& order, Position&
     }
 }
 
-Position SeenPosition(const Position& filled, const std::unordered_map<std::uint64_t, LiveOrder>& live) {
-    Position seen = filled;
+PendingOrders SummarizePendingOrders(const Position& filled,
+                                     const std::unordered_map<std::uint64_t, LiveOrder>& live) {
+    PendingOrders summary{filled};
     for (const auto& [id, order] : live) {
-        (void)id;
-        const double pending = static_cast<double>(order.sign) * static_cast<double>(order.leaves);
+        if (order.leaves == 0) {
+            continue;
+        }
+        const double pending = order.sign * static_cast<double>(order.leaves);
         if (order.option) {
-            seen.option += static_cast<int>(pending);
+            summary.accounted.option += static_cast<int>(pending);
+            summary.option = true;
+            summary.option_sell |= order.sign < 0;
         } else {
-            seen.future += pending;
+            summary.accounted.future += pending;
+            summary.future = true;
         }
     }
-    return seen;
+    return summary;
+}
+
+Position SeenPosition(const Position& filled, const std::unordered_map<std::uint64_t, LiveOrder>& live) {
+    return SummarizePendingOrders(filled, live).accounted;
 }
 
 }  // namespace te

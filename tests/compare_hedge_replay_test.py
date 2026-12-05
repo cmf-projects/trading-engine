@@ -1,0 +1,95 @@
+"""Run with python3 tests/compare_hedge_replay_test.py [build/hedge_forecast_bench]."""
+
+import csv
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else ROOT / "build/hedge_forecast_bench"
+NS = 10**9
+EXPIRY = 1767312000  # 2026-01-02 UTC
+
+
+def fill(time, sign, right, decision, price):
+    return {
+        "time_ns": time * NS, "decision_time_ns": decision * NS, "sign": sign, "qty": 1,
+        "instrument": "F" if right == "-" else "O", "right": right, "expiry": "20260102",
+        "price": price, "decision_mid": 100,
+    }
+
+
+def write_tsv(path, values, preamble=""):
+    with path.open("w") as stream:
+        stream.write(preamble)
+        writer = csv.DictWriter(stream, values[0].keys(), delimiter="\t")
+        writer.writeheader()
+        writer.writerows(values)
+
+
+class ReplayTest(unittest.TestCase):
+    def test_fill_matching_windows_and_zero_turnover(self):
+        with TemporaryDirectory() as path:
+            slot = Path(path)
+            (slot / "config.toml").write_text(
+                'step_ns = 1000000000\ntick_size = "0.01"\n'
+                '[strategy]\nqty = 1\nmode = "train"\nholding_seconds = 2\nhedge_cost_ticks = 1\n'
+                '[strategy.dump]\n[smile]\ngreeks_mode = "market"\n')
+            t = EXPIRY - 60
+            write_tsv(slot / "trades_train.tsv", [
+                fill(t, 1, "C", t - 1, 5),
+                fill(t + 3, -1, "C", t + 2, 5),
+                fill(t + 3, -1, "-", t, 99),  # Entry hedge delivered after option exit.
+                fill(t + 4, 1, "-", t + 3, 101),
+                fill(t + 9, -1, "-", t + 8, 100),  # New hedge delivered before new option.
+                fill(t + 9, 1, "C", t + 8, 5),
+                fill(t + 11, -1, "C", t + 10, 5),
+                fill(t + 12, 1, "-", t + 11, 100),
+                fill(t + 20, 1, "C", t + 19, 5),
+                fill(t + 23, -1, "C", t + 22, 5),
+                fill(EXPIRY - 2, 1, "C", EXPIRY - 3, 5),
+                fill(EXPIRY - 1, -1, "-", EXPIRY - 2, 99),
+                fill(EXPIRY + 1, -1, "C", EXPIRY - 1, 5),
+                fill(EXPIRY + 2, 1, "-", EXPIRY + 1, 101),
+                fill(EXPIRY + 10, 1, "C", EXPIRY + 9, 5),
+            ], "mode\ttrain\npopulation\tsample\nslot\t1\n")
+            write_tsv(slot / "gamma_scores.tsv", [
+                {
+                    "time_ns": clock * NS, "instrument": "O", "expiry": "20260102", "strike": 99, "right": "C",
+                    "iv": .2, "forecast_rv": .3, "multiplier": 1, "forward": 100, "holding_seconds": 2,
+                    "hedge_cost_method": "monte_carlo", "hedge_cost_per_contract": cost, "expected_hedge_volume": 0,
+                    "initial_hedge_cost": cost, "expected_rebalance_cost": 0, "expected_closing_hedge_cost": cost,
+                    "expected_hedge_cost": 2 * cost, "hedge_cost_p90": 2 * cost,
+                } for clock, cost in ((t - 1, 1), (t + 8, 0), (t + 19, 0), (EXPIRY - 3, 1))
+            ])
+            result = subprocess.run([sys.executable, str(ROOT / "scripts/compare_hedge_replay.py"),
+                                     path, "--binary", str(BINARY)],
+                                    text=True, capture_output=True, check=True).stdout
+        self.assertIn("reason=after_expiry post_expiry_seconds=1 post_expiry_cost=1 post_expiry_lots=1", result)
+        self.assertIn("reason=open_option", result)
+        self.assertIn("entry_windows comparable=2 early_exit=1 late_exit=0 after_expiry=1 open_option=1", result)
+        self.assertIn("monte_carlo\tinitial\t2\t1\t1\t0\t0", result)
+        self.assertIn("monte_carlo\tclosing\t2\t1\t1\t0\t0", result)
+        self.assertIn("monte_carlo\ttotal\t2\t2\t2\t0\t0\t1\t2", result)
+        self.assertIn("episodes=3 excluded=2", result)
+        self.assertIn("actual_cost=2 actual_lots=4", result)
+        self.assertIn("600\tanalytical\t2\t0\t6\t3\t2", result)
+
+    def test_unpriceable_episode_does_not_interrupt_benchmark(self):
+        result = subprocess.run([str(BINARY), "--replay"], text=True, capture_output=True, check=True, input=(
+            "expired C 99.44 .2 .0000019 1 .55 100 .3 61 .01 1 0\n"
+            "valid C 99.44 .2 .082 1 .55 100 .3 61 .01 1 0\n")).stdout
+        values = list(csv.DictReader(result.splitlines(), delimiter="\t"))
+        expired = [r for r in values if r["episode"] == "expired"]
+        valid = [r for r in values if r["episode"] == "valid" and r["method"] != "historical_grid"]
+        self.assertEqual(len(expired), 20)
+        self.assertEqual(len(valid), 15)
+        self.assertTrue(all(r["status"] == "after_expiry" for r in expired))
+        self.assertTrue(all(r["status"] == "ok" for r in valid))
+
+
+if __name__ == "__main__":
+    unittest.main()
