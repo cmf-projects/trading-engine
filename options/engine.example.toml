@@ -71,6 +71,9 @@ entry_allocation = "single"
 # portfolio_management = "episode"
 # Только для rebalance. false отключает парные замены при заполненном лимите.
 # portfolio_allow_replacement = true
+# Только для portfolio. Момент начала закрытия по часам venue (Unix ns).
+# До End должны исполниться продажи по доступным bid и снятие фьючерсного хеджа.
+# portfolio_liquidate_from_ns = 1775653200000000000
 # При нарушении улыбки true разрешает сокращение и закрытие опциона.
 # При false стратегия удерживает опцион и продолжает дельта-хедж фьючерсом.
 allow_reduce_on_invalid_smile = true

@@ -78,6 +78,7 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
     const auto delay = ioc_timing.match_delay_ns;
     const auto cutoff = filled.LimitCloseDeadline(CloseDeadline(node->expiry, node->future_expiry));
     const auto matches_before = [&](auto deadline) { return now < deadline && delay < deadline - now; };
+    const auto liquidate_from = entry.portfolio_liquidate_from_ns;
     const bool rebalance = entry.portfolio_management == PortfolioManagement::Rebalance;
     const bool economic_exit = entry.exit_mode == ExitMode::HoldVsClose;
     const bool flat = filled.option == 0 && filled.future == 0 &&
@@ -94,8 +95,10 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
         end = first + std::min(duration, cutoff > first ? cutoff - first : std::uint64_t{0});
         end = std::min(end, cutoff);
     }
-    portfolio_deadline_ns = end;
-    if (filled.option > 0 || market.option_order_pending) {
+    portfolio_deadline_ns = liquidate_from ? std::min(end, *liquidate_from) : end;
+    if (liquidate_from && now >= *liquidate_from && portfolio_close_reason_.empty()) {
+        portfolio_close_reason_ = "close_replay_end";
+    } else if (filled.option > 0 || market.option_order_pending) {
         if (now >= cutoff || (economic_exit && !rebalance && now >= end)) {
             portfolio_close_reason_ = "close_deadline";
         }
@@ -111,6 +114,7 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
     };
     const bool option_trade = clock.CanTrade(node->expiry, true, now, delay);
     const bool can_consider_buys = portfolio_close_reason_.empty() && !restricted && matches_before(end) && option_trade &&
+        (!liquidate_from || matches_before(*liquidate_from)) &&
         !market.option_order_pending && !market.future_order_pending && Pos(forecast.forward, fair_vol);
     const int free = std::max(0, EntryQuantity() - accounted.option);
     const bool scan_buys = can_consider_buys && (free > 0 || (rebalance && entry.portfolio_allow_replacement));

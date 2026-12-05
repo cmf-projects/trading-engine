@@ -712,6 +712,9 @@ Status CheckEnd(const SlotRuntime& state, std::uint64_t now) {
     const auto pending = SummarizePendingOrders(orders.filled, orders.live);
     const bool option_exposure = orders.filled.option != 0 || pending.option;
     const bool future_exposure = orders.filled.future != 0 || pending.future;
+    if (strategy.entry.portfolio_liquidate_from_ns && (option_exposure || future_exposure)) {
+        return Err("feed ended with an open position or unresolved IOC before scheduled portfolio liquidation completed");
+    }
     const int future_expiry = future_exposure ? orders.future_expiry : 0;
     auto close_deadline = orders.filled.LimitCloseDeadline(
         strategy.CloseDeadline(orders.option_expiry, future_expiry));

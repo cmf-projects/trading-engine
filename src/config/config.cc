@@ -299,6 +299,13 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             }
             cfg.portfolio_allow_replacement = enabled->get();
         }
+        if (strategy->contains("portfolio_liquidate_from_ns")) {
+            const auto time = OptionalU64(*strategy, "portfolio_liquidate_from_ns", 0);
+            if (time == 0 || cfg.entry_allocation != EntryAllocation::Portfolio) {
+                throw std::runtime_error("toml: portfolio_liquidate_from_ns must be positive and requires entry_allocation portfolio");
+            }
+            cfg.portfolio_liquidate_from_ns = time;
+        }
         if (strategy->contains("exit_pnl_buffer")) {
             cfg.exit_pnl_buffer = -1;
             number("exit_pnl_buffer", cfg.exit_pnl_buffer);
@@ -494,6 +501,9 @@ toml::table detail::ConfigTable(const Config& cfg, bool include_strategy) {
             strategy.insert("portfolio_management", PortfolioManagementName(cfg.portfolio_management));
             if (cfg.portfolio_management == PortfolioManagement::Rebalance) {
                 strategy.insert("portfolio_allow_replacement", cfg.portfolio_allow_replacement);
+            }
+            if (cfg.portfolio_liquidate_from_ns) {
+                strategy.insert("portfolio_liquidate_from_ns", static_cast<std::int64_t>(*cfg.portfolio_liquidate_from_ns));
             }
         }
         if (cfg.hedge_max_residual_pct) {

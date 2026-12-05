@@ -44,11 +44,12 @@ struct Episode {
     bool portfolio = false;
     ReplacementOutcome replacement = ReplacementOutcome::None;
     PortfolioRegression regression = PortfolioRegression::None;
+    bool scheduled_liquidation = false;
 };
 
 void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     const auto& [name, finish, holding_seconds, interrupted, delayed_event_fill,
-                 portfolio, replacement, regression] = episode;
+                 portfolio, replacement, regression, scheduled_liquidation] = episode;
     te::Config cfg;
     cfg.uds_path = root / "venue.sock";
     cfg.population_id = name;
@@ -97,7 +98,11 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     const auto delay = timing.match_delay_ns;
     const auto first_fill_at = entry_at + (delayed_event_fill ? 400 * kMs : delay);
     const auto reserved_exit = cutoff - timing.decision_interval_ns - 2 * delay;
-    const auto close_at = std::min(reserved_exit, first_fill_at + holding_seconds * 1'000 * kMs);
+    const auto close_at = scheduled_liquidation ? entry_at + 2'000 * kMs
+                                               : std::min(reserved_exit, first_fill_at + holding_seconds * 1'000 * kMs);
+    if (scheduled_liquidation) {
+        cfg.portfolio_liquidate_from_ns = close_at;
+    }
 
     const auto result = te::test::RunFeedFixture(cfg, cfg.uds_path, name,
         [&](SpscBus& to_engine, const auto& receive, const auto& payload) {
@@ -335,6 +340,10 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
                         "expected only final hedge unwind");
                 fill_hedge();
                 tick_books(close_at + 5 * kMs, {f()});
+                if (scheduled_liquidation) {
+                    tick_books(close_at + 6 * kMs, {f(), a(60), b(true)});
+                    Require(orders.empty(), "opened a new position after scheduled liquidation");
+                }
                 Require(end(), "could not send flat End");
                 return;
             }
@@ -376,7 +385,8 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
         });
     Require(result.ok != interrupted, "unexpected feed result: " + result.error);
     if (interrupted) {
-        Require(result.error.find("final trading window") != std::string::npos, "missing unfinished exit error");
+        const auto reason = scheduled_liquidation ? "scheduled portfolio liquidation" : "final trading window";
+        Require(result.error.find(reason) != std::string::npos, "missing unfinished exit error");
     }
     std::ifstream report(root / name / "1" / "summary.txt");
     const std::string summary((std::istreambuf_iterator<char>(report)), {});
@@ -491,6 +501,10 @@ int main(int argc, char** argv) {
         Episode{.name = "portfolio-final-end", .finish = Finish::BetweenLegs,
                 .interrupted = true, .delayed_event_fill = true, .portfolio = true},
         Episode{.name = "portfolio-flat", .finish = Finish::Flat, .delayed_event_fill = true, .portfolio = true},
+        Episode{.name = "portfolio-scheduled-flat", .finish = Finish::Flat, .delayed_event_fill = true,
+                .portfolio = true, .scheduled_liquidation = true},
+        Episode{.name = "portfolio-scheduled-incomplete", .finish = Finish::BetweenLegs, .interrupted = true,
+                .delayed_event_fill = true, .portfolio = true, .scheduled_liquidation = true},
         Episode{.name = "replacement-after-stale", .finish = Finish::EarlyEnd,
                 .delayed_event_fill = true, .portfolio = true, .replacement = ReplacementOutcome::Buy},
         Episode{.name = "replacement-hold-after-stale", .finish = Finish::EarlyEnd,

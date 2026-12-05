@@ -78,7 +78,7 @@ void ValidateSettings(const toml::table& table, const std::string& path, const s
     static const std::map<std::string, Keys> sections = {
         {"", {"strategy", "hedge_cost", "smile", "md_lag_ns", "delta_ns", "impact_lambda"}},
         {"strategy", {"entry_mode", "entry_allocation", "staged_entry", "exit_mode", "holding_seconds",
-            "portfolio_management", "portfolio_allow_replacement",
+            "portfolio_management", "portfolio_allow_replacement", "portfolio_liquidate_from_ns",
             "exit_pnl_buffer", "q", "kalman_r_floor", "edge_in", "edge_out", "qty", "position_limit",
             "allow_reduce_on_invalid_smile", "hedge_band", "hedge_spread_mode", "hedge_spread_window_days",
             "hedge_cost_ticks", "hedge_multiple", "hedge_max_residual_pct", "hedge_max_residual_delta",
@@ -94,7 +94,7 @@ void ValidateSettings(const toml::table& table, const std::string& path, const s
     for (const auto& [name, value] : table) {
         const std::string key(name.str());
         const std::string field = section.empty() ? key : section + "." + key;
-        if ((field == "delta_ns" || field == "md_lag_ns") &&
+        if ((field == "delta_ns" || field == "md_lag_ns" || field == "strategy.portfolio_liquidate_from_ns") &&
             !value.is_integer()) throw std::runtime_error(path + "." + field + " must be an integer");
         if (field == "strategy.mode" || field == "smile.dynamics.mode") {
             throw std::runtime_error(path + "." + field + ": use run.mode" +

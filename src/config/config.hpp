@@ -60,6 +60,7 @@ struct OptionEntrySettings {
     EntryAllocation entry_allocation = EntryAllocation::Single;
     PortfolioManagement portfolio_management = PortfolioManagement::Episode;
     bool portfolio_allow_replacement = true;
+    std::optional<std::uint64_t> portfolio_liquidate_from_ns;
     double holding_seconds = 0;
     double exit_pnl_buffer = 0;
     double option_multiplier = 1;

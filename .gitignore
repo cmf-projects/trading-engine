@@ -29,6 +29,7 @@ heaptrack*
 profiles/
 docs/*
 !/docs/TODO_HEDGE_BAND.md
+!/docs/TODO_PORTFOLIO_ENTRY.md
 !/docs/TODO_MULTI_STRATEGY_POPULATION.md
 !/docs/STRATEGY_FLOW.md
 !/docs/validation/
@@ -36,3 +37,4 @@ docs/*
 !/docs/validation/multi-strategy-xeur.md
 !/docs/validation/smile-dynamics-20260313.json
 !/docs/validation/smile-dynamics-20260316.md
+!/docs/PORTFOLIO_ENTRY_VALIDATION.md

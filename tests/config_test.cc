@@ -269,9 +269,11 @@ void TestPortfolioConfig() {
     const std::string portfolio = pnl + "entry_allocation='portfolio'\n";
     CHECK(load(portfolio).portfolio_management == te::PortfolioManagement::Episode);
     const auto rebalance = load(portfolio + "exit_mode='hold_vs_close'\nportfolio_management='rebalance'\n"
-                                          "portfolio_allow_replacement=false\n");
+                                          "portfolio_allow_replacement=false\n"
+                                          "portfolio_liquidate_from_ns=1775653200000000000\n");
     CHECK(rebalance.portfolio_management == te::PortfolioManagement::Rebalance);
     CHECK(!rebalance.portfolio_allow_replacement);
+    CHECK(rebalance.portfolio_liquidate_from_ns == 1775653200000000000ULL);
     for (const auto* original : {&legacy, &staged, &rebalance}) {
         std::ostringstream serialized;
         te::WriteConfig(serialized, *original);
@@ -279,6 +281,7 @@ void TestPortfolioConfig() {
         CHECK(roundtrip.entry_allocation == original->entry_allocation);
         CHECK(roundtrip.portfolio_management == original->portfolio_management);
         CHECK(roundtrip.portfolio_allow_replacement == original->portfolio_allow_replacement);
+        CHECK(roundtrip.portfolio_liquidate_from_ns == original->portfolio_liquidate_from_ns);
     }
     ExpectThrow(pnl + "entry_allocation='unknown'\n", "entry_allocation");
     ExpectThrow(base + "entry_allocation='portfolio'\n", "expected_pnl");
@@ -287,6 +290,8 @@ void TestPortfolioConfig() {
     ExpectThrow(portfolio + "portfolio_management='rebalance'\n", "hold_vs_close");
     ExpectThrow(portfolio + "portfolio_management='unknown'\n", "portfolio_management");
     ExpectThrow(pnl + "portfolio_management='episode'\n", "portfolio");
+    ExpectThrow(pnl + "portfolio_liquidate_from_ns=123\n", "portfolio");
+    ExpectThrow(portfolio + "portfolio_liquidate_from_ns=0\n", "portfolio_liquidate_from_ns");
 }
 
 
