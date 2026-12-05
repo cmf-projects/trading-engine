@@ -308,8 +308,8 @@ void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<
             << '\t' << (h ? h->p90 : NAN) << '\t' << (h ? h->p95 : NAN) << '\t' << (h ? h->elapsed_us : NAN)
             << '\t' << (h && h->few_expected_rebalances) << '\t' << (d ? d->hedge_cost_per_contract : NAN)
             << '\t';
-        if (d && d->holding_ns) {
-            out << *d->holding_ns;
+        if (d) {
+            out << d->horizon.holding_ns;
         }
         out << '\n';
     }

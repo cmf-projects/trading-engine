@@ -1546,7 +1546,7 @@ void TestEntryAndExitAroundLastTrade() {
         CHECK(tick(first_fill - step, {}).option == 1);
         CHECK(strategy.entry_decisions.contains(&call));
         if (strategy.entry_decisions.contains(&call)) {
-            CHECK(strategy.entry_decisions.at(&call).holding_ns == close_at - first_fill);
+            CHECK(strategy.entry_decisions.at(&call).horizon.holding_ns == close_at - first_fill);
         }
         CHECK(tick(entry_at, {}).option == (shared_cutoff ? 0 : 1));
         te::Position filled{.option = 1, .future = -1, .first_long_fill_ns = first_fill};

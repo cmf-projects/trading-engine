@@ -25,8 +25,7 @@ struct TouchOrder {
     transport::BusSide side = transport::BusSide::Unspecified;
     transport::BusPrice price;
     std::uint64_t qty = 0;
-    std::optional<std::uint64_t> entry_holding_ns{};
-    bool entry_expiry_limited = false;
+    std::optional<EntryHorizon> entry_horizon{};
 };
 
 struct LiveOrder {
@@ -36,8 +35,7 @@ struct LiveOrder {
     double decision_mid = NAN;
     std::uint64_t decision_time_ns = 0;
     std::uint64_t last_trade_ns = 0;
-    std::optional<std::uint64_t> entry_holding_ns{};
-    bool entry_expiry_limited = false;
+    std::optional<EntryHorizon> entry_horizon{};
 };
 
 void OrdersForTarget(const Target& want, const Position& have, const Book* option, const Book* future,

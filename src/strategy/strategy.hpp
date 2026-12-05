@@ -8,11 +8,17 @@
 
 #include "book/chain.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include <optional>
 
 namespace te {
+
+struct EntryHorizon {
+    std::uint64_t holding_ns;          // Duration from the first long fill.
+    std::uint64_t close_deadline_ns;   // Latest start of liquidation on the venue clock.
+};
 
 struct Position {
     int option = 0;
@@ -21,8 +27,11 @@ struct Position {
     // A reduction has left some of this option position open.
     bool option_partially_closed = false;
     // Forecast horizon of the IOC that opened this long position.
-    std::optional<std::uint64_t> entry_holding_ns{};
-    bool entry_expiry_limited = false;
+    std::optional<EntryHorizon> entry_horizon{};
+
+    [[nodiscard]] std::uint64_t LimitCloseDeadline(std::uint64_t current_deadline_ns) const {
+        return entry_horizon ? std::min(current_deadline_ns, entry_horizon->close_deadline_ns) : current_deadline_ns;
+    }
 };
 
 struct Target {
@@ -30,8 +39,7 @@ struct Target {
     double future = 0;
     // Books are borrowed from Market::chain for this tick.
     ChainQuote quote{};
-    std::optional<std::uint64_t> entry_holding_ns{};
-    bool entry_expiry_limited = false;
+    std::optional<EntryHorizon> entry_horizon{};
 };
 
 inline constexpr int kMaxFuturesOrderQuantity = 1'000'000'000;

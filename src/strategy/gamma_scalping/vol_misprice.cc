@@ -466,7 +466,6 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
         return {};
     }
     const auto holding_ns = std::min(requested_ns, available_ns);
-    const bool expiry_limited = manages_exit && requested_ns >= available_ns;
     market.holding_seconds = double(holding_ns) / kNanosecondsPerSecond;
     const double years = market.holding_seconds / kSecondsPerYear;
     if (years > expiry) {
@@ -521,7 +520,7 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
             }
             auto& decision = entry_decisions.emplace(
                 book, EntryDecision{*pnl, *rv, "outscored", {}, NAN, market.cost_per_contract,
-                                    market.holding_seconds, holding_ns, expiry_limited}).first->second;
+                                    market.holding_seconds, {holding_ns, deadline}}).first->second;
             const double futures_per_delta = entry.FuturesPerDelta(id, size);
             if (const auto limit = hedge_max_residual_delta) {
                 const auto initial = DecideDeltaHedge(*this, futures_per_delta, {greeks.delta(), greeks.gamma()},
@@ -588,13 +587,12 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     const int date = node ? node->expiry : expiry_date;
     const int maturity = quote.option_expiry ? quote.option_expiry : date;
     const int future_maturity = node && (filled.future != 0 || market.future_order_pending) ? node->future_expiry : 0;
-    const auto requested_ns = HoldingNanoseconds(entry.holding_seconds);
-    const auto holding_ns = filled.entry_holding_ns.value_or(requested_ns);
+    const auto holding_ns = filled.entry_horizon ? filled.entry_horizon->holding_ns
+                                                 : HoldingNanoseconds(entry.holding_seconds);
     const auto horizon_end = *first_fill + std::min(holding_ns, std::numeric_limits<std::uint64_t>::max() - *first_fill);
-    decision.deadline_ns = std::min(horizon_end, CloseDeadline(maturity, future_maturity));
+    const auto close_deadline = filled.LimitCloseDeadline(CloseDeadline(maturity, future_maturity));
+    decision.deadline_ns = std::min(horizon_end, close_deadline);
     const bool due = market.time_ns >= *decision.deadline_ns;
-    // The entry horizon reserves time for a hedge unwind even if no hedge was opened.
-    decision.expiry_limited_horizon_due = due && filled.entry_expiry_limited;
     decision.remaining_seconds = due ? 0 : (*decision.deadline_ns - market.time_ns) / 1e9;
     if (market.option_order_pending) {
         decision.reason = "option_ioc_pending";
@@ -965,9 +963,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     quoted_ = true;
     if (pnl_entry && winner) {
         target.option = EntryQuantity();
-        const auto& decision = entry_decisions.at(winner->book);
-        target.entry_holding_ns = decision.holding_ns;
-        target.entry_expiry_limited = decision.expiry_limited;
+        target.entry_horizon = entry_decisions.at(winner->book).horizon;
     } else if (!pnl_exit && !market.option_order_pending && (winner || managing)) {
         ApplyGap(*this, target, filter.level - fair_vol);
         if (pnl_entry) {

@@ -6,7 +6,7 @@ namespace te {
 namespace {
 
 void Push(std::vector<TouchOrder>& out, const Book* book, int diff,
-          std::optional<std::uint64_t> entry_holding_ns = {}, bool entry_expiry_limited = false) {
+          std::optional<EntryHorizon> entry_horizon = {}) {
     if (book == nullptr || diff == 0) {
         return;
     }
@@ -20,8 +20,7 @@ void Push(std::vector<TouchOrder>& out, const Book* book, int diff,
     order.side = buy ? transport::BusSide::Buy : transport::BusSide::Sell;
     order.price = touch.front().price;
     order.qty = static_cast<std::uint64_t>(diff > 0 ? diff : -diff);
-    order.entry_holding_ns = entry_holding_ns;
-    order.entry_expiry_limited = entry_expiry_limited;
+    order.entry_horizon = entry_horizon;
     out.push_back(std::move(order));
 }
 
@@ -29,7 +28,7 @@ void Push(std::vector<TouchOrder>& out, const Book* book, int diff,
 
 void OrdersForTarget(const Target& want, const Position& have, const Book* option, const Book* future,
                      std::vector<TouchOrder>& out) {
-    Push(out, option, want.option - have.option, want.entry_holding_ns, want.entry_expiry_limited);
+    Push(out, option, want.option - have.option, want.entry_horizon);
     Push(out, future, FuturesOrderQuantity(want.future - have.future));
 }
 
@@ -54,12 +53,10 @@ TradeApplication ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& orde
             }
             if (position.option <= 0) {
                 position.first_long_fill_ns.reset();
-                position.entry_holding_ns.reset();
-                position.entry_expiry_limited = false;
+                position.entry_horizon.reset();
             } else if (before <= 0) {
                 position.first_long_fill_ns = time_ns;
-                position.entry_holding_ns = order.entry_holding_ns;
-                position.entry_expiry_limited = order.entry_expiry_limited;
+                position.entry_horizon = order.entry_horizon;
             }
         } else {
             position.future += signed_qty;

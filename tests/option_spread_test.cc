@@ -139,7 +139,7 @@ void TestLedger() {
         forecast.rebalance = 25;
         forecast.closing = 75;
         strategy.entry_decisions.emplace(&book, te::VolMisprice::EntryDecision{
-            {202, -2, 5}, .2, "selected", forecast, 20, 1.25, 8.3, 8'300'000'000});
+            {202, -2, 5}, .2, "selected", forecast, 20, 1.25, 8.3, {8'300'000'000, 10'000'000'000}});
         const te::GammaQuote q{&book, 20260612, te::OptionRight::Call, 100, 100, 12, .2, {}};
         dump.NoteGamma(1, 112, std::span(&q, 1), strategy);
         dump.NoteFill(1, 120, 3, "future", 2, {11, 0}, {.option=false, .sign=1, .decision_mid=10});

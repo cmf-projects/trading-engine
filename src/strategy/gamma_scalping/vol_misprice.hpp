@@ -80,8 +80,7 @@ public:
         double expected_net_pnl = NAN;
         double hedge_cost_per_contract = NAN;
         double holding_seconds = NAN;
-        std::optional<std::uint64_t> holding_ns;
-        bool expiry_limited = false;
+        EntryHorizon horizon;
     };
     std::unordered_map<const Book*, EntryDecision> entry_decisions;
     struct ExitDecision {
@@ -90,7 +89,6 @@ public:
         std::optional<std::uint64_t> deadline_ns;
         double remaining_seconds = NAN;
         std::optional<OptionExitPnL> pnl;
-        bool expiry_limited_horizon_due = false;
     };
     std::optional<ExitDecision> exit_decision;
     [[nodiscard]] int EntryQuantity() const { return std::max(0, std::min(qty, position_limit)); }

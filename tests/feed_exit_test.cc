@@ -48,10 +48,11 @@ struct Episode {
     Finish finish;
     std::uint64_t holding_seconds = 3600;
     bool interrupted = false;
+    bool delayed_event_fill = false;
 };
 
 void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
-    const auto& [name, finish, holding_seconds, interrupted] = episode;
+    const auto& [name, finish, holding_seconds, interrupted, delayed_event_fill] = episode;
     te::Config cfg;
     cfg.uds_path = root / "venue.sock";
     cfg.population_id = name;
@@ -65,6 +66,7 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     cfg.entry_mode = te::EntryMode::ExpectedPnl;
     cfg.exit_mode = te::ExitMode::HoldVsClose;
     cfg.holding_seconds = holding_seconds;
+    cfg.step_ns = delayed_event_fill ? -1 : static_cast<std::int64_t>(kStep);
     cfg.rv_bars = 1;
     const bool unhedged = finish == Finish::Unhedged || finish == Finish::UnhedgedBeforeFill;
     cfg.hedge_band = unhedged ? 10 : .5;
@@ -75,9 +77,11 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     clock.Configure(cfg.market_time);
     const auto cutoff = clock.LastTrade(kDate);
     const auto entry_at = cutoff - 9'000 * kMs;
-    const auto delay = te::IocTiming::ForFeed(kStep, cfg.delta_ns).match_delay_ns;
-    const auto first_fill_at = entry_at + delay;
-    const auto close_at = std::min(cutoff - kStep - 2 * delay, first_fill_at + holding_seconds * 1'000 * kMs);
+    const auto timing = te::IocTiming::ForFeed(cfg.step_ns, cfg.delta_ns);
+    const auto delay = timing.match_delay_ns;
+    const auto first_fill_at = entry_at + (delayed_event_fill ? 400 * kMs : delay);
+    const auto reserved_exit = cutoff - timing.decision_interval_ns - 2 * delay;
+    const auto close_at = std::min(reserved_exit, first_fill_at + holding_seconds * 1'000 * kMs);
 
     std::filesystem::remove(cfg.uds_path);
     sockaddr_un address{};
@@ -155,14 +159,14 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
             Require(orders.empty(), "orders before RV was ready");
             tick(entry_at, {100, 40});
             queue_fill(kOption, BusSide::Buy);
-            tick(entry_at + delay, {100, 40});
+            tick(first_fill_at, {100, 40});
             if (!unhedged) {
                 queue_fill(kFuture, BusSide::Sell);
-                tick(entry_at + 2 * delay, {100, 40});
+                tick(first_fill_at + delay, {100, 40});
             }
             Require(orders.empty(), "unexpected order after entry");
             if (finish != Finish::EarlyEnd) {
-                const auto last_entry_tick = entry_at + (unhedged ? delay : 2 * delay);
+                const auto last_entry_tick = first_fill_at + (unhedged ? 0 : delay);
                 for (auto time = last_entry_tick + kStep; time < close_at; time += kStep) {
                     tick(time, {100, 40});
                     Require(orders.empty(), "closed before the entry horizon");
@@ -231,6 +235,12 @@ int main(int argc, char** argv) {
                 .holding_seconds = 8, .interrupted = true},
         Episode{"unhedged-exact-deadline-filled", Finish::Unhedged, 8},
         Episode{"unhedged-ordinary-horizon", Finish::UnhedgedBeforeFill, 2},
+        Episode{.name = "event-late-fill-deadline", .finish = Finish::UnhedgedBeforeFill,
+                .holding_seconds = 8, .interrupted = true, .delayed_event_fill = true},
+        Episode{.name = "event-late-fill-flat", .finish = Finish::Unhedged,
+                .holding_seconds = 8, .delayed_event_fill = true},
+        Episode{.name = "event-late-fill-ordinary", .finish = Finish::UnhedgedBeforeFill,
+                .holding_seconds = 2, .delayed_event_fill = true},
     };
     for (const auto& episode : cases) {
         try {
