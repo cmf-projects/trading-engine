@@ -2302,6 +2302,75 @@ void TestIocUsesTheSelectedMaturity() {
     }
 }
 
+void TestGapReversalDrainsBothLegsBeforeReentry() {
+    for (const int sign : {-1, 1}) {
+        auto strategy = MakeStrategy();
+        strategy.qty = strategy.position_limit = 4;
+        strategy.fair_vol = .20;
+        auto future = MakeBook(100, 100);
+        auto option = MakeBook(Premium(.24), Premium(.24));
+        future.component_id = "future";
+        future.bid_time_ns = future.ask_time_ns = 0;
+        option.component_id = "option";
+        const auto chain = MakeChain(future, option);
+        te::Market market{chain};
+        const auto quote_vol = [&](double vol) {
+            const auto price = Grid(Premium(vol));
+            option.bids.front().price = option.asks.front().price = price;
+            strategy.filter.level = vol;
+            strategy.filter.variance = 0;
+        };
+        const double opposite = .20 + sign * .04;
+        const double original = .20 - sign * .04;
+        quote_vol(original);
+        CHECK(strategy.OnTick(market, {}).option == 4 * sign);
+
+        te::Position filled{.option = 4 * sign, .future = -2.0 * sign};
+        quote_vol(opposite);
+        const auto close = strategy.OnTick(market, filled);
+        CHECK(close.option == 0 && close.quote.option == &option);
+
+        te::LiveOrder option_ioc{.option = true, .sign = -sign, .leaves = 4};
+        transport::BusTrade report;
+        report.exec_type = transport::BusExecType::Fill;
+        report.qty = 1;
+        report.leaves = 3;
+        te::ApplyOwnTrade(report, option_ioc, filled, market.time_ns);
+        market.option_order_pending = true;
+        market.accounted_position = te::Position{.option = 0, .future = filled.future};
+        CHECK(strategy.OnTick(market, filled).option == 0);
+
+        report.exec_type = transport::BusExecType::Cancel;
+        te::ApplyOwnTrade(report, option_ioc, filled, market.time_ns);
+        market.option_order_pending = false;
+        market.accounted_position.reset();
+        quote_vol(original);
+        CHECK(strategy.OnTick(market, filled).option == 0);
+
+        option_ioc.leaves = 3;
+        report.exec_type = transport::BusExecType::Fill;
+        report.qty = 3;
+        report.leaves = 0;
+        te::ApplyOwnTrade(report, option_ioc, filled, market.time_ns);
+        quote_vol(opposite);
+        const auto flatten = strategy.OnTick(market, filled);
+        CHECK(flatten.option == 0 && flatten.future == 0);
+
+        market.future_order_pending = true;
+        market.accounted_position = te::Position{};
+        CHECK(strategy.OnTick(market, filled).option == 0);
+        filled.future = 0;
+        CHECK(strategy.OnTick(market, filled).option == 0);
+
+        market.future_order_pending = false;
+        market.accounted_position.reset();
+        quote_vol(.20);
+        CHECK(strategy.OnTick(market, filled).option == 0);
+        quote_vol(opposite);
+        CHECK(strategy.OnTick(market, filled).option == -4 * sign);
+    }
+}
+
 void TestPendingGapExitKeepsItsContract() {
     const auto option = [](double strike, double iv, std::string id) {
         const double mid = te::PriceGreeks(te::OptionRight::Call, {100, strike, iv, 1, 1}).price;
@@ -2418,6 +2487,7 @@ int main() {
     TestOpenPositionDoesNotSwitchStrike();
     TestIocUsesTheSelectedMaturity();
     TestPendingGapExitKeepsItsContract();
+    TestGapReversalDrainsBothLegsBeforeReentry();
     TestMissingBookKeepsPosition();
     TestSmileRestrictsNewExposure(true);
     TestSmileRestrictsNewExposure(false);

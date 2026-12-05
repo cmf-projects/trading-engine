@@ -110,6 +110,7 @@ void VolMisprice::InitializeSmile(const SmileSettings& s) {
 }
 
 void VolMisprice::Reset() {
+    gap_close_sign_ = 0;
     option_component_id_.clear();
     diagnostic_filters_.clear();
     exit_decision.reset();
@@ -663,6 +664,9 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     const bool update_market = future && (!pnl_entry || fresh_forward);
     const bool can_choose = position.option == 0 && position.future == 0 &&
                             !market.option_order_pending && !market.future_order_pending;
+    if (can_choose) {
+        gap_close_sign_ = 0;
+    }
     const bool managing = position.option != 0 && strike > 0.0;
     const double forward = future ? 0.5 * (future->bid + future->ask) : 0.0;
     double cost_ticks = hedge_cost_ticks;
@@ -908,8 +912,11 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         ApplyGap(*this, target, filter.level - fair_vol);
         if (pnl_entry) {
             target.option = std::clamp(target.option, std::min(0, position.option), std::max(0, position.option));
-        } else if ((position.option > 0 && target.option < 0) ||
-                   (position.option < 0 && target.option > 0)) {
+        }
+        const bool reversing = !pnl_entry && ((position.option > 0 && target.option < 0) ||
+                                               (position.option < 0 && target.option > 0));
+        const int position_sign = (position.option > 0) - (position.option < 0);
+        if (reversing || (gap_close_sign_ != 0 && gap_close_sign_ == position_sign)) {
             target.option = 0;
         }
         if (restricted) {
@@ -918,6 +925,9 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
                 ? std::clamp(requested, std::min(0, position.option), std::max(0, position.option))
                 : position.option;
             blocked_option_targets += target.option != requested;
+        }
+        if (reversing && target.option == 0) {
+            gap_close_sign_ = position_sign;
         }
     }
     if (managing && (!pnl_entry || fresh_forward)) {

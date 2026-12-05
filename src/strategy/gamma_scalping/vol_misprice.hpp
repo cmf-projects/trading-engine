@@ -189,6 +189,8 @@ private:
     std::map<int, std::map<std::pair<double, OptionRight>, QuoteVolFilter>> diagnostic_filters_;
     [[nodiscard]] SideLevel& FindSide(std::string_view component_id, double strike, OptionRight side);
 
+    // Complete the close across partial fills and IOC retries before choosing again.
+    int gap_close_sign_ = 0;
     bool quoted_ = false;
     bool has_mid_ = false;
     double last_mid_ = 0;
