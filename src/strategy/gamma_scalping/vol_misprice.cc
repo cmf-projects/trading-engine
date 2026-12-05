@@ -587,7 +587,7 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     const int date = node ? node->expiry : expiry_date;
     const int maturity = quote.option_expiry ? quote.option_expiry : date;
     const int future_maturity = node && (filled.future != 0 || market.future_order_pending) ? node->future_expiry : 0;
-    const auto holding_ns = HoldingNanoseconds(entry.holding_seconds);
+    const auto holding_ns = filled.entry_holding_ns.value_or(HoldingNanoseconds(entry.holding_seconds));
     const auto horizon_end = *first_fill + std::min(holding_ns, std::numeric_limits<std::uint64_t>::max() - *first_fill);
     decision.deadline_ns = std::min(horizon_end, CloseDeadline(maturity, future_maturity));
     const bool due = market.time_ns >= *decision.deadline_ns;
@@ -961,6 +961,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     quoted_ = true;
     if (pnl_entry && winner) {
         target.option = EntryQuantity();
+        target.entry_holding_ns = entry_decisions.at(winner->book).holding_ns;
     } else if (!pnl_exit && !market.option_order_pending && (winner || managing)) {
         ApplyGap(*this, target, filter.level - fair_vol);
         if (pnl_entry) {

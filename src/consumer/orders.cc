@@ -5,7 +5,8 @@
 namespace te {
 namespace {
 
-void Push(std::vector<TouchOrder>& out, const Book* book, int diff) {
+void Push(std::vector<TouchOrder>& out, const Book* book, int diff,
+          std::optional<std::uint64_t> entry_holding_ns = {}) {
     if (book == nullptr || diff == 0) {
         return;
     }
@@ -19,6 +20,7 @@ void Push(std::vector<TouchOrder>& out, const Book* book, int diff) {
     order.side = buy ? transport::BusSide::Buy : transport::BusSide::Sell;
     order.price = touch.front().price;
     order.qty = static_cast<std::uint64_t>(diff > 0 ? diff : -diff);
+    order.entry_holding_ns = entry_holding_ns;
     out.push_back(std::move(order));
 }
 
@@ -26,7 +28,7 @@ void Push(std::vector<TouchOrder>& out, const Book* book, int diff) {
 
 void OrdersForTarget(const Target& want, const Position& have, const Book* option, const Book* future,
                      std::vector<TouchOrder>& out) {
-    Push(out, option, want.option - have.option);
+    Push(out, option, want.option - have.option, want.entry_holding_ns);
     Push(out, future, FuturesOrderQuantity(want.future - have.future));
 }
 
@@ -51,8 +53,10 @@ TradeApplication ApplyOwnTrade(const transport::BusTrade& trade, LiveOrder& orde
             }
             if (position.option <= 0) {
                 position.first_long_fill_ns.reset();
+                position.entry_holding_ns.reset();
             } else if (before <= 0) {
                 position.first_long_fill_ns = time_ns;
+                position.entry_holding_ns = order.entry_holding_ns;
             }
         } else {
             position.future += signed_qty;

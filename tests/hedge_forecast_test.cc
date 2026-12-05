@@ -100,6 +100,26 @@ void AnalyticalFindsInteriorNoTradeInterval() {
     CHECK(result && result->initial == 0 && std::abs(result->volume - (1 - no_trade)) < 1e-5);
 }
 
+void FullResidualPercentageAllowsZeroTurnover() {
+    const te::Black76 option{100, 115, .2, 1, 1};
+    const auto greeks = te::PriceDeltaGamma(te::OptionRight::Put, option);
+    const te::HedgeContract put{option, te::OptionRight::Put, 1, greeks.delta, greeks.gamma,
+                                te::FrozenSmileDynamics{{.04, 0, 0, 0, .2}, 0, 0}};
+    const te::HedgeForecastMarket market{100, .3, 61, 1, 1, 1};
+    const te::HedgeCostSettings settings{true, te::HedgeCostMethod::Analytical, 1, 60, 42};
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = 0;
+    policy.hedge_multiple = 100;
+    policy.hedge_max_residual_pct = 100;
+    const auto forecast = [&] { return te::ForecastHedges(std::span(&put, 1), market, policy, settings).front(); };
+    const auto capped = forecast();
+    CHECK(capped && capped->count == 0 && capped->volume == 0 && capped->total() == 0);
+
+    policy.hedge_max_residual_delta = .55;
+    const auto tighter = forecast();
+    CHECK(tighter && tighter->initial == 1 && tighter->closing == 1);
+}
+
 void EffectiveGreeksFindInteriorNoTradeInterval() {
     const te::Black76 option{100, 265.85353826426433, 1, 1, 1};
     const auto greeks = te::PriceDeltaGamma(te::OptionRight::Put, option);
@@ -686,6 +706,7 @@ int main() {
     Edges();
     AnalyticalSplitsCellsAtHedgeBoundary();
     AnalyticalFindsInteriorNoTradeInterval();
+    FullResidualPercentageAllowsZeroTurnover();
     EffectiveGreeksFindInteriorNoTradeInterval();
     FixedBandPreservesTransitionMass();
     CostsOnlySkipsZeroTariffTurnover();

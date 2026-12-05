@@ -308,21 +308,45 @@ struct OrderBoundary {
     int next_order;
 };
 
+// Nearby inventories share dyadic samples. Limit the retained values even
+// when a loose interval enclosure requires many subdivisions.
+template <typename Cache, typename Key, typename Compute>
+auto BoundaryValue(Cache& cache, Key key, const Compute& compute) {
+    if (const auto found = cache.find(key); found != cache.end())
+        return found->second;
+    auto value = compute();
+    if (cache.size() < 8'192)
+        cache.emplace(key, value);
+    return value;
+}
+
 template <typename SampleAt, typename ConstantOrder>
-void FindOrderBoundaries(double left, double right, DeltaGamma left_greeks, DeltaGamma right_greeks,
+bool FindOrderBoundaries(double left, double right, DeltaGamma left_greeks, DeltaGamma right_greeks,
                          int before, int after, const SampleAt& sample_at, const ConstantOrder& constant,
-                         std::vector<OrderBoundary>& boundaries, int depth) {
+                         std::vector<OrderBoundary>& boundaries, int depth, int& remaining_nodes) {
+    if (remaining_nodes == 0)
+        return false;
+    --remaining_nodes;
     if (before == after && constant(left, right, left_greeks, right_greeks, before))
-        return;
+        return true;
     const double middle = std::midpoint(left, right);
     if (depth == 0) {
         if (before != after)
             boundaries.push_back({middle, after});
-        return;
+        return true;
     }
     const auto [greeks, order] = sample_at(middle);
-    FindOrderBoundaries(left, middle, left_greeks, greeks, before, order, sample_at, constant, boundaries, depth - 1);
-    FindOrderBoundaries(middle, right, greeks, right_greeks, order, after, sample_at, constant, boundaries, depth - 1);
+    return FindOrderBoundaries(left, middle, left_greeks, greeks, before, order, sample_at, constant,
+                               boundaries, depth - 1, remaining_nodes) &&
+           FindOrderBoundaries(middle, right, greeks, right_greeks, order, after, sample_at, constant,
+                               boundaries, depth - 1, remaining_nodes);
+}
+
+bool InsideFullDeltaCap(double position, double max_abs_delta, const HedgeBandPolicy& policy) {
+    // With zero inventory the residual is the same delta used by the percentage cap.
+    // Check the dynamic band separately, with the lower bound on gamma.
+    return position == 0 && !policy.UsesFixedHedgeBand() && policy.hedge_max_residual_pct == 100 &&
+           (!policy.hedge_max_residual_delta || max_abs_delta <= std::max(.5, *policy.hedge_max_residual_delta));
 }
 
 // For vanilla Black–76, delta is monotone in forward and gamma peaks at d1 = -IV*sqrt(T).
@@ -337,8 +361,10 @@ bool ConstantVanillaOrder(double position, double scale, DeltaGamma a, DeltaGamm
     const double min_residual = smallest_abs(a_residual, b_residual);
     const double max_residual = std::max(std::abs(a_residual), std::abs(b_residual));
     if (order == 0) {
+        const double band_delta = InsideFullDeltaCap(position, max_residual, policy)
+            ? max_residual : smallest_abs(delta_a, delta_b);
         const double min_band = policy.Band(std::abs(scale) * std::min(a.gamma, b.gamma),
-                                           smallest_abs(delta_a, delta_b), market.tick, market.cost_ticks);
+                                           band_delta, market.tick, market.cost_ticks);
         return max_residual <= min_band || max_residual < .5 || min_residual >= kMaxFuturesOrderQuantity + .5;
     }
     const double max_band = policy.Band(std::abs(scale) * max_gamma,
@@ -432,7 +458,9 @@ bool ConstantEffectiveOrder(const GreekBounds& bounds, double position, double s
     const Range residual = delta + position;
     const Range abs_residual = Abs(residual);
     if (order == 0) {
-        const double band = policy.Band(abs_gamma.low, abs_delta.low, market.tick, market.cost_ticks);
+        const double band_delta = InsideFullDeltaCap(position, abs_delta.high, policy)
+            ? abs_delta.high : abs_delta.low;
+        const double band = policy.Band(abs_gamma.low, band_delta, market.tick, market.cost_ticks);
         return abs_residual.high <= band || abs_residual.high < .5 ||
                abs_residual.low >= kMaxFuturesOrderQuantity + .5;
     }
@@ -644,34 +672,29 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
             // neighbouring inventories. Reuse greeks and CDFs on the dyadic grid.
             std::map<double, DeltaGamma> samples;
             std::map<std::pair<double, double>, std::optional<GreekBounds>> effective_bounds;
-            const auto bound_effective = [&](double a, double b) -> const auto& {
-                auto [at, inserted] = effective_bounds.try_emplace({a, b});
-                if (inserted) {
-                    at->second = BoundEffectiveGreeks(c, market.forward, log_strike, remaining, discount,
+            const auto bound_effective = [&](double a, double b) {
+                return BoundaryValue(effective_bounds, std::pair{a, b}, [&] {
+                    return BoundEffectiveGreeks(c, market.forward, log_strike, remaining, discount,
                         {log_mean + (i + a) * width, log_mean + (i + b) * width});
-                }
-                return at->second;
+                });
             };
             std::map<double, SourceWeights> boundary_weights;
-            const auto weights_below = [&](double offset) -> const auto& {
-                auto [at, inserted] = boundary_weights.try_emplace(offset);
-                if (inserted) {
+            const auto weights_below = [&](double offset) {
+                return BoundaryValue(boundary_weights, offset, [&] {
+                    SourceWeights weights{};
                     const double sigma = first ? 1. : kBinnedStddev;
                     for (int j = first_source; j <= last_source; ++j) {
                         if (offset == -.5)
                             continue;
                         const double cdf = offset == .5 ? upper_cdf(j)
                             : NormalCdf((i - j + offset) * kCellWidth / sigma);
-                        at->second[j - first_source] = cdf - lower_cdf(j);
+                        weights[j - first_source] = cdf - lower_cdf(j);
                     }
-                }
-                return at->second;
+                    return weights;
+                });
             };
             const auto sample = [&](double offset) {
-                auto [at, inserted] = samples.try_emplace(offset);
-                if (inserted)
-                    at->second = greeks_at(i + offset);
-                return at->second;
+                return BoundaryValue(samples, offset, [&] { return greeks_at(i + offset); });
             };
             const int sources = last_source - first_source + 1;
             const double band = std::max(.5, policy.Band(0, 0, market.tick, market.cost_ticks));
@@ -680,6 +703,9 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
                                [&](double offset) { return scale * sample(offset).delta; },
                                weights_below, priced, out);
             if (!fixed_cell_priced) {
+                // Bound the work of a loose interval enclosure while retaining
+                // full depth for narrow crossings. Reject an unresolved forecast.
+                int remaining_nodes = 1 << 20;
                 for (const auto& [position, mass] : incoming) {
                     const auto order_for = [&](DeltaGamma greeks) {
                         return DecideDeltaHedge(policy, scale, greeks, position, market.tick, market.cost_ticks).order;
@@ -700,7 +726,7 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
                     const int depth = first ? 22 : 13;
                     const auto constant = [&](double a, double b, DeltaGamma ga, DeltaGamma gb, int order) {
                         if (c.dynamics) {
-                            const auto& bounds = bound_effective(a, b);
+                            const auto bounds = bound_effective(a, b);
                             return bounds && ConstantEffectiveOrder(*bounds, position, scale, policy, market, order);
                         }
                         const double max_gamma = i + a <= gamma_peak && gamma_peak <= i + b
@@ -708,9 +734,10 @@ bool PriceAnalytical(const HedgeContract& c, const HedgeForecastMarket& market, 
                         return ConstantVanillaOrder(position, scale, ga, gb, max_gamma, policy, market, order);
                     };
                     boundaries.clear();
-                    FindOrderBoundaries(-.5, 0., left, center, left_order, middle_order, sample_at, constant, boundaries, depth);
-                    FindOrderBoundaries(0., .5, center, right, middle_order, right_order, sample_at, constant, boundaries, depth);
-                    if (!valid)
+                    if (!FindOrderBoundaries(-.5, 0., left, center, left_order, middle_order, sample_at, constant,
+                                             boundaries, depth, remaining_nodes) ||
+                        !FindOrderBoundaries(0., .5, center, right, middle_order, right_order, sample_at, constant,
+                                             boundaries, depth, remaining_nodes) || !valid)
                         return false;
                     double allocated = 0;
                     int order = left_order;

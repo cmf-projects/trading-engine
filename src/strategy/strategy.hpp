@@ -20,6 +20,8 @@ struct Position {
     std::optional<std::uint64_t> first_long_fill_ns{};
     // A reduction has left some of this option position open.
     bool option_partially_closed = false;
+    // Forecast horizon of the IOC that opened this long position.
+    std::optional<std::uint64_t> entry_holding_ns{};
 };
 
 struct Target {
@@ -27,6 +29,7 @@ struct Target {
     double future = 0;
     // Books are borrowed from Market::chain for this tick.
     ChainQuote quote{};
+    std::optional<std::uint64_t> entry_holding_ns{};
 };
 
 inline constexpr int kMaxFuturesOrderQuantity = 1'000'000'000;
