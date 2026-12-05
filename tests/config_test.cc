@@ -67,6 +67,7 @@ mode = "frozen"
 entry_mode = "expected_pnl"
 holding_seconds = 123456.78901234567
 exit_mode = "hold_vs_close"
+staged_entry = true
 exit_pnl_buffer = 1.25
 kalman_r_floor = 0.000004
 hedge_spread_mode = "p90"
@@ -100,6 +101,7 @@ model_path = '/tmp/model "quoted".json'
     CHECK(result.has_strategy && !result.full_diagnostics);
     CHECK(source.kalman_r_floor == 0.000004 && result.kalman_r_floor == source.kalman_r_floor);
     CHECK(result.exit_mode == te::ExitMode::HoldVsClose && result.exit_pnl_buffer == 1.25);
+    CHECK(result.staged_entry);
     CHECK(result.uds_path == source.uds_path && result.dataset == source.dataset);
     CHECK(result.fut_dataset == source.fut_dataset && result.opt_dataset == source.opt_dataset);
     CHECK(result.class_code == "XEUR" && result.sec_code == "EUCO" && result.tick_size == "0.0001");
@@ -231,10 +233,13 @@ void TestEntryConfig() {
     CHECK(cfg.entry_mode == te::EntryMode::ExpectedPnl && cfg.holding_seconds == 3600);
     CHECK(cfg.OptionExitCommission("A") == .5 && cfg.OptionExitCommission("B") == 0);
     CHECK(cfg.exit_mode == te::ExitMode::IvGap && cfg.exit_pnl_buffer == 0);
+    CHECK(!cfg.staged_entry);
     const std::string hold = "entry_mode='expected_pnl'\nholding_seconds=3600\nexit_mode='hold_vs_close'\n";
     const auto exit = load(hold + "exit_pnl_buffer=1.25");
     CHECK(exit.exit_mode == te::ExitMode::HoldVsClose && exit.exit_pnl_buffer == 1.25);
     ExpectThrow(base + "exit_mode='hold_vs_close'", "requires entry_mode expected_pnl");
+    ExpectThrow(base + "staged_entry=true", "staged_entry");
+    ExpectThrow(base + hold + "staged_entry='true'", "staged_entry");
     ExpectThrow(base + "exit_mode='typo'", "exit_mode");
     for (const auto* invalid : {"-1", "nan", "inf", "'money'"}) {
         ExpectThrow(base + hold + "exit_pnl_buffer=" + invalid, "exit_pnl_buffer");

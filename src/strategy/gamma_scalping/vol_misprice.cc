@@ -22,6 +22,16 @@ std::uint64_t HoldingNanoseconds(double seconds) {
     return ns >= static_cast<double>(max) ? max : static_cast<std::uint64_t>(ns);
 }
 
+std::uint64_t HoldingEnd(const Position& position, std::uint64_t first_fill, double holding_seconds) {
+    const auto duration = position.entry_horizon ? position.entry_horizon->holding_ns
+                                                : HoldingNanoseconds(holding_seconds);
+    return first_fill + std::min(duration, std::numeric_limits<std::uint64_t>::max() - first_fill);
+}
+
+int QuantityAtAsk(const Book& book, int remaining) {
+    return static_cast<int>(std::min<std::uint64_t>(book.asks.front().qty, remaining));
+}
+
 struct Touch {
     double bid = 0;
     double ask = 0;
@@ -121,6 +131,7 @@ void VolMisprice::InitializeSmile(const SmileSettings& s) {
 void VolMisprice::Reset() {
     gap_close_sign_ = 0;
     option_component_id_.clear();
+    staged_entry_.reset();
     diagnostic_filters_.clear();
     exit_decision.reset();
     entry_decisions.clear();
@@ -161,6 +172,7 @@ void VolMisprice::BindExpiry(const Chain& chain, int day, std::uint64_t now) {
         expiry = 0;
         strike = 0;
         option_component_id_.clear();
+        staged_entry_.reset();
         right = OptionRight::Call;
         filter = {};
         sides_.clear();
@@ -485,8 +497,8 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
             continue;
         }
         const auto consider = [&](OptionRight side, const Book* book, double tick) {
-            if (!book || book->asks.empty() ||
-                book->asks.front().qty < static_cast<unsigned>(size)) {
+            if (!book || book->asks.empty() || book->asks.front().qty == 0 ||
+                (!entry.staged_entry && book->asks.front().qty < static_cast<unsigned>(size))) {
                 return;
             }
             const auto quote = OptionSpreadAt(*book, tick, now, svi_max_quote_age_ns);
@@ -587,9 +599,7 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     const int date = node ? node->expiry : expiry_date;
     const int maturity = quote.option_expiry ? quote.option_expiry : date;
     const int future_maturity = node && (filled.future != 0 || market.future_order_pending) ? node->future_expiry : 0;
-    const auto holding_ns = filled.entry_horizon ? filled.entry_horizon->holding_ns
-                                                 : HoldingNanoseconds(entry.holding_seconds);
-    const auto horizon_end = *first_fill + std::min(holding_ns, std::numeric_limits<std::uint64_t>::max() - *first_fill);
+    const auto horizon_end = HoldingEnd(filled, *first_fill, entry.holding_seconds);
     const auto close_deadline = filled.LimitCloseDeadline(CloseDeadline(maturity, future_maturity));
     decision.deadline_ns = std::min(horizon_end, close_deadline);
     const bool due = market.time_ns >= *decision.deadline_ns;
@@ -720,6 +730,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     if (can_choose) {
         gap_close_sign_ = 0;
     }
+    if (can_choose || position.option >= EntryQuantity() || position.option_partially_closed ||
+        market.option_sell_pending) {
+        staged_entry_.reset();
+    }
     const bool managing = position.option != 0 && strike > 0.0;
     const double forward = future ? 0.5 * (future->bid + future->ask) : 0.0;
     double cost_ticks = hedge_cost_ticks;
@@ -781,6 +795,9 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     const auto evaluate = [&](const RawSviSmile* smile, bool restricted) {
         if (evaluate_exit) {
             EvaluateLongExit(target, market, position, quote, forecast_market(), smile, restricted);
+            if (target.option < position.option) {
+                staged_entry_.reset();
+            }
         }
     };
     // A held spline option can use the last two-sided forward to observe its exit signal.
@@ -964,6 +981,11 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
     if (pnl_entry && winner) {
         target.option = EntryQuantity();
         target.entry_horizon = entry_decisions.at(winner->book).horizon;
+        if (entry.staged_entry) {
+            const auto& book = *winner->book;
+            target.option = QuantityAtAsk(book, target.option);
+            staged_entry_ = StagedEntry{*TopPrice(book.asks, quote.option_tick), *book.ask_time_ns};
+        }
     } else if (!pnl_exit && !market.option_order_pending && (winner || managing)) {
         ApplyGap(*this, target, filter.level - fair_vol);
         if (pnl_entry) {
@@ -984,6 +1006,26 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
         if (reversing && target.option == 0) {
             gap_close_sign_ = position_sign;
+        }
+    }
+    if (target.option < position.option) {
+        staged_entry_.reset();
+    }
+    if (staged_entry_ && managing && position.option > 0 && touched_current && fresh_forward && !restricted &&
+        !market.option_order_pending && !market.future_order_pending && position.first_long_fill_ns &&
+        (!pnl_exit || exit_decision->reason == "hold_pnl")) {
+        const auto holding_end = HoldingEnd(position, *position.first_long_fill_ns, entry.holding_seconds);
+        const auto deadline = position.LimitCloseDeadline(
+            std::min(holding_end, CloseDeadline(quote.option_expiry, pnl_exit ? node->future_expiry : 0)));
+        const auto& book = *quote.option;
+        const auto ask = TopPrice(book.asks, quote.option_tick);
+        if (market.time_ns < deadline && ioc_timing.match_delay_ns < deadline - market.time_ns && ask &&
+            *ask <= staged_entry_->limit && book.ask_time_ns && *book.ask_time_ns > staged_entry_->last_ask_ns) {
+            const int remaining = EntryQuantity() - accounted.option;
+            if (remaining > 0) {
+                target.option = accounted.option + QuantityAtAsk(book, remaining);
+                staged_entry_->last_ask_ns = *book.ask_time_ns;
+            }
         }
     }
     if (managing && (!pnl_entry || fresh_forward)) {

@@ -2649,6 +2649,82 @@ void TestPendingGapExitKeepsItsContract() {
     }
 }
 
+void TestStagedLongEntry() {
+    auto strategy = MakeStrategy();
+    strategy.strike = 0;
+    strategy.qty = strategy.position_limit = 100;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+    strategy.entry.staged_entry = true;
+    strategy.entry.holding_seconds = 3600;
+    strategy.entry.hedge_cost.enabled = false;
+    strategy.fair_vol = .30;
+    const double premium = Premium(.2);
+    auto future = MakeBook(100, 100);
+    auto option = MakeBook(premium, premium);
+    option.asks.front().qty = 20;
+    const auto chain = MakeChain(future, option);
+    te::Market market{chain, 100};
+    te::Position filled;
+    const auto refresh = [&](double ask) {
+        future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = ++market.time_ns;
+        option.asks.front().price = Grid(ask);
+    };
+    refresh(premium);
+    const auto open = strategy.OnTick(market, filled);
+    CHECK(open.option == 20 && open.quote.option == &option && open.entry_horizon);
+    if (!open.entry_horizon) return;
+    te::LiveOrder buy{.option = true, .sign = 1, .leaves = 20, .entry_horizon = open.entry_horizon};
+    transport::BusTrade fill;
+    fill.exec_type = transport::BusExecType::Fill;
+    fill.qty = 10;
+    fill.leaves = 10;
+    CHECK(te::ApplyOwnTrade(fill, buy, filled, market.time_ns) == te::TradeApplication::Applied);
+    const auto first_fill = filled.first_long_fill_ns;
+    market.option_order_pending = true;
+    auto accounted = filled;
+    accounted.option += 10;
+    market.accounted_position = accounted;
+    CHECK(strategy.OnTick(market, filled).option == 20);
+    fill.exec_type = transport::BusExecType::Cancel;
+    CHECK(te::ApplyOwnTrade(fill, buy, filled, market.time_ns) == te::TradeApplication::Applied);
+    market.option_order_pending = false;
+    market.accounted_position.reset();
+    CHECK(strategy.OnTick(market, filled).option == 10);
+    refresh(premium + kTick);
+    CHECK(strategy.OnTick(market, filled).option == 10);
+
+    auto closing = strategy;
+    closing.fair_vol = .10;
+    refresh(premium);
+    CHECK(closing.OnTick(market, filled).option == 0);
+    closing.fair_vol = .30;
+    refresh(premium);
+    CHECK(closing.OnTick(market, filled).option == 10);
+    auto near_deadline = strategy;
+    near_deadline.ioc_timing.match_delay_ns = 2;
+    market.time_ns = *first_fill + open.entry_horizon->holding_ns - 3;
+    refresh(premium);
+    CHECK(near_deadline.OnTick(market, filled).option == 10);
+    market.time_ns = *first_fill + 10;
+
+    for (int expected : {30, 50, 70, 90, 100}) {
+        refresh(premium);
+        const auto target = strategy.OnTick(market, filled);
+        CHECK(target.option == expected && target.quote.option == &option);
+        CHECK(!target.entry_horizon);
+        const auto qty = static_cast<std::uint64_t>(expected - filled.option);
+        te::LiveOrder slice{.option = true, .sign = 1, .leaves = qty};
+        fill.exec_type = transport::BusExecType::Fill;
+        fill.qty = qty;
+        fill.leaves = 0;
+        CHECK(te::ApplyOwnTrade(fill, slice, filled, market.time_ns) == te::TradeApplication::Applied);
+        CHECK(filled.first_long_fill_ns == first_fill);
+    }
+    refresh(premium);
+    CHECK(strategy.OnTick(market, filled).option == 100);
+}
+
 }  // namespace
 
 int main() {
@@ -2690,6 +2766,7 @@ int main() {
     TestForecastRebalanceAgainstOrder();
     TestHedgePointValues();
     TestExpectedPnlEntry();
+    TestStagedLongEntry();
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();
     TestIocUsesTheSelectedMaturity();

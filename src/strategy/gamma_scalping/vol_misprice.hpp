@@ -179,6 +179,11 @@ private:
     };
     std::vector<SideLevel> sides_;
     std::string option_component_id_;
+    struct StagedEntry {
+        double limit;
+        std::uint64_t last_ask_ns;
+    };
+    std::optional<StagedEntry> staged_entry_;
     // Read by GammaQuotes immediately after this tick. Keys refer to slot-owned books.
     std::unordered_map<const Book*, double> observed_iv_;
     struct CandidateGreeks {

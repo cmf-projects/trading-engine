@@ -40,6 +40,7 @@ struct OptionEntrySettings {
     double futures_fee_per_contract = 0;
     EntryMode entry_mode = EntryMode::IvGap;
     ExitMode exit_mode = ExitMode::IvGap;
+    bool staged_entry = false;
     double holding_seconds = 0;
     double exit_pnl_buffer = 0;
     double option_multiplier = 1;

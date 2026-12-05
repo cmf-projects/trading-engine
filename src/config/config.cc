@@ -219,6 +219,13 @@ Config LoadConfig(const std::string& path) {
         } else if (entry != "iv_gap") {
             throw std::runtime_error("toml: entry_mode must be iv_gap or expected_pnl");
         }
+        if (const auto setting = (*strategy)["staged_entry"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || (enabled->get() && cfg.entry_mode != EntryMode::ExpectedPnl)) {
+                throw std::runtime_error("toml: staged_entry must be a boolean and requires expected_pnl when enabled");
+            }
+            cfg.staged_entry = enabled->get();
+        }
         if (strategy->contains("holding_seconds") || cfg.entry_mode == EntryMode::ExpectedPnl) {
             number("holding_seconds", cfg.holding_seconds);
             if (!std::isfinite(cfg.holding_seconds) || cfg.holding_seconds <= 0) {
@@ -415,6 +422,9 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
         };
         if (cfg.holding_seconds > 0) {
             strategy.insert("holding_seconds", cfg.holding_seconds);
+        }
+        if (cfg.staged_entry) {
+            strategy.insert("staged_entry", true);
         }
         if (cfg.hedge_max_residual_pct) {
             strategy.insert("hedge_max_residual_pct", *cfg.hedge_max_residual_pct);
