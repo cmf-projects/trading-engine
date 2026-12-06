@@ -239,7 +239,7 @@ Status OrderState::AppendOrders(transport::BusOrderBatch& batch, std::uint64_t t
             return Err("portfolio futures order must use the episode hedge");
         }
         const auto leg = DescribeEncoded(intention.component_id, 1.0);
-        if (leg && !clock.CanTrade(leg->expiry, intention.option, time_ns, delay)) {
+        if (!clock.CanTrade(leg ? leg->expiry : 0, intention.option, time_ns, delay)) {
             continue;
         }
         transport::BusOrder order;
@@ -461,11 +461,11 @@ Status Decide(SlotRuntime& state, std::uint64_t now, int day, const WorkerTeam* 
     auto& orders = state.orders;
     const bool pnl_exit = strategy.entry.exit_mode == ExitMode::HoldVsClose;
     if (pnl_exit && orders.filled.option != 0 && orders.option_expiry > 0 &&
-        !strategy.clock.CanTrade(orders.option_expiry, true, now)) {
+        !strategy.clock.BeforeLastTrade(orders.option_expiry, true, now)) {
         return Err("last trading time passed with an open option position");
     }
     if (pnl_exit && orders.filled.future != 0 && orders.future_expiry > 0 &&
-        !strategy.clock.CanTrade(orders.future_expiry, false, now)) {
+        !strategy.clock.BeforeLastTrade(orders.future_expiry, false, now)) {
         return Err("last trading time passed with an open futures hedge");
     }
     const bool portfolio = strategy.entry.entry_allocation == EntryAllocation::Portfolio;

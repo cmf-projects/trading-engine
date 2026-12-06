@@ -21,6 +21,8 @@ struct MarketTimeSettings {
     std::vector<int> closed_dates;
     std::optional<int> option_last_trade_minute;
     std::optional<int> future_last_trade_minute;
+    std::optional<int> option_open_minute;
+    std::optional<int> option_close_minute;
 };
 
 struct IocTiming {
@@ -28,7 +30,7 @@ struct IocTiming {
     std::uint64_t decision_interval_ns = 0;
 
     [[nodiscard]] static IocTiming ForFeed(std::int64_t step_ns, std::uint64_t delay_ns);
-    [[nodiscard]] std::uint64_t CloseDeadline(std::uint64_t cutoff) const;
+    [[nodiscard]] std::uint64_t CloseDeadline(std::uint64_t cutoff, int match_count = 1) const;
 };
 
 struct TradingInterval {
@@ -40,13 +42,17 @@ public:
     void Configure(const MarketTimeSettings&);
     [[nodiscard]] std::uint64_t Expiry(int date, bool option = true) const;
     [[nodiscard]] std::uint64_t LastTrade(int date, bool option = true) const;
+    // The contract cutoff is independent of recurring session hours.
+    [[nodiscard]] bool BeforeLastTrade(int date, bool option, std::uint64_t now, std::uint64_t delay = 0) const;
     [[nodiscard]] bool CanTrade(int date, bool option, std::uint64_t now, std::uint64_t delay = 0) const;
+    [[nodiscard]] bool CanLiquidate(int option_expiry, int future_expiry, std::uint64_t now,
+                                    std::uint64_t match_delay) const;
     [[nodiscard]] double Tenor(int date, std::uint64_t now, bool option = true) const;
     [[nodiscard]] double AnnualTradingSeconds() const { return annual_trading_seconds_; }
     [[nodiscard]] std::vector<TradingInterval> TradingIntervals(std::uint64_t now, double seconds) const;
-    // Keeps calendar session boundaries even when sessions form a continuous interval.
-    [[nodiscard]] std::vector<TradingInterval> TradingSessions(std::uint64_t now, double seconds,
-                                                             std::size_t max_sessions) const;
+    // The caller caps seconds by the contract deadlines. Window ends reserve time for both IOCs.
+    [[nodiscard]] std::vector<TradingInterval> LiquidationSessions(std::uint64_t now, double seconds,
+                                                                 std::size_t max_sessions, const IocTiming&) const;
     [[nodiscard]] double TradingSeconds(std::uint64_t now, double seconds) const;
     [[nodiscard]] bool SameSession(std::uint64_t first, std::uint64_t second) const;
 
@@ -57,10 +63,16 @@ private:
     [[nodiscard]] Days Day(std::uint64_t) const;
     [[nodiscard]] bool IsTradingDay(Days) const;
 
+    [[nodiscard]] std::vector<TradingInterval> Sessions(std::uint64_t now, double seconds,
+                                                        std::size_t max_sessions, const IocTiming* liquidation) const;
+    [[nodiscard]] int OptionOpen() const { return settings_.option_open_minute.value_or(settings_.open_minute); }
+    [[nodiscard]] int OptionClose() const { return settings_.option_close_minute.value_or(settings_.close_minute); }
+
     MarketTimeSettings settings_;
     const std::chrono::time_zone* zone_ = nullptr;
     double annual_trading_seconds_ = kSecondsPerYear;
     bool continuous_ = true;
+    bool option_continuous_ = true;
 };
 
 }  // namespace te

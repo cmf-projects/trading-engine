@@ -3264,6 +3264,98 @@ void TestPortfolioAdaptiveExit() {
     CHECK(economic_close.option_orders.size() == 1 && economic_close.option_orders.front().reason == "close_pnl");
 }
 
+void TestAdaptivePortfolioOptionSession() {
+    auto strategy = MakeStrategy();
+    strategy.strike = 0;
+    strategy.expiry_date = 20260619;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.entry_allocation = te::EntryAllocation::Portfolio;
+    strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+    strategy.entry.portfolio_adaptive_exit = true;
+    strategy.entry.holding_seconds = 3600;
+    strategy.entry.hedge_cost.enabled = false;
+    strategy.ioc_timing = te::IocTiming::ForFeed(1'000'000'000, 1'000'000'000);
+    te::MarketTimeSettings hours;
+    hours.open_minute = 9 * 60;
+    hours.close_minute = 17 * 60;
+    hours.option_open_minute = 10 * 60;
+    hours.option_close_minute = 15 * 60;
+    hours.weekdays_only = true;
+    hours.sessions_per_year = 252;
+    hours.closed_dates = {20260615};
+    strategy.clock.Configure(hours);
+
+    constexpr auto second = te::kNanosecondsPerSecond;
+    constexpr auto hour = 3600 * second;
+    constexpr auto minute = hour / 60;
+    const auto friday_close = strategy.clock.Expiry(20260612) + 15 * hour;
+    const auto tuesday_open = strategy.clock.Expiry(20260616) + 10 * hour;
+    const auto now = friday_close - 30 * minute;
+    auto future = MakeBook(100, 100);
+    auto option = MakeBook(Premium(.20), Premium(.20));
+    option.component_id = "A";
+    const te::Leg legs[] = {
+        {&future, kTick, te::LegKind::Future, strategy.expiry_date, 0},
+        {&option, kTick, te::LegKind::Call, strategy.expiry_date, 100},
+    };
+    const auto chain = te::BuildChain(legs, true);
+    const auto refresh = [&](auto time) {
+        future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = time;
+        return te::Market{chain, time};
+    };
+    const te::Position held{.option = 1, .first_long_fill_ns = now - 2 * hour,
+        .entry_horizon = te::EntryHorizon{hour, strategy.CloseDeadline(strategy.expiry_date, strategy.expiry_date)},
+        .option_legs = {{"A", 1}}};
+    for (int i = 60; i > 0; --i) {
+        future.bids.front().price = future.asks.front().price = Grid(i % 2 == 0 ? 100 : 100.5);
+        (void)strategy.OnTick(refresh(now - i * minute), {});
+    }
+    future.bids.front().price = future.asks.front().price = Grid(100);
+
+    auto same_day = strategy;
+    same_day.entry.portfolio_liquidate_from_ns = friday_close + hour;
+    auto gated = same_day;
+    gated.entry.portfolio_adaptive_entry = true;
+    const auto purchase = gated.OnTick(refresh(now), {});
+    CHECK(purchase.option_orders.size() == 1 && gated.adaptive_entry_stats.checked == 1);
+    const auto accepted = std::ranges::find(gated.portfolio_decisions, "buy",
+                                             &te::VolMisprice::PortfolioDecision::result);
+    CHECK(accepted != gated.portfolio_decisions.end());
+    if (accepted != gated.portfolio_decisions.end()) CHECK(accepted->adaptive_entry_seconds == 1798);
+
+    CHECK(same_day.OnTick(refresh(now), held).option_orders.empty());
+    CHECK(same_day.exit_decision && same_day.exit_decision->reason == "hold_pnl" &&
+          same_day.exit_decision->remaining_seconds == 1798);
+
+    CHECK(strategy.OnTick(refresh(now), held).option_orders.empty());
+    const auto& exit = strategy.exit_decision;
+    CHECK(exit && exit->reason == "hold_pnl" && exit->pnl && exit->forecast_rv &&
+          exit->remaining_seconds == double(tuesday_open + hour - now) / second);
+    if (exit && exit->pnl && exit->forecast_rv) {
+        const auto quotes = strategy.GammaQuotes({chain, now});
+        CHECK(quotes.size() == 1 && quotes.front().greeks.value);
+        const double variance = std::pow(*exit->forecast_rv, 2) * (4.5 * 3600) /
+                                strategy.clock.AnnualTradingSeconds();
+        if (quotes.size() == 1 && quotes.front().greeks.value) {
+            const auto& quote = quotes.front();
+            const auto greeks = te::PriceGreeks(quote.right,
+                {quote.forward, quote.strike, quote.iv, strategy.expiry, strategy.discount});
+            CHECK(Near(exit->pnl->gamma_pnl, .5 * greeks.gamma * 100 * 100 * variance, 1e-9));
+            CHECK(Near(exit->pnl->theta_cost,
+                       std::abs(greeks.theta) * exit->remaining_seconds / te::kSecondsPerYear, 1e-9));
+        }
+    }
+
+    // Even apparently fresh books cannot trigger an option order during the futures-only session.
+    const auto after_option_close = friday_close + 2 * minute;
+    auto hedged = held;
+    hedged.future = -3;
+    const auto rebalance = strategy.OnTick(refresh(after_option_close), hedged);
+    CHECK(rebalance.option_orders.empty() && !strategy.exit_decision);
+    CHECK(rebalance.future > hedged.future);
+    CHECK(gated.OnTick(refresh(after_option_close), {}).option_orders.empty());
+}
+
 void TestPortfolioExitOnInvalidSmile() {
     auto strategy = MakeStrategy();
     strategy.strike = 0;
@@ -3382,6 +3474,7 @@ int main() {
     TestPortfolioRebalance();
     TestPortfolioRollingExit();
     TestPortfolioAdaptiveExit();
+    TestAdaptivePortfolioOptionSession();
     TestPortfolioExitOnInvalidSmile();
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();

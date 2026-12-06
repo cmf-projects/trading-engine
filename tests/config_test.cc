@@ -200,7 +200,64 @@ void TestMarketTime() {
     const auto market_time = te::LoadConfig(saved).market_time;
     CHECK(market_time.closed_dates == std::vector<int>{20260615});
     CHECK(market_time.option_last_trade_minute == 900 && market_time.future_last_trade_minute == 900);
+    CHECK(!market_time.option_open_minute && !market_time.option_close_minute);
     ::unlink(saved.c_str());
+
+    const std::string base = "uds_path='/tmp/x'\npopulation_id='test'\n[market_time]\n"
+                             "open_minute=540\nclose_minute=1020\nweekdays_only=true\n"
+                             "sessions_per_year=252\nclosed_dates=[20260615]\n";
+    ExpectThrow(base + "option_open_minute=1441", "option_open_minute");
+    ExpectThrow(base + "option_close_minute=539", "option session");
+    ExpectThrow(base + "option_open_minute=900\noption_close_minute=900", "option session");
+    const auto with_options = WriteTemp(base + "option_open_minute=600\noption_close_minute=900");
+    auto split = te::LoadConfig(with_options);
+    ::unlink(with_options.c_str());
+    std::ostringstream saved_split;
+    te::WriteConfig(saved_split, split);
+    const auto split_saved = WriteTemp(saved_split.str());
+    split = te::LoadConfig(split_saved);
+    ::unlink(split_saved.c_str());
+    CHECK(split.market_time.option_open_minute == 600 && split.market_time.option_close_minute == 900);
+    clock.Configure(split.market_time);
+
+    constexpr auto second = te::kNanosecondsPerSecond;
+    constexpr auto delay = 2 * second;
+    const auto option_open = timestamp(12, 10);
+    const auto option_close = timestamp(12, 15);
+    const auto future_close = timestamp(12, 17);
+    CHECK(!clock.CanTrade(0, true, option_open - 1, delay));
+    CHECK(clock.CanTrade(0, true, option_open, delay));
+    CHECK(clock.CanTrade(0, true, option_close - delay - 1, delay));
+    CHECK(!clock.CanTrade(0, true, option_close - delay, delay));
+    CHECK(!clock.CanTrade(0, true, option_close));
+    CHECK(clock.CanTrade(0, false, option_close, delay));
+    CHECK(clock.BeforeLastTrade(20260619, true, option_close, delay));
+    CHECK(!clock.CanTrade(0, true, timestamp(13, 11)));
+    CHECK(!clock.CanTrade(0, false, timestamp(15, 11)));
+
+    const te::IocTiming timing{delay, second};
+    const auto windows = clock.LiquidationSessions(option_close - 60 * second, 5 * 86400., 2, timing);
+    CHECK(windows.size() == 2);
+    if (windows.size() == 2) {
+        CHECK(windows[0].open == 0 && windows[0].close == 57);
+        CHECK(windows[1].open == double(timestamp(16, 10) - (option_close - 60 * second)) / second);
+    }
+    CHECK(clock.AnnualTradingSeconds() == 252 * 8 * 3600);
+    CHECK(clock.TradingSeconds(option_close, 3600) == 3600);
+
+    split.market_time.option_close_minute = 1080;
+    clock.Configure(split.market_time);
+    CHECK(clock.CanLiquidate(0, 0, future_close - 2 * delay - 1, delay));
+    CHECK(!clock.CanLiquidate(0, 0, future_close - 2 * delay, delay));
+    const auto future_limited = clock.LiquidationSessions(future_close - 60 * second, 120, 1, timing);
+    CHECK(future_limited.size() == 1 && future_limited.front().close == 55);
+    const auto strict = clock.LiquidationSessions(future_close - 60 * second, 120, 1, {delay, 0});
+    CHECK(strict.size() == 1 && std::abs(strict.front().close - (56 - 1e-9)) < 1e-12);
+
+    const auto midnight = timestamp(13, 0);
+    const te::MarketTime continuous;
+    CHECK(continuous.CanLiquidate(0, 0, midnight - second, delay));
+    CHECK(continuous.TradingSeconds(midnight - second, 10) == 10);
 }
 
 void TestEntryConfig() {
@@ -490,6 +547,18 @@ void TestPopulationExample() {
     for (size_t i = 0; i < slots.size(); ++i) CHECK(EffectiveText(rerun.slots[i]) == EffectiveText(slots[i]));
 }
 
+void TestPopulationOptionHours() {
+    const std::string variant = "[strategies.gamma.variants.a]\nslot_id=1\n";
+    const auto population = PopulationFrom(shared + "[population.market_time]\n"
+        "option_open_minute=480\noption_close_minute=1140\n"
+        "[run]\nmode='train'\ndump_dir='d'\n" + variant);
+    const auto& settings = population.slots.front().market_time;
+    CHECK(settings.option_open_minute == 480 && settings.option_close_minute == 1140);
+    const auto round_trip = PopulationFrom(PopulationText(population));
+    const auto& saved = round_trip.slots.front().market_time;
+    CHECK(saved.option_open_minute == 480 && saved.option_close_minute == 1140);
+}
+
 void TestAdaptiveExitPopulationVariant() {
     const auto population = PopulationFrom(shared +
         "[run]\nmode='train'\ndump_dir='d'\n[strategies.gamma]\nstrategy.entry_mode='expected_pnl'\n"
@@ -644,6 +713,7 @@ int main() {
     TestSmileCombinations();
     TestMissingFile();
     TestPopulationExample();
+    TestPopulationOptionHours();
     TestAdaptiveExitPopulationVariant();
     TestPopulationInheritance();
     TestPopulationWorkers();

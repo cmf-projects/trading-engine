@@ -87,7 +87,7 @@ VolMisprice::ExitDecision VolMisprice::SelectAdaptivePortfolioHorizon(
 
     const double max_horizon = std::min(expiry * kSecondsPerYear,
                                        double(deadline - now - delay) / kNanosecondsPerSecond);
-    const auto sessions = clock.TradingSessions(now, max_horizon, 2);
+    const auto sessions = clock.LiquidationSessions(now, max_horizon, 2, ioc_timing);
     auto horizons = AdaptiveExitHorizons(sessions);
     std::ranges::sort(horizons);
     const double annual_seconds = clock.AnnualTradingSeconds();
@@ -97,11 +97,8 @@ VolMisprice::ExitDecision VolMisprice::SelectAdaptivePortfolioHorizon(
     const double opening_threshold = std::max(entry.entry_pnl_buffer, entry.adaptive_exit_min_gain.value_or(0));
     double best_gain = -std::numeric_limits<double>::infinity();
     for (const double seconds : std::ranges::subrange(horizons.begin(), std::unique(horizons.begin(), horizons.end()))) {
-        if (seconds <= 0) continue;
-        double trading_seconds = 0;
-        for (const auto& session : sessions) {
-            trading_seconds += std::max(0., std::min(seconds, session.close) - session.open);
-        }
+        if (seconds <= 0 || (opening_cost && seconds < double(delay) / kNanosecondsPerSecond)) continue;
+        const double trading_seconds = clock.TradingSeconds(now, seconds);
         const auto rv = adaptive_exit_variance_.ForecastRv(now, bar_ns, trading_seconds, annual_seconds);
         if (!rv) continue;
         const auto option = PriceLongOption(forecast.forward, exposure.gamma, exposure.annual_theta,
@@ -225,9 +222,9 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
             ++blocked_option_targets;
         }
     };
-    const bool option_trade = clock.CanTrade(node->expiry, true, now, delay);
-    const bool can_consider_buys = portfolio_close_reason_.empty() && !restricted && matches_before(entry_end) && option_trade &&
-        (!liquidate_from || matches_before(*liquidate_from)) &&
+    const bool liquidation_trade = clock.CanLiquidate(node->expiry, node->future_expiry, now, delay);
+    const bool can_consider_buys = portfolio_close_reason_.empty() && !restricted && matches_before(entry_end) &&
+        liquidation_trade && (!liquidate_from || matches_before(*liquidate_from)) &&
         !market.option_order_pending && !market.future_order_pending && Pos(forecast.forward, fair_vol);
     const int free = std::max(0, EntryQuantity() - accounted.option);
     const bool scan_buys = can_consider_buys && (free > 0 || (rebalance && entry.portfolio_allow_replacement));
@@ -268,7 +265,8 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
     const double years = forecast.holding_seconds / kSecondsPerYear;
     const double risk_years = clock.TradingSeconds(now, forecast.holding_seconds) / clock.AnnualTradingSeconds();
     const bool can_price = Pos(forecast.forward, fair_vol, years) && risk_years > 0;
-    const bool compare_episode_exit = economic_exit && !rebalance && filled.option > 0 && portfolio_close_reason_.empty();
+    const bool compare_episode_exit = economic_exit && !rebalance && filled.option > 0 &&
+                                      portfolio_close_reason_.empty() && liquidation_trade;
     const AdaptiveReview review{now / kMinuteNs, filled.option, filled.future,
                                 market.option_order_pending, market.future_order_pending};
     const bool compare_adaptive_exit = compare_episode_exit && adaptive_exit &&
@@ -343,7 +341,7 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
             }
         }
     }
-    if (adaptive_exit && (!adaptive_inputs_ready || marked_quantity != filled.option)) {
+    if (adaptive_exit && (!liquidation_trade || !adaptive_inputs_ready || marked_quantity != filled.option)) {
         portfolio_adaptive_review_.reset();
     }
     if (filled.option > 0) {
@@ -355,24 +353,28 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
             live_hedge_band = hedge.band;
             hedge_greeks.mode = "portfolio";
             hedge_greeks.value = Black76Greeks{.delta = exposure.delta, .gamma = exposure.gamma};
-            if (!market.future_order_pending && (now < cutoff || filled.future != 0)) {
+            if (!market.future_order_pending && (now < cutoff || filled.future != 0) &&
+                clock.CanTrade(node->future_expiry, false, now, delay)) {
                 target.future = filled.future + hedge.order;
             }
         } else {
             portfolio_status = "missing_held_greeks";
         }
     }
-    if (gap_close_signal) request_voluntary_close("close_iv_gap");
+    if (gap_close_signal && liquidation_trade) request_voluntary_close("close_iv_gap");
     const auto sell_all = [&] {
         replacement_.reset();
         portfolio_status = portfolio_close_reason_;
-        if (!option_trade) {
-            if (economic_exit && filled.option > 0) {
+        if (!clock.CanTrade(node->expiry, true, now, delay)) {
+            if (economic_exit && filled.option > 0 && !clock.BeforeLastTrade(node->expiry, true, now, delay)) {
                 auto& decision = exit_decision.emplace();
                 decision.instrument = "portfolio";
                 decision.reason = "option_close_window_missed";
                 decision.deadline_ns = end;
             }
+            return;
+        }
+        if (!liquidation_trade && (portfolio_close_reason_ == "close_pnl" || portfolio_close_reason_ == "close_iv_gap")) {
             return;
         }
         if (!can_reduce) {
@@ -469,7 +471,7 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
                            entry.option_entry_commission);
     };
     bool pruned_buy = false;
-    if (rebalance && !hedge_required && can_reduce && option_trade) {
+    if (rebalance && !hedge_required && can_reduce && liquidation_trade) {
         for (const auto& leg : legs) {
             if (!leg.pnl || leg.free_to_sell <= 0 || !FreshBid(leg, now, svi_max_quote_age_ns)) continue;
             const auto state = portfolio_quotes_.find(leg.book->component_id);

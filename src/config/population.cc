@@ -64,9 +64,9 @@ void ValidatePopulation(const toml::table& population) {
         throw std::runtime_error("population.step_ns must be an integer");
     if (population.contains("market_time")) {
         const auto& clock = Table(population, "market_time", "population.market_time");
-        CheckKeys(clock, {"timezone", "open_minute",
-            "close_minute", "option_expiry_minute", "option_last_trade_minute", "future_expiry_minute",
-            "future_last_trade_minute", "weekdays_only", "sessions_per_year", "closed_dates"}, "population.market_time.");
+        CheckKeys(clock, {"timezone", "open_minute", "close_minute", "option_open_minute", "option_close_minute",
+            "option_expiry_minute", "option_last_trade_minute", "future_expiry_minute", "future_last_trade_minute",
+            "weekdays_only", "sessions_per_year", "closed_dates"}, "population.market_time.");
         for (const auto& [key, value] : clock) {
             if (key.str().ends_with("_minute") && !value.is_integer())
                 throw std::runtime_error("population.market_time." + std::string(key.str()) + " must be an integer");

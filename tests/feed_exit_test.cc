@@ -45,11 +45,12 @@ struct Episode {
     ReplacementOutcome replacement = ReplacementOutcome::None;
     PortfolioRegression regression = PortfolioRegression::None;
     bool scheduled_liquidation = false;
+    bool daily_session_gap = false;
 };
 
 void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     const auto& [name, finish, holding_seconds, interrupted, delayed_event_fill,
-                 portfolio, replacement, regression, scheduled_liquidation] = episode;
+                 portfolio, replacement, regression, scheduled_liquidation, daily_session_gap] = episode;
     te::Config cfg;
     cfg.uds_path = root / "venue.sock";
     cfg.population_id = name;
@@ -59,6 +60,7 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     cfg.market_time.timezone = "Europe/Berlin";
     cfg.market_time.option_expiry_minute = cfg.market_time.future_expiry_minute = 960;
     cfg.market_time.option_last_trade_minute = cfg.market_time.future_last_trade_minute = 900;
+    if (daily_session_gap) cfg.market_time.option_close_minute = 840;
     cfg.has_strategy = true;
     cfg.entry_mode = te::EntryMode::ExpectedPnl;
     cfg.exit_mode = te::ExitMode::HoldVsClose;
@@ -93,10 +95,13 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     te::MarketTime clock;
     clock.Configure(cfg.market_time);
     const auto cutoff = clock.LastTrade(kDate);
-    const auto entry_at = cutoff - 9'000 * kMs;
+    const auto friday_option_close = clock.Expiry(kDate) - (3 * 24 + 2) * 3'600'000 * kMs;
+    const auto entry_at = (daily_session_gap ? friday_option_close : cutoff) - 9'000 * kMs;
     const auto timing = te::IocTiming::ForFeed(cfg.step_ns, cfg.delta_ns);
     const auto delay = timing.match_delay_ns;
-    const auto first_fill_at = entry_at + (delayed_event_fill ? 400 * kMs : delay);
+    // A valid Friday buy can be reported on a tick after the option session closes.
+    const auto first_fill_at = daily_session_gap ? friday_option_close + delay
+        : entry_at + (delayed_event_fill ? 400 * kMs : delay);
     const auto reserved_exit = cutoff - timing.decision_interval_ns - 2 * delay;
     const auto close_at = scheduled_liquidation ? entry_at + 2'000 * kMs
                                                : std::min(reserved_exit, first_fill_at + holding_seconds * 1'000 * kMs);
@@ -485,6 +490,7 @@ int main(int argc, char** argv) {
         Episode{.name = "between-legs", .finish = Finish::BetweenLegs, .interrupted = true},
         Episode{"flat", Finish::Flat},
         Episode{"early-end", Finish::EarlyEnd},
+        Episode{.name = "daily-session-gap", .finish = Finish::EarlyEnd, .daily_session_gap = true},
         Episode{"unhedged", Finish::Unhedged},
         Episode{.name = "unhedged-before-fill", .finish = Finish::UnhedgedBeforeFill, .interrupted = true},
         Episode{.name = "unhedged-exact-deadline", .finish = Finish::UnhedgedBeforeFill,

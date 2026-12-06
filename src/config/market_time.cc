@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
 #include <limits>
+#include <stdexcept>
 
 namespace te {
 namespace {
@@ -24,6 +24,9 @@ void MarketTime::Configure(const MarketTimeSettings& settings) {
         settings.sessions_per_year <= 0 || settings.sessions_per_year > 366) {
         throw std::runtime_error("invalid market_time session, expiry or sessions_per_year");
     }
+    if (!valid_cutoff(OptionOpen()) || !valid_cutoff(OptionClose()) || OptionClose() <= OptionOpen()) {
+        throw std::runtime_error("invalid market_time option session");
+    }
     const auto valid_last_trade = [](std::optional<int> minute, int expiry) {
         return !minute || (*minute >= 0 && *minute <= expiry);
     };
@@ -38,8 +41,9 @@ void MarketTime::Configure(const MarketTimeSettings& settings) {
             throw std::runtime_error("invalid market_time.closed_dates entry");
         }
     }
-    continuous_ = settings.open_minute == 0 && settings.close_minute == 1440 &&
-                  !settings.weekdays_only && settings.closed_dates.empty();
+    const bool all_days = !settings.weekdays_only && settings.closed_dates.empty();
+    continuous_ = all_days && settings.open_minute == 0 && settings.close_minute == 1440;
+    option_continuous_ = all_days && OptionOpen() == 0 && OptionClose() == 1440;
     annual_trading_seconds_ = settings.sessions_per_year * (settings.close_minute - settings.open_minute) * 60;
 }
 
@@ -93,9 +97,11 @@ IocTiming IocTiming::ForFeed(std::int64_t step_ns, std::uint64_t delay_ns) {
     return {steps <= max / step ? steps * step : max, step};
 }
 
-std::uint64_t IocTiming::CloseDeadline(std::uint64_t cutoff) const {
-    const auto last_send = cutoff - std::min(cutoff, match_delay_ns);
-    return last_send - std::min(last_send, decision_interval_ns);
+std::uint64_t IocTiming::CloseDeadline(std::uint64_t cutoff, int match_count) const {
+    for (int match = 0; match < match_count; ++match) {
+        cutoff -= std::min(cutoff, match_delay_ns);
+    }
+    return cutoff - std::min(cutoff, decision_interval_ns);
 }
 
 std::uint64_t MarketTime::Expiry(int date, bool option) const {
@@ -108,9 +114,26 @@ std::uint64_t MarketTime::LastTrade(int date, bool option) const {
     return Timestamp(date, minute);
 }
 
-bool MarketTime::CanTrade(int date, bool option, std::uint64_t now, std::uint64_t delay) const {
+bool MarketTime::BeforeLastTrade(int date, bool option, std::uint64_t now, std::uint64_t delay) const {
     const auto cutoff = LastTrade(date, option);
     return date == 0 || (now < cutoff && delay < cutoff - now);
+}
+
+bool MarketTime::CanTrade(int date, bool option, std::uint64_t now, std::uint64_t delay) const {
+    if (!BeforeLastTrade(date, option, now, delay)) return false;
+    if (option ? option_continuous_ : continuous_) return true;
+    const auto day = Day(now);
+    const auto time = Time(now);
+    if (!IsTradingDay(day) || time < ToSystem(day, option ? OptionOpen() : settings_.open_minute)) return false;
+    const auto left = duration_cast<nanoseconds>(ToSystem(day, option ? OptionClose() : settings_.close_minute) - time);
+    return left.count() > 0 && delay < static_cast<std::uint64_t>(left.count());
+}
+
+bool MarketTime::CanLiquidate(int option_expiry, int future_expiry, std::uint64_t now,
+                              std::uint64_t match_delay) const {
+    return match_delay <= std::numeric_limits<std::uint64_t>::max() / 2 &&
+           CanTrade(option_expiry, true, now, match_delay) &&
+           CanTrade(future_expiry, false, now, 2 * match_delay);
 }
 
 double MarketTime::Tenor(int date, std::uint64_t now, bool option) const {
@@ -126,23 +149,42 @@ std::vector<TradingInterval> MarketTime::TradingIntervals(std::uint64_t now, dou
     if (continuous_) {
         return {{0, seconds}};
     }
-    return TradingSessions(now, seconds, std::numeric_limits<std::size_t>::max());
+    return Sessions(now, seconds, std::numeric_limits<std::size_t>::max(), nullptr);
 }
 
-std::vector<TradingInterval> MarketTime::TradingSessions(std::uint64_t now, double seconds,
-                                                        std::size_t max_sessions) const {
+std::vector<TradingInterval> MarketTime::LiquidationSessions(std::uint64_t now, double seconds,
+                                                             std::size_t max_sessions, const IocTiming& timing) const {
+    return Sessions(now, seconds, max_sessions, &timing);
+}
+
+std::vector<TradingInterval> MarketTime::Sessions(std::uint64_t now, double seconds,
+                                                 std::size_t max_sessions, const IocTiming* liquidation) const {
     if (!(seconds > 0 && std::isfinite(seconds)) || max_sessions == 0) {
         return {};
     }
     std::vector<TradingInterval> out;
     const auto first = Time(now);
+    const int open_minute = liquidation ? std::max(settings_.open_minute, OptionOpen()) : settings_.open_minute;
     for (auto day = Day(now);; day += std::chrono::days{1}) {
-        const double open = duration<double>(ToSystem(day, settings_.open_minute) - first).count();
+        const double open = duration<double>(ToSystem(day, open_minute) - first).count();
         if (open >= seconds) {
             break;
         }
         if (IsTradingDay(day)) {
-            const double close = duration<double>(ToSystem(day, settings_.close_minute) - first).count();
+            const auto future_close = ToSystem(day, settings_.close_minute);
+            double close = duration<double>(future_close - first).count();
+            if (liquidation) {
+                const IocTiming timing{liquidation->match_delay_ns,
+                                       std::max(std::uint64_t{1}, liquidation->decision_interval_ns)};
+                const auto last_decision = [&](sys_seconds end, int matches) {
+                    const auto cutoff = duration_cast<nanoseconds>(end.time_since_epoch()).count();
+                    if (cutoff <= 0) return 0.;
+                    const auto deadline = timing.CloseDeadline(static_cast<std::uint64_t>(cutoff), matches);
+                    return duration<double>(Time(deadline) - first).count();
+                };
+                if (!continuous_) close = last_decision(future_close, 2);
+                if (!option_continuous_) close = std::min(close, last_decision(ToSystem(day, OptionClose()), 1));
+            }
             if (std::max(0., open) < std::min(seconds, close)) {
                 out.push_back({std::max(0., open), std::min(seconds, close)});
                 if (out.size() == max_sessions) break;

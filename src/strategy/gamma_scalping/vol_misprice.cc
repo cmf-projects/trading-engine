@@ -535,8 +535,7 @@ std::uint64_t VolMisprice::CloseDeadline(int option_expiry, int future_expiry) c
         return option_deadline;
     }
     // The first tick that reports the option fill can also send the futures close.
-    const auto future_deadline = ioc_timing.CloseDeadline(future_cutoff);
-    return std::min(option_deadline, future_deadline - std::min(future_deadline, ioc_timing.match_delay_ns));
+    return std::min(option_deadline, ioc_timing.CloseDeadline(future_cutoff, 2));
 }
 
 bool VolMisprice::EntryDeltaAllowed(double futures_per_delta, DeltaGamma greeks, double filled_futures,
@@ -569,7 +568,7 @@ std::optional<VolMisprice::OptionChoice> VolMisprice::ChooseLongOption(
     const int size = EntryQuantity();
     if (size == 0 || !Pos(forward, fair_vol, market.holding_seconds, expiry) ||
         !node.future->fresh(now, svi_max_quote_age_ns) ||
-        !clock.CanTrade(node.expiry, true, now, ioc_timing.match_delay_ns)) {
+        !clock.CanLiquidate(node.expiry, node.future_expiry, now, ioc_timing.match_delay_ns)) {
         return {};
     }
     const bool manages_exit = entry.exit_mode == ExitMode::HoldVsClose;
@@ -726,7 +725,8 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
         return;
     }
     if (!clock.CanTrade(maturity, true, market.time_ns, ioc_timing.match_delay_ns)) {
-        decision.reason = "option_close_window_missed";
+        decision.reason = clock.BeforeLastTrade(maturity, true, market.time_ns, ioc_timing.match_delay_ns)
+            ? "option_session_ended" : "option_close_window_missed";
         return;
     }
     const auto reduce = [&](std::string_view reason) {
@@ -750,6 +750,10 @@ void VolMisprice::EvaluateLongExit(Target& target, const Market& market, Positio
     }
     if (market.future_order_pending) {
         decision.reason = "future_ioc_pending";
+        return;
+    }
+    if (!clock.CanLiquidate(maturity, node ? node->future_expiry : 0, market.time_ns, ioc_timing.match_delay_ns)) {
+        decision.reason = "liquidation_session_closed";
         return;
     }
     const auto option = OptionSpreadAt(*quote.option, quote.option_tick, market.time_ns, svi_max_quote_age_ns);
@@ -841,10 +845,12 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
                                   position.option > -EntryQuantity() && !market.option_order_pending;
     if (scheduled_liquidation || undersized_short) {
         if (!market.option_order_pending &&
+            clock.CanTrade(quote.option_expiry, true, market.time_ns, ioc_timing.match_delay_ns) &&
             HasCloseTouch(quote.option, quote.option_tick, position.option, market.time_ns, svi_max_quote_age_ns)) {
             target.option = 0;
         }
         if (position.option == 0 && !market.option_order_pending && !market.future_order_pending &&
+            clock.CanTrade(node ? node->future_expiry : 0, false, market.time_ns, ioc_timing.match_delay_ns) &&
             HasCloseTouch(quote.future, quote.future_tick, position.future, market.time_ns, svi_max_quote_age_ns)) {
             const auto hedge = DecideDeltaHedge(*this, 0, {}, position.future, quote.future_tick, 0, HedgeAction::Flatten);
             target.future = position.future + hedge.order;
@@ -878,7 +884,8 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             !position.option_partially_closed && (target.option == 0 || market.option_sell_pending);
         const bool too_late_to_start_hedging = pnl_exit && position.option > 0 && position.future == 0 &&
             market.time_ns >= CloseDeadline(quote.option_expiry ? quote.option_expiry : node->expiry, node->future_expiry);
-        if (!market.future_order_pending && !awaiting_first_close_fill && !too_late_to_start_hedging) {
+        if (!market.future_order_pending && !awaiting_first_close_fill && !too_late_to_start_hedging &&
+            clock.CanTrade(node->future_expiry, false, market.time_ns, ioc_timing.match_delay_ns)) {
             target.future = position.future + decision.order;
         }
     };
@@ -1006,15 +1013,15 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         option_tick = std::min(option_tick, tick);
         const double gap = slot->level - fair_vol;
         const bool qualifying_gap = (entry.iv_gap_short_only ? gap : std::abs(gap)) >= edge_in;
-        if (pnl_entry || !can_choose || !qualifying_gap || !clock.CanTrade(date, true, market.time_ns)) {
+        if (pnl_entry || !can_choose || !qualifying_gap ||
+            !clock.CanLiquidate(date, node->future_expiry, market.time_ns, ioc_timing.match_delay_ns)) {
             return *slot;
         }
         const OptionChoice choice{book, strike_k, side, tick, date};
         if (gap_risk) {
             const auto& touch = gap > 0 ? book->bids : book->asks;
             if (fresh_forward && book->fresh(market.time_ns, svi_max_quote_age_ns) && EntryQuantity() > 0 &&
-                touch.front().qty >= static_cast<std::uint64_t>(EntryQuantity()) &&
-                clock.CanTrade(date, true, market.time_ns, ioc_timing.match_delay_ns)) {
+                touch.front().qty >= static_cast<std::uint64_t>(EntryQuantity())) {
                 gap_candidates.emplace_back(choice, gap);
             }
         } else {
@@ -1157,7 +1164,8 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             target.option = QuantityAtAsk(book, target.option);
             staged_entry_ = StagedEntry{*TopPrice(book.asks, quote.option_tick), *book.ask_time_ns};
         }
-    } else if (!pnl_exit && !market.option_order_pending && (winner || managing)) {
+    } else if (!pnl_exit && !market.option_order_pending && (winner || managing) &&
+               clock.CanLiquidate(quote.option_expiry, node->future_expiry, market.time_ns, ioc_timing.match_delay_ns)) {
         ApplyGap(*this, target, filter.level - fair_vol);
         if (pnl_entry) {
             target.option = std::clamp(target.option, std::min(0, position.option), std::max(0, position.option));
@@ -1194,6 +1202,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         const auto& book = *quote.option;
         const auto ask = TopPrice(book.asks, quote.option_tick);
         if (market.time_ns < deadline && ioc_timing.match_delay_ns < deadline - market.time_ns && ask &&
+            clock.CanLiquidate(quote.option_expiry, node->future_expiry, market.time_ns, ioc_timing.match_delay_ns) &&
             *ask <= staged_entry_->limit && book.ask_time_ns && *book.ask_time_ns > staged_entry_->last_ask_ns) {
             const int remaining = EntryQuantity() - accounted.option;
             if (remaining > 0) {
