@@ -2,6 +2,7 @@
 
 #include <toml++/toml.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -292,6 +293,23 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
                 throw std::runtime_error("toml: portfolio_management must be episode or rebalance");
             }
         }
+        if (const auto setting = (*strategy)["portfolio_rolling_exit"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || (enabled->get() && (cfg.entry_allocation != EntryAllocation::Portfolio ||
+                cfg.portfolio_management != PortfolioManagement::Episode || cfg.exit_mode != ExitMode::HoldVsClose))) {
+                throw std::runtime_error("toml: portfolio_rolling_exit must be a boolean and requires portfolio episode and hold_vs_close when enabled");
+            }
+            cfg.portfolio_rolling_exit = enabled->get();
+        }
+        if (const auto setting = (*strategy)["portfolio_adaptive_exit"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || (enabled->get() && (cfg.entry_allocation != EntryAllocation::Portfolio ||
+                cfg.portfolio_management != PortfolioManagement::Episode || cfg.exit_mode != ExitMode::HoldVsClose ||
+                cfg.portfolio_rolling_exit))) {
+                throw std::runtime_error("toml: portfolio_adaptive_exit must be a boolean and requires portfolio episode, hold_vs_close and portfolio_rolling_exit disabled when enabled");
+            }
+            cfg.portfolio_adaptive_exit = enabled->get();
+        }
         if (const auto setting = (*strategy)["portfolio_allow_replacement"]; setting) {
             const auto* enabled = setting.as_boolean();
             if (!enabled || cfg.portfolio_management != PortfolioManagement::Rebalance) {
@@ -306,12 +324,72 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             }
             cfg.portfolio_liquidate_from_ns = time;
         }
+        if (strategy->contains("liquidate_from_ns")) {
+            const auto time = OptionalU64(*strategy, "liquidate_from_ns", 0);
+            if (time == 0 || cfg.entry_allocation == EntryAllocation::Portfolio) {
+                throw std::runtime_error("toml: liquidate_from_ns must be positive and requires single or staged entry_allocation");
+            }
+            cfg.liquidate_from_ns = time;
+        }
+        if (const auto setting = (*strategy)["iv_gap_short_only"]; setting) {
+            if (!setting.is_boolean() || cfg.entry_mode != EntryMode::IvGap) {
+                throw std::runtime_error("toml: iv_gap_short_only must be a boolean and requires entry_mode iv_gap");
+            }
+            cfg.iv_gap_short_only = setting.as_boolean()->get();
+        }
+        if (strategy->contains("entry_pnl_buffer")) {
+            cfg.entry_pnl_buffer = -1;
+            number("entry_pnl_buffer", cfg.entry_pnl_buffer);
+            if (cfg.entry_mode != EntryMode::ExpectedPnl || !std::isfinite(cfg.entry_pnl_buffer) ||
+                cfg.entry_pnl_buffer < 0) {
+                throw std::runtime_error("toml: entry_pnl_buffer requires expected_pnl and a finite nonnegative number");
+            }
+        }
+        if (strategy->contains("entry_min_rv_iv_gap")) {
+            cfg.entry_min_rv_iv_gap = -1;
+            number("entry_min_rv_iv_gap", cfg.entry_min_rv_iv_gap);
+            if (cfg.entry_mode != EntryMode::ExpectedPnl || !std::isfinite(cfg.entry_min_rv_iv_gap) ||
+                cfg.entry_min_rv_iv_gap < 0) {
+                throw std::runtime_error("toml: entry_min_rv_iv_gap requires expected_pnl and a finite nonnegative number");
+            }
+        }
         if (strategy->contains("exit_pnl_buffer")) {
             cfg.exit_pnl_buffer = -1;
             number("exit_pnl_buffer", cfg.exit_pnl_buffer);
             if (!std::isfinite(cfg.exit_pnl_buffer) || cfg.exit_pnl_buffer < 0) {
                 throw std::runtime_error("toml: exit_pnl_buffer must be finite and nonnegative");
             }
+        }
+        if (const auto gain = (*strategy)["adaptive_exit_min_gain"]; gain) {
+            cfg.adaptive_exit_min_gain = gain.value<double>();
+            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled || !gain.is_number() ||
+                !cfg.adaptive_exit_min_gain || !std::isfinite(*cfg.adaptive_exit_min_gain) ||
+                *cfg.adaptive_exit_min_gain <= 0) {
+                throw std::runtime_error("toml: adaptive_exit_min_gain must be finite and positive and requires portfolio_adaptive_exit and hedge_cost.enabled");
+            }
+        }
+        if (const auto error = (*strategy)["adaptive_exit_error_multiplier"]; error) {
+            const auto multiplier = error.value<double>();
+            if (!cfg.adaptive_exit_min_gain || !error.is_number() || !multiplier ||
+                !std::isfinite(*multiplier) || *multiplier < 0) {
+                throw std::runtime_error("toml: adaptive_exit_error_multiplier must be finite and nonnegative and requires adaptive_exit_min_gain");
+            }
+            cfg.adaptive_exit_error_multiplier = *multiplier;
+        }
+        if (const auto step = (*strategy)["adaptive_exit_hedge_step_seconds"]; step) {
+            const auto seconds = step.value<int>();
+            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled || !step.is_integer() || !seconds ||
+                *seconds <= 0) {
+                throw std::runtime_error("toml: adaptive_exit_hedge_step_seconds must be a positive integer and requires portfolio_adaptive_exit and hedge_cost.enabled");
+            }
+            cfg.adaptive_exit_hedge_step_seconds = *seconds;
+        }
+        if (const auto setting = (*strategy)["portfolio_adaptive_entry"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || (enabled->get() && !cfg.adaptive_exit_min_gain)) {
+                throw std::runtime_error("toml: portfolio_adaptive_entry must be a boolean and requires adaptive_exit_min_gain when enabled");
+            }
+            cfg.portfolio_adaptive_entry = enabled->get();
         }
         number("edge_in", cfg.edge_in);
         number("edge_out", cfg.edge_out);
@@ -362,7 +440,36 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
         }
         integer("qty", cfg.qty);
         integer("position_limit", cfg.position_limit);
+        if (const auto setting = (*strategy)["portfolio_min_entry_qty"]; setting) {
+            const auto minimum = setting.is_integer() ? setting.value<int>() : std::nullopt;
+            if (!minimum || cfg.entry_allocation != EntryAllocation::Portfolio ||
+                *minimum <= 0 || *minimum > std::min(cfg.qty, cfg.position_limit)) {
+                throw std::runtime_error("toml: portfolio_min_entry_qty requires entry_allocation portfolio and must be within the position target");
+            }
+            cfg.portfolio_min_entry_qty = *minimum;
+        }
+        if (const auto setting = (*strategy)["entry_max_residual_delta_pct"]; setting) {
+            const auto pct = setting.is_number() ? setting.value<double>() : std::nullopt;
+            if (!pct || !(*pct >= 0 && *pct <= 100)) {
+                throw std::runtime_error("toml: entry_max_residual_delta_pct must be a number in [0, 100]");
+            }
+            cfg.entry_max_residual_delta_pct = pct;
+        }
+        if (const auto setting = (*strategy)["entry_require_hedge_resolution"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || (enabled->get() && !cfg.entry_max_residual_delta_pct)) {
+                throw std::runtime_error("toml: entry_require_hedge_resolution must be a boolean and requires entry_max_residual_delta_pct when enabled");
+            }
+            cfg.entry_require_hedge_resolution = enabled->get();
+        }
         integer("rv_bars", cfg.rv_bars);
+        if (const auto window = (*strategy)["rv_window_bars"]; window) {
+            const auto bars = window.value<int>();
+            if (!window.is_integer() || !bars || *bars < 0 || (*bars != 0 && *bars < cfg.rv_bars)) {
+                throw std::runtime_error("toml: rv_window_bars must be zero or at least rv_bars");
+            }
+            cfg.rv_window_bars = *bars;
+        }
         if (const toml::table* dump = (*strategy)["dump"].as_table()) {
             const auto diagnostics = OptionalString(*dump, "diagnostics", "full");
             if (diagnostics != "full" && diagnostics != "brief") {
@@ -494,17 +601,49 @@ toml::table detail::ConfigTable(const Config& cfg, bool include_strategy) {
             {"hedge_multiple", cfg.hedge_multiple},
             {"rv_bars", cfg.rv_bars},
         };
+        if (cfg.entry_pnl_buffer > 0) {
+            strategy.insert("entry_pnl_buffer", cfg.entry_pnl_buffer);
+        }
+        if (cfg.entry_min_rv_iv_gap > 0) {
+            strategy.insert("entry_min_rv_iv_gap", cfg.entry_min_rv_iv_gap);
+        }
+        if (cfg.rv_window_bars > 0) {
+            strategy.insert("rv_window_bars", cfg.rv_window_bars);
+        }
         if (cfg.holding_seconds > 0) {
             strategy.insert("holding_seconds", cfg.holding_seconds);
         }
         if (cfg.entry_allocation == EntryAllocation::Portfolio) {
             strategy.insert("portfolio_management", PortfolioManagementName(cfg.portfolio_management));
+            if (cfg.portfolio_rolling_exit) strategy.insert("portfolio_rolling_exit", true);
+            if (cfg.portfolio_adaptive_exit) strategy.insert("portfolio_adaptive_exit", true);
+            if (cfg.portfolio_adaptive_entry) strategy.insert("portfolio_adaptive_entry", true);
+            if (cfg.adaptive_exit_min_gain) {
+                strategy.insert("adaptive_exit_min_gain", *cfg.adaptive_exit_min_gain);
+                strategy.insert("adaptive_exit_error_multiplier", cfg.adaptive_exit_error_multiplier);
+            }
+            if (cfg.adaptive_exit_hedge_step_seconds) {
+                strategy.insert("adaptive_exit_hedge_step_seconds", *cfg.adaptive_exit_hedge_step_seconds);
+            }
+            if (cfg.portfolio_min_entry_qty != 1) {
+                strategy.insert("portfolio_min_entry_qty", cfg.portfolio_min_entry_qty);
+            }
             if (cfg.portfolio_management == PortfolioManagement::Rebalance) {
                 strategy.insert("portfolio_allow_replacement", cfg.portfolio_allow_replacement);
             }
             if (cfg.portfolio_liquidate_from_ns) {
                 strategy.insert("portfolio_liquidate_from_ns", static_cast<std::int64_t>(*cfg.portfolio_liquidate_from_ns));
             }
+        }
+        if (cfg.entry_max_residual_delta_pct) {
+            strategy.insert("entry_max_residual_delta_pct", *cfg.entry_max_residual_delta_pct);
+        }
+        if (cfg.entry_require_hedge_resolution) {
+            strategy.insert("entry_require_hedge_resolution", true);
+        }
+        if (cfg.iv_gap_short_only) strategy.insert("iv_gap_short_only", true);
+        if (cfg.liquidate_from_ns) {
+            strategy.insert("liquidate_from_ns", static_cast<std::int64_t>(*cfg.liquidate_from_ns));
         }
         if (cfg.hedge_max_residual_pct) {
             strategy.insert("hedge_max_residual_pct", *cfg.hedge_max_residual_pct);

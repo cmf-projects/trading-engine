@@ -396,6 +396,159 @@ void TestEntryResidualLimit() {
     CHECK(strategy.OnTick(market, {}).option == 1);
 }
 
+void TestEntryRelativeResidualLimit() {
+    auto strategy = MakeStrategy();
+    strategy.qty = strategy.position_limit = 20;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.holding_seconds = 3600;
+    strategy.entry.hedge_cost.enabled = false;
+    strategy.entry.entry_max_residual_delta_pct = 5;
+    strategy.fair_vol = .35;
+    auto future = MakeBook(100, 100);
+    auto call = MakeBook(Premium(.20), Premium(.20));
+    call.component_id = "OPTION";
+    call.asks.front().qty = 20;
+    constexpr auto now = te::kNanosecondsPerSecond;
+    future.bid_time_ns = future.ask_time_ns = call.bid_time_ns = call.ask_time_ns = now;
+    const auto chain = MakeChain(future, call);
+    te::Market market{chain, now};
+
+    // Twenty calls imply about 10.80 futures lots. Ten lots of bid depth
+    // leave more than 5%, whereas eleven lots meet the cap.
+    future.bids.front().qty = 10;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    CHECK(strategy.entry_decisions.at(&call).result == "initial_delta_limit");
+    future.bids.front().qty = 11;
+    CHECK(strategy.OnTick(market, {}).option == 20);
+
+    // This smaller exposure rounds well at the current quote, but its
+    // allowed residual is narrower than half a futures lot.
+    strategy.entry.option_multiplier = .47;
+    CHECK(strategy.OnTick(market, {}).option == 20);
+    strategy.entry.entry_require_hedge_resolution = true;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    CHECK(strategy.entry_decisions.at(&call).result == "initial_delta_limit");
+    strategy.entry.option_multiplier = 1;
+    CHECK(strategy.OnTick(market, {}).option == 20);
+
+    strategy.entry.entry_allocation = te::EntryAllocation::Portfolio;
+    strategy.entry.portfolio_min_entry_qty = 20;
+    call.asks.front().qty = 19;
+    CHECK(strategy.OnTick(market, {}).option_orders.empty());
+    call.asks.front().qty = 20;
+    future.bids.front().qty = 10;
+    CHECK(strategy.OnTick(market, {}).option_orders.empty());
+    future.bids.front().qty = 11;
+    const auto open = strategy.OnTick(market, {});
+    CHECK(open.option_orders.size() == 1);
+    if (open.option_orders.empty()) return;
+    CHECK(open.option_orders.front().quantity == 20);
+
+    te::Position partial{.option = 19, .first_long_fill_ns = now,
+                         .option_legs = {{"OPTION", 19}}};
+    ++market.time_ns;
+    market.option_order_pending = true;
+    CHECK(strategy.OnTick(market, partial).option_orders.empty());
+    market.option_order_pending = false;
+    const auto unwind = strategy.OnTick(market, partial);
+    CHECK(unwind.option_orders.size() == 1);
+    if (unwind.option_orders.empty()) return;
+    CHECK(unwind.option_orders.front().reason == "close_entry_below_minimum");
+    CHECK(unwind.option_orders.front().quantity < 0);
+}
+
+void TestIvGapShortOnlyAndScheduledLiquidation() {
+    auto strategy = MakeStrategy();
+    strategy.qty = strategy.position_limit = 20;
+    strategy.entry.iv_gap_short_only = true;
+    strategy.entry.entry_max_residual_delta_pct = 5;
+    strategy.fair_vol = .30;
+    auto future = MakeBook(100, 100);
+    auto call = MakeBook(Premium(.20), Premium(.20));
+    call.component_id = "OPTION";
+    constexpr auto now = te::kNanosecondsPerSecond;
+    future.bid_time_ns = future.ask_time_ns = call.bid_time_ns = call.ask_time_ns = now;
+    const auto chain = MakeChain(future, call);
+    te::Market market{chain, now};
+    future.asks.front().qty = 11;
+    call.asks.front().qty = call.bids.front().qty = 20;
+    CHECK(strategy.OnTick(market, {}).option == 0); // Low IV cannot open a long.
+
+    strategy.fair_vol = .10;
+    call.bids.front().qty = 19;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    call.bids.front().qty = 20;
+    future.asks.front().qty = 10;
+    CHECK(strategy.OnTick(market, {}).option == 0);
+    future.asks.front().qty = 11;
+    CHECK(strategy.OnTick(market, {}).option == -20);
+    const te::Position short_partial{.option = -19, .future = 10};
+    market.option_order_pending = true;
+    CHECK(strategy.OnTick(market, short_partial).option == -19);
+    market.option_order_pending = false;
+    CHECK(strategy.OnTick(market, short_partial).option == 0);
+
+    ++market.time_ns;
+    strategy.entry.liquidate_from_ns = market.time_ns;
+    const auto buy_back = strategy.OnTick(market, {.option = -20, .future = 11});
+    CHECK(buy_back.option == 0);
+    CHECK(buy_back.future == 11);
+    future.asks.clear();
+    CHECK(strategy.OnTick(market, {.future = 11}).future == 0);
+    CHECK(strategy.OnTick(market, {}).option == 0);
+}
+
+void TestExpectedPnlEntryFilters() {
+    auto future = MakeBook(100, 100);
+    auto call = MakeBook(Premium(.20), Premium(.20));
+    call.component_id = "OPTION";
+    constexpr auto now = te::kNanosecondsPerSecond;
+    future.bid_time_ns = future.ask_time_ns = call.bid_time_ns = call.ask_time_ns = now;
+    const auto chain = MakeChain(future, call);
+    for (auto allocation : {te::EntryAllocation::Single, te::EntryAllocation::Staged, te::EntryAllocation::Portfolio}) {
+        auto strategy = MakeStrategy();
+        strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+        strategy.entry.entry_allocation = allocation;
+        strategy.entry.holding_seconds = 3600;
+        strategy.entry.hedge_cost.enabled = false;
+        strategy.entry.entry_pnl_buffer = 100;
+        strategy.fair_vol = .35;
+        te::Market market{chain, now};
+        const auto buy = [&] {
+            const auto target = strategy.OnTick(market, {});
+            return target.option > 0 || !target.option_orders.empty();
+        };
+
+        CHECK(!buy());
+        if (allocation == te::EntryAllocation::Portfolio) {
+            CHECK(!strategy.portfolio_decisions.empty() &&
+                  strategy.portfolio_decisions.front().result == "below_buffer" &&
+                  strategy.portfolio_decisions.front().buffer == 100);
+        } else {
+            CHECK(strategy.entry_decisions.contains(&call) &&
+                  strategy.entry_decisions.at(&call).result == "below_entry_buffer");
+        }
+        market.full_diagnostics = false;
+        CHECK(!buy());
+
+        strategy.entry.entry_pnl_buffer = 0;
+        strategy.entry.entry_min_rv_iv_gap = .20;
+        market.full_diagnostics = true;
+        CHECK(!buy());
+        if (allocation == te::EntryAllocation::Portfolio) {
+            CHECK(!strategy.portfolio_decisions.empty() &&
+                  strategy.portfolio_decisions.front().result == "below_entry_rv_iv_gap");
+        } else {
+            CHECK(strategy.entry_decisions.contains(&call) &&
+                  strategy.entry_decisions.at(&call).result == "below_entry_rv_iv_gap");
+        }
+        market.full_diagnostics = false;
+        CHECK(!buy());
+        strategy.entry.entry_min_rv_iv_gap = .10;
+        CHECK(buy());
+    }
+}
+
 void TestGapDoesNotDiluteRv() {
     te::VolMisprice strategy = MakeStrategy();
     const std::uint64_t now = WarmRv(strategy);
@@ -409,6 +562,33 @@ void TestGapDoesNotDiluteRv() {
     (void)strategy.OnTick(market, {});
     CHECK(strategy.fair_vol > 0.0);
     CHECK(strategy.fair_vol == before);
+}
+
+void TestRollingRvEvictsOldReturns() {
+    auto strategy = MakeStrategy();
+    strategy.rv_bars = 2;
+    strategy.rv_window_bars = 2;
+    te::Book option;
+    option.bids.push_back({Grid(1), 1});
+    const double annual_scale = strategy.clock.AnnualTradingSeconds() / 60;
+    const double jump = std::log(1.01);
+    auto tick = [&](int bar, double mid) {
+        auto future = MakeBook(mid, mid);
+        const auto now = bar * strategy.bar_ns;
+        future.bid_time_ns = future.ask_time_ns = now;
+        const auto chain = MakeChain(future, option);
+        (void)strategy.OnTick({chain, now}, {});
+    };
+
+    tick(1, 100);
+    tick(2, 101);
+    CHECK(strategy.fair_vol == 0);
+    tick(3, 100);
+    CHECK(Near(strategy.fair_vol, jump * std::sqrt(annual_scale), 1e-10));
+    tick(4, 100);
+    CHECK(Near(strategy.fair_vol, jump * std::sqrt(annual_scale / 2), 1e-10));
+    tick(5, 100);
+    CHECK(strategy.fair_vol == 0);
 }
 
 double PremiumAt(te::OptionRight right, double strike, double vol) {
@@ -2878,6 +3058,212 @@ void TestPortfolioRebalance() {
     }));
 }
 
+void TestPortfolioRollingExit() {
+    auto strategy = MakeStrategy();
+    constexpr auto date = 20260615;
+    constexpr auto hour = 3'600 * te::kNanosecondsPerSecond;
+    strategy.strike = 0;
+    strategy.expiry_date = date;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.entry_allocation = te::EntryAllocation::Portfolio;
+    strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+    strategy.entry.holding_seconds = 3600;
+    strategy.entry.hedge_cost.enabled = false;
+    strategy.fair_vol = .50;
+    auto future = MakeBook(100, 100);
+    auto option = MakeBook(Premium(.20), Premium(.20));
+    option.component_id = "A";
+    const te::Leg legs[] = {
+        {&future, kTick, te::LegKind::Future, date, 0},
+        {&option, kTick, te::LegKind::Call, date, 100},
+    };
+    const auto chain = te::BuildChain(legs, true);
+    const auto cutoff = strategy.CloseDeadline(date, date);
+    const auto now = cutoff - 3 * hour;
+    const auto refresh = [&](auto time) {
+        future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = time;
+        return te::Market{chain, time};
+    };
+    const te::Position held{.option = 1, .first_long_fill_ns = now - 2 * hour,
+        .entry_horizon = te::EntryHorizon{hour, cutoff}, .option_legs = {{"A", 1}}};
+    const auto closed_for = [&](const te::Target& result, std::string_view reason) {
+        return result.option_orders.size() == 1 && result.option_orders.front().quantity == -1 &&
+               result.option_orders.front().reason == reason;
+    };
+    auto fixed = strategy;
+    CHECK(closed_for(fixed.OnTick(refresh(now), held), "close_deadline"));
+
+    strategy.entry.portfolio_rolling_exit = true;
+    CHECK(strategy.OnTick(refresh(now), held).option_orders.empty());
+    CHECK(strategy.exit_decision && strategy.exit_decision->reason == "hold_pnl" &&
+          strategy.exit_decision->remaining_seconds == 3600);
+    auto scheduled = strategy;
+    scheduled.entry.portfolio_liquidate_from_ns = now + hour / 2;
+    CHECK(scheduled.OnTick(refresh(now + 1), held).option_orders.empty());
+    CHECK(scheduled.exit_decision && scheduled.exit_decision->remaining_seconds < 1800);
+    CHECK(closed_for(scheduled.OnTick(refresh(now + hour / 2), held), "close_replay_end"));
+
+    strategy.fair_vol = .05;
+    CHECK(closed_for(strategy.OnTick(refresh(now + 1), held), "close_pnl"));
+}
+
+void TestPortfolioAdaptiveExit() {
+    auto strategy = MakeStrategy();
+    constexpr auto date = 20260619;
+    constexpr auto hour = 3'600 * te::kNanosecondsPerSecond;
+    constexpr auto minute = hour / 60;
+    strategy.strike = 0;
+    strategy.expiry_date = date;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.entry_allocation = te::EntryAllocation::Portfolio;
+    strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+    strategy.entry.portfolio_adaptive_exit = true;
+    strategy.entry.holding_seconds = 3600;
+    strategy.entry.hedge_cost.enabled = false;
+    te::MarketTimeSettings clock;
+    clock.open_minute = 9 * 60;
+    clock.close_minute = 17 * 60;
+    clock.weekdays_only = true;
+    strategy.clock.Configure(clock);
+    const auto deadline = strategy.CloseDeadline(date, date);
+    const auto now = strategy.clock.Expiry(20260615) + 14 * hour;
+    auto future = MakeBook(100, 100);
+    auto option = MakeBook(Premium(.20), Premium(.20));
+    option.component_id = "A";
+    const te::Leg legs[] = {
+        {&future, kTick, te::LegKind::Future, date, 0},
+        {&option, kTick, te::LegKind::Call, date, 100},
+    };
+    const auto chain = te::BuildChain(legs, true);
+    const auto refresh = [&](auto time) {
+        future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = time;
+        return te::Market{chain, time};
+    };
+    const te::Position held{.option = 1, .first_long_fill_ns = now - 2 * hour,
+        .entry_horizon = te::EntryHorizon{hour, deadline}, .option_legs = {{"A", 1}}};
+    auto quiet = strategy;
+    auto warming = strategy;
+    CHECK(warming.OnTick(refresh(now), held).option_orders.empty());
+    CHECK(warming.exit_decision && warming.exit_decision->reason == "hold_forecast_unavailable");
+
+    for (int i = 60; i >= 0; --i) {
+        const double mid = i % 2 == 0 ? 100 : 100.2;
+        future.bids.front().price = future.asks.front().price = Grid(mid);
+        (void)strategy.OnTick(refresh(now - i * minute), {});
+        future.bids.front().price = future.asks.front().price = Grid(i % 2 == 0 ? 100 : 100.002);
+        (void)quiet.OnTick(refresh(now - i * minute), {});
+    }
+
+    auto margin = strategy;
+    margin.entry.hedge_cost.enabled = true;
+    margin.entry.hedge_cost.time_step_seconds = 86400;
+    margin.entry.adaptive_exit_hedge_step_seconds = 1800;
+    margin.entry.adaptive_exit_min_gain = .01;
+    auto no_error = margin;
+    no_error.entry.adaptive_exit_error_multiplier = 0;
+    CHECK(no_error.OnTick(refresh(now + 1), held).option_orders.empty());
+    CHECK(no_error.exit_decision && no_error.exit_decision->reason == "hold_pnl" &&
+          no_error.exit_decision->forecast_error_cost == 0);
+    const auto early_close = margin.OnTick(refresh(now + 1), held);
+    CHECK(early_close.option_orders.size() == 1 && early_close.option_orders.front().reason == "close_pnl");
+    CHECK(margin.exit_decision && margin.exit_decision->pnl && margin.exit_decision->forecast_error_cost ==
+          margin.exit_decision->pnl->gamma_pnl);
+
+    auto calibrated = MakeStrategy();
+    calibrated.strike = 0;
+    calibrated.expiry_date = date;
+    calibrated.clock.Configure(clock);
+    calibrated.entry = margin.entry;
+    calibrated.entry.adaptive_exit_error_multiplier = .01;
+    for (int i = 120; i >= 0; --i) {
+        const double mid = i > 60 && i % 2 == 1 ? 100.2 : 100;
+        future.bids.front().price = future.asks.front().price = Grid(mid);
+        (void)calibrated.OnTick(refresh(now - i * minute), {});
+    }
+    (void)calibrated.OnTick(refresh(now + 1), held);
+    CHECK(calibrated.exit_decision && calibrated.exit_decision->pnl &&
+          calibrated.exit_decision->forecast_error_cost && calibrated.exit_decision->forecast_rv);
+    if (calibrated.exit_decision && calibrated.exit_decision->pnl &&
+        calibrated.exit_decision->forecast_error_cost && calibrated.exit_decision->forecast_rv) {
+        const auto& decision = *calibrated.exit_decision;
+        const double rate_at_issuance = std::pow(std::log(100.2 / 100), 2) / 60;
+        const double rate_at_exit = std::pow(*decision.forecast_rv, 2) / calibrated.clock.AnnualTradingSeconds();
+        const double haircut_at_first_maturity = .01 * rate_at_issuance / rate_at_exit;
+        CHECK(haircut_at_first_maturity > 0 && haircut_at_first_maturity < 1);
+        CHECK(std::abs(*decision.forecast_error_cost - haircut_at_first_maturity * decision.pnl->gamma_pnl) < 1e-10);
+    }
+
+    auto high_floor = strategy;
+    high_floor.entry = no_error.entry;
+    high_floor.entry.adaptive_exit_min_gain = 1e9;
+    const auto floor_close = high_floor.OnTick(refresh(now + 1), held);
+    CHECK(floor_close.option_orders.size() == 1 && floor_close.option_orders.front().reason == "close_pnl");
+    CHECK(high_floor.exit_decision && high_floor.exit_decision->pnl &&
+          high_floor.exit_decision->pnl->advantage() > 0);
+
+    auto gated = strategy;
+    gated.entry = no_error.entry;
+    gated.entry.holding_seconds = 24 * 3600;
+    gated.entry.portfolio_adaptive_entry = true;
+    const auto purchase = gated.OnTick(refresh(now + 1), {});
+    CHECK(purchase.option_orders.size() == 1 && gated.adaptive_entry_stats.checked == 1 &&
+          gated.adaptive_entry_stats.rejected == 0);
+    const auto accepted = std::ranges::find(gated.portfolio_decisions, "buy", &te::VolMisprice::PortfolioDecision::result);
+    CHECK(accepted != gated.portfolio_decisions.end());
+    if (accepted != gated.portfolio_decisions.end()) {
+        CHECK(accepted->adaptive_entry_gain > .01 && accepted->adaptive_entry_seconds > 0);
+        auto with_commission = strategy;
+        with_commission.entry = gated.entry;
+        with_commission.entry.option_entry_commission = accepted->adaptive_entry_gain;
+        auto original_entry = with_commission;
+        original_entry.entry.portfolio_adaptive_entry = false;
+        CHECK(original_entry.OnTick(refresh(now + 1), {}).option_orders.size() == 1);
+        CHECK(with_commission.OnTick(refresh(now + 1), {}).option_orders.empty());
+        CHECK(with_commission.adaptive_entry_stats.checked == 1 && with_commission.adaptive_entry_stats.rejected == 1);
+        CHECK(with_commission.portfolio_status == "below_adaptive_entry_gain");
+    }
+
+    auto fixed = strategy;
+    fixed.entry.portfolio_adaptive_exit = false;
+    const auto market = refresh(now + 1);
+    const auto fixed_entry = fixed.OnTick(market, {});
+    const auto adaptive_entry = strategy.OnTick(market, {});
+    CHECK(fixed_entry.option_orders.size() == 1 && adaptive_entry.option_orders.size() == 1);
+    if (fixed_entry.option_orders.size() == 1 && adaptive_entry.option_orders.size() == 1) {
+        const auto& a = fixed_entry.option_orders.front();
+        const auto& b = adaptive_entry.option_orders.front();
+        CHECK(a.book == b.book && a.quantity == b.quantity && a.entry_horizon && b.entry_horizon &&
+              a.entry_horizon->holding_ns == b.entry_horizon->holding_ns);
+    }
+
+    auto scheduled = strategy;
+    scheduled.entry.portfolio_liquidate_from_ns = now + hour / 2;
+    CHECK(scheduled.OnTick(refresh(now + 2), held).option_orders.empty());
+    CHECK(scheduled.exit_decision && scheduled.exit_decision->remaining_seconds > 1700 &&
+          scheduled.exit_decision->remaining_seconds <= 1800);
+
+    CHECK(strategy.OnTick(refresh(now + 2), held).option_orders.empty());
+    CHECK(strategy.exit_decision && strategy.exit_decision->reason == "hold_pnl" &&
+          strategy.exit_decision->remaining_seconds > 3 * 3600 && strategy.exit_decision->forecast_rv);
+    CHECK(strategy.OnTick(refresh(now + 3), held).option_orders.empty() && !strategy.exit_decision);
+    auto stale = refresh(now + 4);
+    option.ask_time_ns.reset();
+    CHECK(strategy.OnTick(stale, held).option_orders.empty());
+    CHECK(strategy.OnTick(refresh(now + 5), held).option_orders.empty() && strategy.exit_decision);
+    auto hedged = held;
+    hedged.future = 1;
+    CHECK(strategy.OnTick(refresh(now + 6), hedged).option_orders.empty() && strategy.exit_decision);
+    auto pending = refresh(now + 7);
+    pending.future_order_pending = true;
+    CHECK(strategy.OnTick(pending, hedged).option_orders.empty() && strategy.exit_decision);
+
+    const auto must_close = scheduled.OnTick(refresh(now + hour / 2), held);
+    CHECK(must_close.option_orders.size() == 1 &&
+          must_close.option_orders.front().reason == "close_replay_end");
+    const auto economic_close = quiet.OnTick(refresh(now + 1), held);
+    CHECK(economic_close.option_orders.size() == 1 && economic_close.option_orders.front().reason == "close_pnl");
+}
+
 void TestPortfolioExitOnInvalidSmile() {
     auto strategy = MakeStrategy();
     strategy.strike = 0;
@@ -2959,9 +3345,12 @@ int main() {
     TestHedgeSpreadModes();
     TestFuturePositionStays();
     TestGapDoesNotDiluteRv();
+    TestRollingRvEvictsOldReturns();
     TestKalmanUsesElapsedTimeAndNewOptionQuotes();
     TestKalmanObservationVarianceFloor();
     TestEntryResidualLimit();
+    TestEntryRelativeResidualLimit();
+    TestIvGapShortOnlyAndScheduledLiquidation();
     TestEachStrikeBidAskMidVol();
     TestObservationNoise();
     TestProcessNoiseFormula();
@@ -2988,8 +3377,11 @@ int main() {
     TestForecastRebalanceAgainstOrder();
     TestHedgePointValues();
     TestExpectedPnlEntry();
+    TestExpectedPnlEntryFilters();
     TestStagedLongEntry();
     TestPortfolioRebalance();
+    TestPortfolioRollingExit();
+    TestPortfolioAdaptiveExit();
     TestPortfolioExitOnInvalidSmile();
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();

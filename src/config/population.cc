@@ -78,11 +78,17 @@ void ValidateSettings(const toml::table& table, const std::string& path, const s
     static const std::map<std::string, Keys> sections = {
         {"", {"strategy", "hedge_cost", "smile", "md_lag_ns", "delta_ns", "impact_lambda"}},
         {"strategy", {"entry_mode", "entry_allocation", "staged_entry", "exit_mode", "holding_seconds",
-            "portfolio_management", "portfolio_allow_replacement", "portfolio_liquidate_from_ns",
-            "exit_pnl_buffer", "q", "kalman_r_floor", "edge_in", "edge_out", "qty", "position_limit",
+            "portfolio_management", "portfolio_rolling_exit", "portfolio_adaptive_exit", "portfolio_adaptive_entry",
+            "portfolio_allow_replacement", "portfolio_liquidate_from_ns",
+            "portfolio_min_entry_qty", "entry_max_residual_delta_pct", "iv_gap_short_only", "liquidate_from_ns",
+            "entry_require_hedge_resolution",
+            "entry_pnl_buffer", "entry_min_rv_iv_gap", "exit_pnl_buffer",
+            "adaptive_exit_min_gain", "adaptive_exit_error_multiplier", "adaptive_exit_hedge_step_seconds",
+            "q", "kalman_r_floor",
+            "edge_in", "edge_out", "qty", "position_limit",
             "allow_reduce_on_invalid_smile", "hedge_band", "hedge_spread_mode", "hedge_spread_window_days",
             "hedge_cost_ticks", "hedge_multiple", "hedge_max_residual_pct", "hedge_max_residual_delta",
-            "rv_bars", "dump"}},
+            "rv_bars", "rv_window_bars", "dump"}},
         {"strategy.dump", {"batch_trades", "diagnostics", "pnl_currency", "option_multiplier",
             "option_fx_to_pnl", "future_fx_to_pnl", "future_multiplier", "futures_fee_per_contract",
             "option_entry_commission", "option_exit_commission", "option_multipliers", "option_fx_overrides",
@@ -94,8 +100,9 @@ void ValidateSettings(const toml::table& table, const std::string& path, const s
     for (const auto& [name, value] : table) {
         const std::string key(name.str());
         const std::string field = section.empty() ? key : section + "." + key;
-        if ((field == "delta_ns" || field == "md_lag_ns" || field == "strategy.portfolio_liquidate_from_ns") &&
-            !value.is_integer()) throw std::runtime_error(path + "." + field + " must be an integer");
+        if ((field == "delta_ns" || field == "md_lag_ns" || field == "strategy.portfolio_liquidate_from_ns" ||
+             field == "strategy.liquidate_from_ns") && !value.is_integer())
+            throw std::runtime_error(path + "." + field + " must be an integer");
         if (field == "strategy.mode" || field == "smile.dynamics.mode") {
             throw std::runtime_error(path + "." + field + ": use run.mode" +
                 (field == "smile.dynamics.mode" ? " and smile.dynamics.enabled" : ""));

@@ -63,6 +63,8 @@ public:
     // Last realized vol. Zero until at least rv_bars bars have been accumulated.
     double fair_vol = 0;
     int rv_bars = 15;
+    // Zero retains all observed returns. Otherwise keep the last N eligible returns.
+    int rv_window_bars = 0;
     std::uint64_t bar_ns = 60 * kNanosecondsPerSecond;
     MarketTime clock;
     IocTiming ioc_timing;
@@ -89,6 +91,12 @@ public:
         std::optional<std::uint64_t> deadline_ns;
         double remaining_seconds = NAN;
         std::optional<OptionExitPnL> pnl;
+        std::optional<double> forecast_rv;
+        std::optional<double> forecast_error_cost;
+        std::optional<double> opening_gain_before_futures;
+        [[nodiscard]] double GainAfterError() const {
+            return pnl ? pnl->advantage() - forecast_error_cost.value_or(0) : NAN;
+        }
     };
     std::optional<ExitDecision> exit_decision;
     struct PortfolioDecision {
@@ -100,7 +108,14 @@ public:
         double hedge_before, hedge_after, improvement, buffer;
         std::string_view result;
         std::uint64_t replacement_ns;
+        double adaptive_entry_gain = NAN;
+        double adaptive_entry_seconds = NAN;
     };
+    struct AdaptiveEntryStats {
+        std::uint64_t checked = 0, rejected = 0;
+        std::optional<double> best_gain_before_futures;
+    };
+    AdaptiveEntryStats adaptive_entry_stats;
     std::vector<PortfolioDecision> portfolio_decisions;
     std::string_view portfolio_status;
     std::uint64_t portfolio_replacement_ns = 0;
@@ -148,7 +163,9 @@ public:
     std::uint64_t blocked_option_targets = 0;
     // Clears the accumulated returns, fair_vol, and the filter.
     void Reset();
-    [[nodiscard]] bool UsesOptionExpiry() const { return use_svi || entry.entry_mode == EntryMode::ExpectedPnl; }
+    [[nodiscard]] bool UsesOptionExpiry() const {
+        return use_svi || entry.entry_mode == EntryMode::ExpectedPnl || entry.iv_gap_short_only;
+    }
     // Called only after positions and orders on the old expiry are flat.
     void BindExpiry(const Chain&, int day, std::uint64_t now = 0);
 
@@ -167,13 +184,34 @@ private:
     };
     std::optional<OptionChoice> ChooseLongOption(const ExpiryNode&, std::uint64_t now,
             const HedgeForecastMarket&, const RawSviSmile*, bool restricted, bool full_diagnostics);
+    [[nodiscard]] bool EntryRvIvGapAllowed(double iv) const {
+        return entry.entry_min_rv_iv_gap == 0 || fair_vol - iv >= entry.entry_min_rv_iv_gap;
+    }
+    bool EntryDeltaAllowed(double futures_per_delta, DeltaGamma, double filled_futures,
+                           const ExpiryNode&, const HedgeForecastMarket&) const;
     HedgeContract MakeHedgeContract(Black76, OptionRight, int date, double futures_per_delta,
                                     const SelectedGreeks&, const RawSviSmile*) const;
     void EvaluateLongExit(Target&, const Market&, Position filled, const ChainQuote&,
                           const HedgeForecastMarket&, const RawSviSmile*, bool smile_restricted);
     void ManagePortfolio(Target&, const Market&, const Position&, const ExpiryNode*,
                          HedgeForecastMarket, const RawSviSmile*, bool restricted);
+    struct PortfolioExitExposure {
+        double gamma = 0, annual_theta = 0, option_liquidation = 0;
+    };
+    ExitDecision SelectAdaptivePortfolioHorizon(const PortfolioExitExposure&, std::span<const HedgeContract>,
+                                                 const std::vector<HedgeLegQuantity>&, int futures,
+                                                 HedgeForecastMarket, std::uint64_t deadline,
+                                                 std::optional<double> opening_cost = {}) const;
     void ResetPortfolio();
+    struct AdaptiveReview {
+        std::uint64_t minute;
+        int option;
+        double future;
+        bool pending_option, pending_future;
+        bool operator==(const AdaptiveReview&) const = default;
+    };
+    std::optional<AdaptiveReview> portfolio_adaptive_review_;
+    bool portfolio_entry_minimum_reached_ = false;
 
     struct PortfolioQuoteState {
         std::optional<std::uint64_t> bought_ask, sold_bid;
@@ -234,6 +272,27 @@ private:
     bool has_mid_ = false;
     double last_mid_ = 0;
     std::uint64_t last_bar_ns_ = 0;
+    struct RvObservation {
+        double squared_return;
+        double seconds;
+    };
+    struct AdaptiveExitVariance {
+        std::deque<RvObservation> recent;
+        double squared_return_sum = 0;
+        double trading_seconds = 0;
+        double slow_variance_per_second = 0;
+        std::uint64_t last_return_ns = 0;
+
+        std::deque<double> pending_forecasts;
+        std::optional<double> overprediction_per_second;
+
+        void Observe(RvObservation, std::uint64_t now, bool measure_error);
+        [[nodiscard]] double ForecastVarianceRate(double horizon_trading_seconds) const;
+        [[nodiscard]] std::optional<double> ForecastRv(std::uint64_t now, std::uint64_t bar_ns,
+                                                        double horizon_trading_seconds, double annual_seconds) const;
+    };
+    AdaptiveExitVariance adaptive_exit_variance_;
+    std::deque<RvObservation> rv_window_;
     double sumsq_ = 0;
     double observed_seconds_ = 0;
     int n_bars_ = 0;

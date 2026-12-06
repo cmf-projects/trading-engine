@@ -3,6 +3,7 @@
 #include "common/time.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>
@@ -43,6 +44,9 @@ public:
     [[nodiscard]] double Tenor(int date, std::uint64_t now, bool option = true) const;
     [[nodiscard]] double AnnualTradingSeconds() const { return annual_trading_seconds_; }
     [[nodiscard]] std::vector<TradingInterval> TradingIntervals(std::uint64_t now, double seconds) const;
+    // Keeps calendar session boundaries even when sessions form a continuous interval.
+    [[nodiscard]] std::vector<TradingInterval> TradingSessions(std::uint64_t now, double seconds,
+                                                             std::size_t max_sessions) const;
     [[nodiscard]] double TradingSeconds(std::uint64_t now, double seconds) const;
     [[nodiscard]] bool SameSession(std::uint64_t first, std::uint64_t second) const;
 

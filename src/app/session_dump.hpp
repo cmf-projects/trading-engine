@@ -70,7 +70,7 @@ public:
     void NotePortfolioDecision(std::uint32_t slot_id, std::uint64_t now, const VolMisprice&);
     void NotePortfolioOrder(std::uint64_t now, std::uint64_t id, const TouchOrder&);
     void NotePortfolioCancel(std::uint32_t slot_id, std::uint64_t now, std::uint64_t id, const LiveOrder&);
-    void NoteExit(std::uint32_t slot_id, const Market&, Position seen, const VolMisprice&);
+    void NoteExit(const SlotBooks&, const Market&, const Position& seen, const VolMisprice&);
     void NoteSvi(std::uint32_t slot_id, std::uint64_t now, const VolMisprice& strategy);
     void NoteRisk(const SlotBooks&, std::uint64_t, const VolMisprice&, const Position&, const ChainQuote&);
     [[nodiscard]] std::expected<void, std::string> Finish(const VolMisprice& strategy);
@@ -149,6 +149,8 @@ private:
     std::ofstream& PortfolioOrders(std::uint32_t slot_id);
     [[nodiscard]] std::string LogPath(std::uint32_t slot_id, std::ofstream Slot::*stream) const;
     [[nodiscard]] std::expected<void, std::string> BeginSlot(std::uint32_t slot_id, Slot&);
+    [[nodiscard]] std::optional<double> CloseHolding(const std::string& id, const Slot::Holding&,
+                                                    const std::vector<Level>& bids, const std::vector<Level>& asks) const;
     Slot& SlotFor(std::uint32_t slot_id);
     [[nodiscard]] std::expected<void, std::string> WriteTrades(std::uint32_t slot_id, Slot& slot, bool final_pass);
     [[nodiscard]] std::expected<void, std::string> WriteSummary(std::uint32_t slot_id, const Slot& slot,

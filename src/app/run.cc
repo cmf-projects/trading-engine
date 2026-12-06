@@ -395,12 +395,14 @@ void CollectOrders(VolMisprice& strategy, const SlotBooks& slot, OrderState& ord
     const bool portfolio = strategy.entry.entry_allocation == EntryAllocation::Portfolio;
     if (market.full_diagnostics) {
         if (portfolio) dump.NotePortfolioDecision(slot.slot_id, time_ns, strategy);
-        dump.NoteExit(slot.slot_id, market, seen, strategy);
+        dump.NoteExit(slot, market, seen, strategy);
         dump.NoteOptionSpreads(slot, time_ns);
         dump.NoteGamma(slot.slot_id, time_ns, strategy.GammaQuotes(market), strategy);
         if (strategy.use_svi) {
             dump.NoteSvi(slot.slot_id, time_ns, strategy);
         }
+    } else if (strategy.entry.portfolio_adaptive_exit && strategy.exit_decision && strategy.exit_decision->pnl) {
+        dump.NoteExit(slot, market, seen, strategy);
     }
     dump.NoteRisk(slot, time_ns, strategy, orders.filled, quote);
     if (strategy.strike > 0.0 &&
@@ -656,6 +658,9 @@ Status CheckEnd(const SlotRuntime& state, std::uint64_t now) {
     if (strategy.entry.portfolio_liquidate_from_ns && (option_exposure || future_exposure)) {
         return Err("feed ended with an open position or unresolved IOC before scheduled portfolio liquidation completed");
     }
+    if (strategy.entry.liquidate_from_ns && (option_exposure || future_exposure)) {
+        return Err("feed ended with an open position or unresolved IOC before scheduled liquidation completed");
+    }
     const int future_expiry = future_exposure ? orders.future_expiry : 0;
     auto close_deadline = orders.filled.LimitCloseDeadline(
         strategy.CloseDeadline(orders.option_expiry, future_expiry));
@@ -756,6 +761,7 @@ void ConfigureStrategy(VolMisprice& strategy, const Config& cfg) {
     }
     strategy.live_hedge_band = strategy.UsesFixedHedgeBand() ? strategy.hedge_band : 0.5;
     strategy.rv_bars = cfg.rv_bars;
+    strategy.rv_window_bars = cfg.rv_window_bars;
     strategy.q = cfg.strategy_q;
     strategy.kalman_r_floor = cfg.kalman_r_floor;
     LOG_INFO("strategy slot={} mode={} edge_in={} edge_out={} qty={} hedge_band={} q={}", cfg.slot_id, cfg.strategy_mode, strategy.edge_in,

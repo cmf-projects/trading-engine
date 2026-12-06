@@ -59,10 +59,23 @@ struct OptionEntrySettings {
     ExitMode exit_mode = ExitMode::IvGap;
     EntryAllocation entry_allocation = EntryAllocation::Single;
     PortfolioManagement portfolio_management = PortfolioManagement::Episode;
+    bool portfolio_rolling_exit = false;
+    bool portfolio_adaptive_exit = false;
+    bool portfolio_adaptive_entry = false;
     bool portfolio_allow_replacement = true;
     std::optional<std::uint64_t> portfolio_liquidate_from_ns;
+    int portfolio_min_entry_qty = 1;
+    std::optional<double> entry_max_residual_delta_pct;
+    bool entry_require_hedge_resolution = false;
+    bool iv_gap_short_only = false;
+    std::optional<std::uint64_t> liquidate_from_ns;
     double holding_seconds = 0;
+    double entry_pnl_buffer = 0;
+    double entry_min_rv_iv_gap = 0;
     double exit_pnl_buffer = 0;
+    std::optional<double> adaptive_exit_min_gain;
+    double adaptive_exit_error_multiplier = 1;
+    std::optional<int> adaptive_exit_hedge_step_seconds;
     double option_multiplier = 1;
     std::map<std::string, double> option_multipliers; // component_id overrides
     std::map<std::string, double> option_fx_overrides;
@@ -126,6 +139,7 @@ struct Config : OptionEntrySettings {
     std::optional<double> hedge_max_residual_pct;
     std::optional<double> hedge_max_residual_delta;
     int rv_bars = 15;
+    int rv_window_bars = 0;
     double strategy_q = 0.001;
     double kalman_r_floor = kDefaultKalmanRFloor;
     bool full_diagnostics = true;

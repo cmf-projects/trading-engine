@@ -268,20 +268,69 @@ void TestPortfolioConfig() {
     CHECK(staged.entry_allocation == legacy.entry_allocation);
     const std::string portfolio = pnl + "entry_allocation='portfolio'\n";
     CHECK(load(portfolio).portfolio_management == te::PortfolioManagement::Episode);
+    const std::string rolling_portfolio = portfolio + "exit_mode='hold_vs_close'\nportfolio_rolling_exit=true\n";
+    const auto rolling = load(rolling_portfolio);
+    CHECK(rolling.portfolio_rolling_exit);
+    ExpectThrow(portfolio + "portfolio_rolling_exit=true\n", "portfolio_rolling_exit");
+    ExpectThrow(rolling_portfolio + "portfolio_management='rebalance'\n", "portfolio_rolling_exit");
+    ExpectThrow(pnl + "exit_mode='hold_vs_close'\nportfolio_rolling_exit=true\n", "portfolio_rolling_exit");
+    const auto adaptive_portfolio = portfolio + "exit_mode='hold_vs_close'\nportfolio_adaptive_exit=true\n";
+    const auto adaptive = load(adaptive_portfolio);
+    const auto margin = load(adaptive_portfolio + "adaptive_exit_min_gain=50\nadaptive_exit_error_multiplier=0.5\n"
+                                                  "adaptive_exit_hedge_step_seconds=1800\n"
+                                                  "portfolio_adaptive_entry=true\n");
+    CHECK(margin.adaptive_exit_min_gain == 50 && margin.adaptive_exit_error_multiplier == .5);
+    CHECK(margin.adaptive_exit_hedge_step_seconds == 1800);
+    CHECK(margin.portfolio_adaptive_entry && !adaptive.portfolio_adaptive_entry);
+    ExpectThrow(adaptive_portfolio + "portfolio_adaptive_entry=true\n", "portfolio_adaptive_entry");
+    ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=50\nportfolio_adaptive_entry=1\n",
+                "portfolio_adaptive_entry");
+    ExpectThrow(rolling_portfolio + "adaptive_exit_hedge_step_seconds=1800\n", "adaptive_exit_hedge_step_seconds");
+    ExpectThrow(adaptive_portfolio + "adaptive_exit_hedge_step_seconds=1800.5\n", "adaptive_exit_hedge_step_seconds");
+    ExpectThrow(adaptive_portfolio + "adaptive_exit_hedge_step_seconds=0\n", "adaptive_exit_hedge_step_seconds");
+    CHECK(load(adaptive_portfolio + "adaptive_exit_min_gain=50\n").adaptive_exit_error_multiplier == 1);
+    ExpectThrow(rolling_portfolio + "adaptive_exit_min_gain=50\n", "adaptive_exit_min_gain");
+    ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=50\n[hedge_cost]\nenabled=false\n",
+                "adaptive_exit_min_gain");
+    ExpectThrow(adaptive_portfolio + "adaptive_exit_error_multiplier=1\n", "adaptive_exit_error_multiplier");
+    for (const std::string invalid : {"0", "-1", "inf", "nan", "'50'"}) {
+        ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=" + invalid, "adaptive_exit_min_gain");
+    }
+    for (const std::string invalid : {"-1", "inf", "nan", "'1'"}) {
+        ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=50\nadaptive_exit_error_multiplier=" + invalid,
+                    "adaptive_exit_error_multiplier");
+    }
+    CHECK(adaptive.portfolio_adaptive_exit && !adaptive.portfolio_rolling_exit);
+    ExpectThrow(portfolio + "portfolio_adaptive_exit=true\n", "portfolio_adaptive_exit");
+    ExpectThrow(rolling_portfolio + "portfolio_adaptive_exit=true\n", "portfolio_adaptive_exit");
     const auto rebalance = load(portfolio + "exit_mode='hold_vs_close'\nportfolio_management='rebalance'\n"
                                           "portfolio_allow_replacement=false\n"
+                                          "qty=20\nposition_limit=20\nportfolio_min_entry_qty=20\n"
+                                          "entry_max_residual_delta_pct=5\nentry_require_hedge_resolution=true\n"
                                           "portfolio_liquidate_from_ns=1775653200000000000\n");
     CHECK(rebalance.portfolio_management == te::PortfolioManagement::Rebalance);
     CHECK(!rebalance.portfolio_allow_replacement);
     CHECK(rebalance.portfolio_liquidate_from_ns == 1775653200000000000ULL);
-    for (const auto* original : {&legacy, &staged, &rebalance}) {
+    CHECK(rebalance.portfolio_min_entry_qty == 20);
+    CHECK(rebalance.entry_max_residual_delta_pct == 5);
+    CHECK(rebalance.entry_require_hedge_resolution);
+    for (const auto* original : {&legacy, &staged, &rebalance, &rolling, &adaptive, &margin}) {
         std::ostringstream serialized;
         te::WriteConfig(serialized, *original);
         const auto roundtrip = load(serialized.str());
         CHECK(roundtrip.entry_allocation == original->entry_allocation);
         CHECK(roundtrip.portfolio_management == original->portfolio_management);
+        CHECK(roundtrip.portfolio_rolling_exit == original->portfolio_rolling_exit);
+        CHECK(roundtrip.portfolio_adaptive_exit == original->portfolio_adaptive_exit);
+        CHECK(roundtrip.portfolio_adaptive_entry == original->portfolio_adaptive_entry);
+        CHECK(roundtrip.adaptive_exit_min_gain == original->adaptive_exit_min_gain);
+        CHECK(roundtrip.adaptive_exit_error_multiplier == original->adaptive_exit_error_multiplier);
+        CHECK(roundtrip.adaptive_exit_hedge_step_seconds == original->adaptive_exit_hedge_step_seconds);
         CHECK(roundtrip.portfolio_allow_replacement == original->portfolio_allow_replacement);
         CHECK(roundtrip.portfolio_liquidate_from_ns == original->portfolio_liquidate_from_ns);
+        CHECK(roundtrip.portfolio_min_entry_qty == original->portfolio_min_entry_qty);
+        CHECK(roundtrip.entry_max_residual_delta_pct == original->entry_max_residual_delta_pct);
+        CHECK(roundtrip.entry_require_hedge_resolution == original->entry_require_hedge_resolution);
     }
     ExpectThrow(pnl + "entry_allocation='unknown'\n", "entry_allocation");
     ExpectThrow(base + "entry_allocation='portfolio'\n", "expected_pnl");
@@ -292,6 +341,26 @@ void TestPortfolioConfig() {
     ExpectThrow(pnl + "portfolio_management='episode'\n", "portfolio");
     ExpectThrow(pnl + "portfolio_liquidate_from_ns=123\n", "portfolio");
     ExpectThrow(portfolio + "portfolio_liquidate_from_ns=0\n", "portfolio_liquidate_from_ns");
+    ExpectThrow(pnl + "portfolio_min_entry_qty=1\n", "portfolio_min_entry_qty");
+    ExpectThrow(portfolio + "portfolio_min_entry_qty=20\n", "portfolio_min_entry_qty");
+    ExpectThrow(portfolio + "portfolio_min_entry_qty=1.0\n", "portfolio_min_entry_qty");
+    const auto short_only = load(base + "iv_gap_short_only=true\nliquidate_from_ns=1775653200000000000\n"
+                                        "entry_max_residual_delta_pct=5\n");
+    CHECK(short_only.iv_gap_short_only);
+    CHECK(short_only.entry_max_residual_delta_pct == 5);
+    CHECK(short_only.liquidate_from_ns == 1775653200000000000ULL);
+    std::ostringstream short_serialized;
+    te::WriteConfig(short_serialized, short_only);
+    const auto short_roundtrip = load(short_serialized.str());
+    CHECK(short_roundtrip.iv_gap_short_only);
+    CHECK(short_roundtrip.entry_max_residual_delta_pct == 5);
+    CHECK(short_roundtrip.liquidate_from_ns == short_only.liquidate_from_ns);
+    ExpectThrow(pnl + "iv_gap_short_only=true\n", "iv_gap_short_only");
+    ExpectThrow(portfolio + "liquidate_from_ns=123\n", "liquidate_from_ns");
+    ExpectThrow(base + "liquidate_from_ns=0\n", "liquidate_from_ns");
+    ExpectThrow(pnl + "entry_max_residual_delta_pct=105\n", "entry_max_residual_delta_pct");
+    ExpectThrow(pnl + "entry_require_hedge_resolution=true\n", "entry_max_residual_delta_pct");
+    ExpectThrow(pnl + "entry_max_residual_delta_pct=5\nentry_require_hedge_resolution=1\n", "entry_require_hedge_resolution");
 }
 
 
@@ -419,6 +488,23 @@ void TestPopulationExample() {
     const auto rerun = PopulationFrom(PopulationText(copy));
     CHECK(rerun.multi && rerun.slots.size() == slots.size());
     for (size_t i = 0; i < slots.size(); ++i) CHECK(EffectiveText(rerun.slots[i]) == EffectiveText(slots[i]));
+}
+
+void TestAdaptiveExitPopulationVariant() {
+    const auto population = PopulationFrom(shared +
+        "[run]\nmode='train'\ndump_dir='d'\n[strategies.gamma]\nstrategy.entry_mode='expected_pnl'\n"
+        "strategy.exit_mode='hold_vs_close'\nstrategy.holding_seconds=3600\n"
+        "strategy.entry_allocation='portfolio'\n"
+        "[strategies.gamma.variants.fixed]\nslot_id=1\n"
+        "[strategies.gamma.variants.adaptive]\nslot_id=2\nstrategy.portfolio_adaptive_exit=true\n"
+        "strategy.adaptive_exit_min_gain=50\nstrategy.adaptive_exit_error_multiplier=2\n"
+        "strategy.portfolio_adaptive_entry=true\n");
+    CHECK(population.slots.size() == 2);
+    CHECK(!population.slots.at(0).portfolio_adaptive_exit);
+    CHECK(population.slots.at(1).portfolio_adaptive_exit);
+    CHECK(population.slots.at(1).adaptive_exit_min_gain == 50);
+    CHECK(population.slots.at(1).adaptive_exit_error_multiplier == 2);
+    CHECK(population.slots.at(1).portfolio_adaptive_entry && !population.slots.at(0).portfolio_adaptive_entry);
 }
 
 void TestPopulationInheritance() {
@@ -558,6 +644,7 @@ int main() {
     TestSmileCombinations();
     TestMissingFile();
     TestPopulationExample();
+    TestAdaptiveExitPopulationVariant();
     TestPopulationInheritance();
     TestPopulationWorkers();
     TestPopulationValidation();

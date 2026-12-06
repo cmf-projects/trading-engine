@@ -361,19 +361,25 @@ void SessionDump::NotePortfolioDecision(std::uint32_t slot_id, std::uint64_t now
         out << std::setprecision(17)
             << "time_ns\tdeadline_ns\tbuy\tsell\tbuy_qty\tsell_qty\task\tbid\tholding_seconds"
                "\toption_pnl\texecution_cost\thedge_before\thedge_after\timprovement\tbuffer"
-               "\tresult\treplacement_ns\n";
+               "\tresult\treplacement_ns";
+        if (cfg_.portfolio_adaptive_entry) out << "\tadaptive_entry_gain\tadaptive_entry_seconds";
+        out << '\n';
     }
     const auto deadline = strategy.portfolio_deadline_ns.value_or(0);
     if (strategy.portfolio_decisions.empty() || strategy.portfolio_status == "replacement_no_buy") {
         out << now << '\t' << deadline << "\t-\t-\t0\t0\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan\t"
-            << strategy.portfolio_status << '\t' << strategy.portfolio_replacement_ns << '\n';
+            << strategy.portfolio_status << '\t' << strategy.portfolio_replacement_ns;
+        if (cfg_.portfolio_adaptive_entry) out << "\tnan\tnan";
+        out << '\n';
     }
     for (const auto& row : strategy.portfolio_decisions) {
         out << now << '\t' << deadline << '\t' << (row.buy ? row.buy->component_id : "-") << '\t'
             << (row.sell ? row.sell->component_id : "-") << '\t' << row.buy_qty << '\t' << row.sell_qty << '\t'
             << row.ask << '\t' << row.bid << '\t' << row.holding_seconds << '\t' << row.option_pnl << '\t'
             << row.execution_cost << '\t' << row.hedge_before << '\t' << row.hedge_after << '\t'
-            << row.improvement << '\t' << row.buffer << '\t' << row.result << '\t' << row.replacement_ns << '\n';
+            << row.improvement << '\t' << row.buffer << '\t' << row.result << '\t' << row.replacement_ns;
+        if (cfg_.portfolio_adaptive_entry) out << '\t' << row.adaptive_entry_gain << '\t' << row.adaptive_entry_seconds;
+        out << '\n';
     }
 }
 
@@ -403,15 +409,16 @@ void SessionDump::NotePortfolioCancel(std::uint32_t slot_id, std::uint64_t now, 
         << (order.option ? order.reason : "hedge") << '\t' << order.replacement_ns << '\n';
 }
 
-void SessionDump::NoteExit(std::uint32_t slot_id, const Market& market, Position seen,
+void SessionDump::NoteExit(const SlotBooks& books, const Market& market, const Position& seen,
                            const VolMisprice& strategy) {
     if (!strategy.exit_decision) {
         return;
     }
     const auto& d = *strategy.exit_decision;
-    auto& out = SlotFor(slot_id).exit_log;
+    auto& slot = SlotFor(books.slot_id);
+    auto& out = slot.exit_log;
     if (!out.is_open()) {
-        out.open(LogPath(slot_id, &Slot::exit_log));
+        out.open(LogPath(books.slot_id, &Slot::exit_log));
         if (!out) {
             throw std::runtime_error("cannot open gamma exit decisions");
         }
@@ -419,7 +426,8 @@ void SessionDump::NoteExit(std::uint32_t slot_id, const Market& market, Position
             << "time_ns\tinstrument\texpiry\tstrike\tright\tfilled_option\tseen_option\tfilled_future\tseen_future"
                "\tfirst_fill_ns\tdeadline_ns\tremaining_seconds\tforecast_rv\tpnl_currency\texit_pnl_buffer\treason"
                "\tgamma_pnl\ttheta_cost\toption_exit_now\tfutures_unwind_now\thedge_adjustment\thedge_rebalance"
-               "\toption_exit_at_end\tfutures_unwind_at_end\tclose_now\thold\thold_advantage\n";
+               "\toption_exit_at_end\tfutures_unwind_at_end\tclose_now\thold\thold_advantage"
+               "\tforecast_error_cost\tmin_hold_gain\tconservative_hold_gain\tliquidation_pnl\n";
     }
     out << market.time_ns << '\t' << d.instrument << '\t' << strategy.expiry_date << '\t' << strategy.strike
         << '\t' << (strategy.right == OptionRight::Call ? 'C' : 'P')
@@ -432,7 +440,7 @@ void SessionDump::NoteExit(std::uint32_t slot_id, const Market& market, Position
     if (d.deadline_ns) {
         out << *d.deadline_ns;
     }
-    out << '\t' << d.remaining_seconds << '\t' << strategy.fair_vol << '\t' << cfg_.pnl_currency
+    out << '\t' << d.remaining_seconds << '\t' << d.forecast_rv.value_or(strategy.fair_vol) << '\t' << cfg_.pnl_currency
         << '\t' << cfg_.exit_pnl_buffer << '\t' << d.reason;
     if (d.pnl) {
         const auto& p = *d.pnl;
@@ -443,7 +451,29 @@ void SessionDump::NoteExit(std::uint32_t slot_id, const Market& market, Position
     } else {
         out << "\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan";
     }
-    out << '\n';
+    double liquidation_pnl = NAN;
+    if (strategy.entry.portfolio_adaptive_exit && d.pnl) {
+        liquidation_pnl = slot.cash;
+        for (const auto& id : slot.first_fill_order) {
+            const auto& holding = slot.positions.at(id);
+            if (holding.qty == 0) continue;
+            const Book* book = books.Find(id);
+            if (!book || !book->fresh(market.time_ns, strategy.svi_max_quote_age_ns)) {
+                liquidation_pnl = NAN;
+                break;
+            }
+            const auto flow = CloseHolding(id, holding, book->bids, book->asks);
+            if (!flow) {
+                liquidation_pnl = NAN;
+                break;
+            }
+            liquidation_pnl += *flow;
+        }
+    }
+    const auto minimum = strategy.entry.adaptive_exit_min_gain;
+    const double conservative_gain = d.forecast_error_cost ? d.GainAfterError() : NAN;
+    out << '\t' << d.forecast_error_cost.value_or(NAN) << '\t' << minimum.value_or(NAN)
+        << '\t' << conservative_gain << '\t' << liquidation_pnl << '\n';
 }
 
 void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows,
@@ -821,6 +851,13 @@ std::expected<void, std::string> SessionDump::WriteTrades(std::uint32_t slot_id,
     return {};
 }
 
+std::optional<double> SessionDump::CloseHolding(const std::string& id, const Slot::Holding& holding,
+                                                const std::vector<Level>& bids, const std::vector<Level>& asks) const {
+    const auto& side = holding.qty > 0 ? bids : asks;
+    const double fee = holding.option ? cfg_.OptionExitCommission(id) : cfg_.futures_fee_per_contract;
+    return CloseCashFlow(holding.qty, side, tick_size_, holding.scale, fee, holding.option);
+}
+
 SlotDumpMetrics SessionDump::Metrics(std::uint32_t slot_id) const {
     SlotDumpMetrics metrics;
     const auto it = slots_.find(slot_id);
@@ -836,9 +873,7 @@ SlotDumpMetrics SessionDump::Metrics(std::uint32_t slot_id) const {
         }
         ++metrics.open_positions;
         if (metrics.hypothetical_close_pnl) {
-            const auto& side = holding.qty > 0 ? holding.last_bids : holding.last_asks;
-            const double fee = holding.option ? cfg_.OptionExitCommission(id) : cfg_.futures_fee_per_contract;
-            const auto flow = CloseCashFlow(holding.qty, side, tick_size_, holding.scale, fee, holding.option);
+            const auto flow = CloseHolding(id, holding, holding.last_bids, holding.last_asks);
             if (flow) {
                 *metrics.hypothetical_close_pnl += *flow;
             } else {
@@ -874,6 +909,12 @@ std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id
     if (cfg_.entry_allocation == EntryAllocation::Portfolio) {
         out << "portfolio_management " << PortfolioManagementName(cfg_.portfolio_management) << "\n";
         out << "portfolio_status " << (strategy ? strategy->portfolio_status : "uninitialized") << "\n";
+        if (strategy && cfg_.portfolio_adaptive_entry) {
+            const auto& stats = strategy->adaptive_entry_stats;
+            out << "adaptive_entry_checked " << stats.checked << "\n"
+                << "adaptive_entry_rejected " << stats.rejected << "\n"
+                << "adaptive_entry_best_gain_before_futures " << stats.best_gain_before_futures.value_or(NAN) << "\n";
+        }
     }
     out << "pnl_currency " << cfg_.pnl_currency << "\n"
         << "option_commission " << slot.option_commission << "\n"

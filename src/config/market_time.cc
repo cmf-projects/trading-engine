@@ -126,6 +126,14 @@ std::vector<TradingInterval> MarketTime::TradingIntervals(std::uint64_t now, dou
     if (continuous_) {
         return {{0, seconds}};
     }
+    return TradingSessions(now, seconds, std::numeric_limits<std::size_t>::max());
+}
+
+std::vector<TradingInterval> MarketTime::TradingSessions(std::uint64_t now, double seconds,
+                                                        std::size_t max_sessions) const {
+    if (!(seconds > 0 && std::isfinite(seconds)) || max_sessions == 0) {
+        return {};
+    }
     std::vector<TradingInterval> out;
     const auto first = Time(now);
     for (auto day = Day(now);; day += std::chrono::days{1}) {
@@ -137,6 +145,7 @@ std::vector<TradingInterval> MarketTime::TradingIntervals(std::uint64_t now, dou
             const double close = duration<double>(ToSystem(day, settings_.close_minute) - first).count();
             if (std::max(0., open) < std::min(seconds, close)) {
                 out.push_back({std::max(0., open), std::min(seconds, close)});
+                if (out.size() == max_sessions) break;
             }
         }
     }
