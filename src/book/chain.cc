@@ -1,4 +1,5 @@
 #include "book/chain.hpp"
+#include "common/time.hpp"
 
 #include "book/book.hpp"
 #include "log/log.hpp"
@@ -191,11 +192,18 @@ std::optional<LegDesc> DescribeEncoded(std::string_view component_id, double tic
     return desc;
 }
 
-Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry) {
+Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry,
+                const HedgeFutureBinding* hedge) {
+    const auto it = std::ranges::find(books.slots(), slot_id, &SlotBooks::slot_id);
+    return it == books.slots().end() ? Chain{} : it->BoundChain(legs, by_option_expiry, hedge);
+}
+
+Chain SlotBooks::BoundChain(std::span<const LegDesc> legs, bool by_option_expiry,
+                            const HedgeFutureBinding* hedge) const {
     std::vector<Leg> ready;
     ready.reserve(legs.size());
     for (const LegDesc& desc : legs) {
-        const Book* book = books.Find(slot_id, desc.component_id);
+        const Book* book = Find(desc.component_id);
         if (book == nullptr) {
             continue;
         }
@@ -207,7 +215,20 @@ Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDe
             .strike = desc.strike,
         });
     }
-    return BuildChain(ready, by_option_expiry);
+    auto chain = BuildChain(ready, by_option_expiry);
+    if (hedge) {
+        const auto node = std::ranges::find(chain.expiries, hedge->option_expiry, &ExpiryNode::expiry);
+        if (node != chain.expiries.end()) {
+            const auto future = std::ranges::find_if(ready, [&](const Leg& leg) {
+                return leg.kind == LegKind::Future && leg.book->component_id == hedge->component_id;
+            });
+            // A missing pinned book leaves the hedge unavailable until it returns.
+            node->future = future == ready.end() ? nullptr : future->book;
+            node->future_tick = future == ready.end() ? 0 : future->tick;
+            node->future_expiry = hedge->future_expiry;
+        }
+    }
+    return chain;
 }
 
 [[nodiscard]] int CalendarDays(int yyyymmdd) {
@@ -229,8 +250,8 @@ Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDe
 
 double YearFraction(int yyyymmdd, std::uint64_t now_ns) {
     const int days = CalendarDays(yyyymmdd);
-    constexpr double day_ns = 86400.0 * 1e9;
-    return days > 0 ? (days * day_ns - static_cast<double>(now_ns)) / (365.0 * day_ns) : 0.0;
+    constexpr double day_ns = static_cast<double>(kSecondsPerDay) * kNanosecondsPerSecond;
+    return days > 0 ? (days * day_ns - static_cast<double>(now_ns)) / (kSecondsPerYear * kNanosecondsPerSecond) : 0.0;
 }
 
 namespace {
@@ -278,6 +299,7 @@ void PlaceLeg(Chain& chain, const Leg& leg) {
         if (expiry.future == nullptr) {
             expiry.future = leg.book;
             expiry.future_tick = leg.tick;
+            expiry.future_expiry = leg.expiry;
         }
         return;
     }
@@ -367,6 +389,7 @@ Chain BuildChain(std::span<const Leg> legs, bool by_option_expiry) {
                     nearest = days;
                     node.future = leg.book;
                     node.future_tick = leg.tick;
+                    node.future_expiry = leg.expiry;
                 }
             }
         }

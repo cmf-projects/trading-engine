@@ -39,14 +39,14 @@ struct Stream {
     te::SmileFit fit() const { return {f, t, strikes, iv, cov, var}; }
     void tick(te::SmileDynamicsModel& m, int id = date) const { m.Observe(id, now, &shape, fit(), stamps); }
     void advance(double a, double b, bool noise = false) {
-        const double old = f, r = now % 2 ? .0007 : -.0009;
+        const double old = f, old_t = t, r = now % 2 ? .0007 : -.0009;
         f *= std::exp(r);
         t -= 0.000001;
         ++now;
         sample();
         for (std::size_t i = 0; i < iv.size(); ++i) {
             const double k = std::log(strikes[i] / old);
-            iv[i] = shape.impliedVolatility(k - a * r, t) + b * r + (noise ? 1e-5 * std::sin(i + now) : 0);
+            iv[i] = shape.impliedVolatility(k - a * r, old_t) + b * r + (noise ? 1e-5 * std::sin(i + now) : 0);
         }
     }
 };
@@ -165,6 +165,18 @@ void Learning() {
     s.advance(.3, .3);
     s.tick(adaptive);
     CHECK(adaptive.slices().at(date).state.observations == slice.state.observations + static_cast<int>(n));
+    {
+        std::ofstream legacy(cfg.dynamics.model_path, std::ios::trunc);
+        legacy << R"({"version":1,"model":"raw_svi_iv_rls","variance_roll":"fixed_total_variance"})";
+    }
+    cfg.dynamics.mode = "frozen";
+    bool rejected_legacy = false;
+    try {
+        frozen.Initialize(cfg);
+    } catch (const std::runtime_error& e) {
+        rejected_legacy = std::string_view(e.what()).find("retrain") != std::string_view::npos;
+    }
+    CHECK(rejected_legacy);
     std::filesystem::remove(cfg.dynamics.model_path);
     cfg.dynamics.mode = "disabled";
     cfg.greeks_mode = "market";

@@ -1,16 +1,36 @@
 #pragma once
 
 #include "config/smile_settings.hpp"
+#include "config/market_time.hpp"
 #include <cstdint>
 #include <iosfwd>
 #include <optional>
 #include <map>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace te {
 
+inline constexpr double kDefaultKalmanRFloor = 1e-14;
+
 enum class EntryMode { IvGap, ExpectedPnl };
 enum class ExitMode { IvGap, HoldVsClose };
+enum class EntryAllocation { Single, Staged, Portfolio };
+enum class PortfolioManagement { Episode, Rebalance };
+
+inline const char* EntryAllocationName(EntryAllocation allocation) {
+    switch (allocation) {
+        case EntryAllocation::Single: return "single";
+        case EntryAllocation::Staged: return "staged";
+        case EntryAllocation::Portfolio: return "portfolio";
+    }
+    return "unknown";
+}
+
+inline const char* PortfolioManagementName(PortfolioManagement management) {
+    return management == PortfolioManagement::Rebalance ? "rebalance" : "episode";
+}
 
 enum class HedgeCostMethod { Analytical, FastMonteCarlo, MonteCarlo };
 
@@ -37,8 +57,25 @@ struct OptionEntrySettings {
     double futures_fee_per_contract = 0;
     EntryMode entry_mode = EntryMode::IvGap;
     ExitMode exit_mode = ExitMode::IvGap;
+    EntryAllocation entry_allocation = EntryAllocation::Single;
+    PortfolioManagement portfolio_management = PortfolioManagement::Episode;
+    bool portfolio_rolling_exit = false;
+    bool portfolio_adaptive_exit = false;
+    bool portfolio_adaptive_entry = false;
+    bool portfolio_allow_replacement = true;
+    std::optional<std::uint64_t> portfolio_liquidate_from_ns;
+    int portfolio_min_entry_qty = 1;
+    std::optional<double> entry_max_residual_delta_pct;
+    bool entry_require_hedge_resolution = false;
+    bool iv_gap_short_only = false;
+    std::optional<std::uint64_t> liquidate_from_ns;
     double holding_seconds = 0;
+    double entry_pnl_buffer = 0;
+    double entry_min_rv_iv_gap = 0;
     double exit_pnl_buffer = 0;
+    std::optional<double> adaptive_exit_min_gain;
+    double adaptive_exit_error_multiplier = 1;
+    std::optional<int> adaptive_exit_hedge_step_seconds;
     double option_multiplier = 1;
     std::map<std::string, double> option_multipliers; // component_id overrides
     std::map<std::string, double> option_fx_overrides;
@@ -67,6 +104,9 @@ struct OptionEntrySettings {
 };
 
 struct Config : OptionEntrySettings {
+    std::uint32_t slot_id = 1;
+    std::string strategy_name;
+    std::string variant_name;
     std::string uds_path;
     std::string population_id;
     // Legacy single-dataset path; feed runs require fut_dataset + opt_dataset.
@@ -89,6 +129,7 @@ struct Config : OptionEntrySettings {
     int qty = 1;
     int position_limit = 1;
     SmileSettings smile;
+    MarketTimeSettings market_time;
     bool allow_reduce_on_invalid_smile = true;
     double hedge_band = 0.2;
     double hedge_cost_ticks = 1;
@@ -96,8 +137,11 @@ struct Config : OptionEntrySettings {
     std::uint32_t hedge_spread_window_days = 7;
     double hedge_multiple = 12;
     std::optional<double> hedge_max_residual_pct;
+    std::optional<double> hedge_max_residual_delta;
     int rv_bars = 15;
+    int rv_window_bars = 0;
     double strategy_q = 0.001;
+    double kalman_r_floor = kDefaultKalmanRFloor;
     bool full_diagnostics = true;
     std::string dump_dir = "dump";
     int dump_batch_trades = 20;
@@ -110,5 +154,18 @@ struct Config : OptionEntrySettings {
 [[nodiscard]] Config LoadConfig(const std::string& path);
 
 void WriteConfig(std::ostream& out, const Config& cfg);
+
+struct PopulationConfigSource;
+
+struct PopulationConfig {
+    std::vector<Config> slots;
+    bool multi = false;
+    std::uint32_t workers = 0;  // Zero selects automatic parallelism for slots and hedge candidates.
+    // Retain user-defined inheritance for a replay of the loaded configuration.
+    std::shared_ptr<const PopulationConfigSource> source{};
+};
+
+[[nodiscard]] PopulationConfig LoadPopulationConfig(const std::string& path);
+void WritePopulationConfig(std::ostream& out, const PopulationConfig& population);
 
 }  // namespace te

@@ -1,5 +1,6 @@
 #include "app/session_dump.hpp"
 #include "strategy/gamma_scalping/option_spread.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -78,6 +79,20 @@ std::string Read(const std::filesystem::path& p) {
     content << file.rdbuf();
     return content.str();
 }
+void UpdateBook(te::Books& books, const std::string& id, int bid, int ask, std::uint64_t time = 100) {
+    transport::BusBookUpdate update{
+        .component_id = id, .kind = transport::BusBookPatchKind::Keyframe,
+        .bids = {{.price = {.whole = bid}, .qty = 1}}, .asks = {},
+    };
+    if (ask > 0) {
+        update.asks.push_back({.price = {.whole = ask}, .qty = 1});
+    }
+    transport::BusTick tick;
+    tick.pop_ts_ns = time;
+    tick.slots.push_back({.slot_id = 1, .n_books = 1, .books = {update}, .trades = {}});
+    books.Apply(tick);
+}
+
 void TestLedger() {
     char dir[] = "/tmp/option-spread-test-XXXXXX";
     CHECK(mkdtemp(dir));
@@ -103,11 +118,11 @@ void TestLedger() {
         te::SessionDump dump(cfg, 1);
         auto book = MakeBook(8, 12);
         book.component_id = id;
-        te::SlotBooks slot;
-        slot.slot_id = 1;
-        slot.books.push_back(book);
-        te::Leg leg{&slot.books[0], 1, te::LegKind::Call, 20260612, 1.170};
-        slot.chain = te::BuildChain(std::span(&leg, 1));
+        te::Books books;
+        UpdateBook(books, id, 8, 12);
+        const te::LegDesc leg{id, 1, te::LegKind::Call, 20260612, 1.170};
+        books.Bind(1, std::span(&leg, 1));
+        const auto& slot = books.slots().front();
         dump.NoteOptionSpreads(slot, 100);
         dump.NoteFill(1, 101, 1, id, 1, {12, 0},
                       {.option = true, .sign = 1, .decision_mid = 10, .decision_time_ns = 100});
@@ -125,7 +140,7 @@ void TestLedger() {
         forecast.rebalance = 25;
         forecast.closing = 75;
         strategy.entry_decisions.emplace(&book, te::VolMisprice::EntryDecision{
-            {202, -2, 5}, .2, "selected", forecast, 20});
+            {202, -2, 5}, .2, "selected", forecast, 20, 1.25, 8.3, {8'300'000'000, 10'000'000'000}});
         const te::GammaQuote q{&book, 20260612, te::OptionRight::Call, 100, 100, 12, .2, {}};
         dump.NoteGamma(1, 112, std::span(&q, 1), strategy);
         dump.NoteFill(1, 120, 3, "future", 2, {11, 0}, {.option=false, .sign=1, .decision_mid=10});
@@ -135,11 +150,12 @@ void TestLedger() {
     const auto summary = Read(path / "summary.txt");
     CHECK(summary.find("actual_option_spread_cost 120\n") != summary.npos);
     CHECK(summary.find("option_commission 4.5\n") != summary.npos);
-    for (auto key : {"cash", "realized_pnl", "pnl"}) {
+    for (auto key : {"cash", "realized_pnl", "pnl", "hypothetical_close_pnl"}) {
         CHECK(summary.find(std::string("\n") + key + " -167.5\n") != summary.npos);
     }
     const auto gamma = Read(path / "gamma_scores.tsv");
-    CHECK(gamma.find("expected_hedge_cost") != gamma.npos);
+    CHECK(gamma.find("hedge_cost_per_contract\tholding_ns\n") != gamma.npos);
+    CHECK(gamma.ends_with("\t1.25\t8300000000\n"));
     CHECK(gamma.find("\tselected\tanalytical\t0\t0\t75\t25\t75\t175\t195\t") != gamma.npos);
     auto risk = Read(path / "hedge_risk.tsv");
     CHECK(risk.find("\t-61.5\t") != risk.npos && risk.find("\t-124.5\t") != risk.npos);
@@ -173,11 +189,11 @@ void TestLedgerBatchesAndReversal() {
     dump.NoteFill(1, 101, 2, fut, 1, {20, 0}, {.sign = 1, .decision_mid = 19});
     dump.NoteFill(1, 102, 3, opt, 1, {12, 0}, {.option = true, .sign = -1, .decision_mid = 13});
     dump.NoteFill(1, 103, 4, opt, 3, {8, 0}, {.option = true, .sign = -1});
-    auto mark = MakeBook(8, 10);
-    mark.component_id = opt;
-    dump.NoteBooks(1, {mark});
-    mark.asks.clear();
-    dump.NoteBooks(1, {mark});
+    te::Books books;
+    UpdateBook(books, opt, 8, 10);
+    dump.NoteBooks(books.slots().front());
+    UpdateBook(books, opt, 8, 0);
+    dump.NoteBooks(books.slots().front());
     CHECK(dump.Finish(te::VolMisprice{}));
 
     const auto summary = Read(path / "summary.txt");
@@ -186,6 +202,7 @@ void TestLedgerBatchesAndReversal() {
     CHECK(summary.find("\noption_commission 5\n") != summary.npos);
     CHECK(summary.find("\npeak_long_option_premium 300\n") != summary.npos);
     CHECK(summary.find("\npnl -\nnote open_unmarked\n") != summary.npos);
+    CHECK(summary.find("\nhypothetical_close_pnl -\n") != summary.npos);
     const auto option_line = summary.find("open " + opt + " -1 8 9\n");
     const auto future_line = summary.find("open " + fut + " 1 20 -\n");
     CHECK(option_line < future_line && future_line != summary.npos);
@@ -193,6 +210,78 @@ void TestLedgerBatchesAndReversal() {
     const auto first = rows.find("fill\t100\t1\t");
     CHECK(first != rows.npos && rows.find("fill\t100\t1\t", first + 1) == rows.npos);
     CHECK(rows.find("\tnan\t1\t2\tnan\t2.5\tnan\tQUOTE\n") != rows.npos);
+    std::filesystem::remove_all(dir);
+}
+
+void TestFlatInstrumentKeepsUpdatingItsMark() {
+    char dir[] = "/tmp/flat-mark-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    te::Config cfg;
+    cfg.dump_dir = dir;
+    const std::string fut = "FUT";
+    te::Books books;
+    te::SessionDump dump(cfg, 1);
+    dump.NoteFill(1, 100, 1, fut, 1, {100, 0}, {.sign = 1, .decision_mid = 100});
+    UpdateBook(books, fut, 99, 101);
+    dump.NoteBooks(books.slots().front());
+    dump.NoteFill(1, 101, 2, fut, 1, {101, 0}, {.sign = -1, .decision_mid = 101});
+    UpdateBook(books, fut, 109, 111);
+    dump.NoteBooks(books.slots().front());
+    UpdateBook(books, fut, 109, 0);
+    dump.NoteFill(1, 102, 3, fut, 1, {109, 0}, {.sign = -1});
+    dump.NoteBooks(books.slots().front());
+    CHECK(dump.Finish(te::VolMisprice{}));
+    const auto summary = Read(std::filesystem::path(dir) / cfg.population_id / "1" / "summary.txt");
+    CHECK(summary.find("\nrealized_pnl 1\n") != summary.npos);
+    CHECK(summary.find("\npnl 0\n") != summary.npos);
+    CHECK(summary.find("\nhypothetical_close_pnl -1\n") != summary.npos);
+    CHECK(summary.find("open FUT -1 109 110\n") != summary.npos);
+    std::filesystem::remove_all(dir);
+}
+
+void TestHypotheticalCloseUsesAvailableDepth() {
+    char dir[] = "/tmp/close-pnl-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    te::Config cfg;
+    cfg.dump_dir = dir;
+    cfg.full_diagnostics = false;
+    cfg.option_multiplier = 5;
+    cfg.option_fx_to_pnl = 2;
+    cfg.option_entry_commission = .5;
+    cfg.option_exit_commissions["call"] = 1.5;
+    cfg.future_multiplier = 5;
+    cfg.futures_fee_per_contract = .25;
+
+    for (bool thin : {false, true}) {
+        cfg.population_id = thin ? "thin" : "full-depth";
+        te::SessionDump dump(cfg, 1);
+        dump.NoteFill(1, 100, 1, "call", 3, {10, 0}, {.option = true, .sign = 1});
+        dump.NoteFill(1, 100, 2, "future", 2, {100, 0}, {.sign = -1});
+        te::Books books;
+        transport::BusTick tick;
+        tick.pop_ts_ns = 101;
+        tick.slots.push_back({.slot_id = 1, .n_books = 2, .books = {
+            {.component_id = "call", .kind = transport::BusBookPatchKind::Keyframe,
+             .bids = {{{9, 0}, 1}, {{8, 0}, 2}}, .asks = {}},
+            {.component_id = "future", .kind = transport::BusBookPatchKind::Keyframe,
+             .bids = {}, .asks = {{{101, 0}, 2}}},
+        }, .trades = {}});
+        books.Apply(tick);
+        dump.NoteBooks(books.slots().front());
+        if (thin) {
+            // A newer side supersedes the old depth even when it cannot fill the holding.
+            UpdateBook(books, "call", 11, 0, 102);
+            dump.NoteBooks(books.slots().front());
+        }
+        CHECK(dump.Finish(te::VolMisprice{}));
+        const auto summary = Read(std::filesystem::path(dir) / cfg.population_id / "1" / "summary.txt");
+        CHECK(summary.find("\nfills 2\n") != summary.npos);
+        CHECK(summary.find("\nopen_positions 2\n") != summary.npos);
+        CHECK(summary.find("\npnl -\n") != summary.npos);
+        // Cash 698, option sale +245.5, futures buyback -1010.5.
+        CHECK(summary.find(thin ? "\nhypothetical_close_pnl -\n" : "\nhypothetical_close_pnl -67\n")
+              != summary.npos);
+    }
     std::filesystem::remove_all(dir);
 }
 
@@ -244,6 +333,44 @@ void TestHedgeRiskUsesExecutedPosition() {
     double future = 0, residual = 0;
     CHECK(static_cast<bool>(fields >> option >> future >> residual));
     CHECK(option == 5 && future == -2 && std::abs(residual - expected) < 1e-12);
+    std::filesystem::remove_all(dir);
+}
+
+void TestDeltaPnlIncludesUnchangedMid() {
+    char dir[] = "/tmp/option-risk-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    te::Config cfg;
+    cfg.dump_dir = dir;
+    cfg.population_id = "delta_pnl";
+    te::SlotBooks slot;
+    slot.slot_id = 1;
+    te::Book future;
+    future.component_id = "future";
+    te::ChainQuote quote;
+    quote.future = &future;
+    quote.future_tick = 1;
+    te::VolMisprice strategy;
+    strategy.hedge_residual = 1;
+    {
+        te::SessionDump dump(cfg, 1);
+        std::uint64_t now = 0;
+        // After a missing quote, the new mid starts a new sequence.
+        for (int mid : {100, 100, 101, 101, 0, 104}) {
+            future = mid ? MakeBook(mid, mid) : te::Book{};
+            future.component_id = "future";
+            future.bid_time_ns = future.ask_time_ns = ++now;
+            dump.NoteRisk(slot, now, strategy, {.future = 1}, quote);
+        }
+        CHECK(dump.Finish(strategy));
+    }
+    const auto summary = Read(std::filesystem::path(dir) / cfg.population_id / "1" / "summary.txt");
+    CHECK(summary.find("residual_delta_pnl 1\n") != std::string::npos);
+    CHECK(summary.find("residual_delta_pnl_increments 3\n") != std::string::npos);
+    const std::string label = "residual_delta_pnl_increment_variance ";
+    const auto at = summary.find(label);
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos)
+        CHECK(std::abs(std::stod(summary.substr(at + label.size())) - 1. / 3) < 1e-6);
     std::filesystem::remove_all(dir);
 }
 
@@ -301,13 +428,93 @@ void TestDumpReuseAndFinalFailure() {
     }
     std::filesystem::remove_all(dir);
 }
+
+void TestPopulationDumpAndRestart() {
+    char dir[] = "/tmp/population-dump-test-XXXXXX";
+    CHECK(mkdtemp(dir));
+    const auto root = std::filesystem::path(dir) / "comparison";
+    const auto config = root / "config.toml";
+    const auto index = root / "strategies.tsv";
+    std::filesystem::create_directories(root);
+    // Exercise the case where the input is the very file that Begin will replace.
+    std::ofstream(config) << "[population]\npopulation_id='comparison'\nuds_path='/tmp/test.sock'\n"
+                          << "fut_dataset='futures'\nopt_dataset='options'\n"
+                          << "[run]\nmode='train'\ndump_dir='" << dir << "'\n"
+                          << "[strategies.sample.variants.traded]\nslot_id=7\nstrategy.dump.batch_trades=2\n"
+                          << "[strategies.sample.variants.idle]\nslot_id=8\n";
+    const auto population = te::LoadPopulationConfig(config.string());
+    const te::PopulationConfig legacy{{population.slots.front()}, false};
+    {
+        te::PopulationDump dump(population);
+        CHECK(dump.Begin());
+        CHECK(!std::filesystem::exists(index));
+        CHECK(!te::PopulationDump(population).Begin());
+        CHECK(!te::PopulationDump(legacy).Begin());
+        std::vector<te::SlotDumpResult> rows;
+        te::VolMisprice strategy;
+        for (const auto& cfg : population.slots) {
+            te::SessionDump slot(cfg, 1);
+            CHECK(slot.Begin(cfg.slot_id));
+            if (cfg.slot_id == 7) {
+                slot.NoteFill(7, 100, 1, "future", 2, {10, 0}, {.sign = 1, .decision_mid = 10});
+                slot.NoteFill(7, 101, 2, "future", 1, {12, 0}, {.sign = -1, .decision_mid = 12});
+                slot.NoteFill(7, 102, 3, "future", 1, {13, 0}, {.sign = -1, .decision_mid = 13});
+            }
+            CHECK(slot.Finish(strategy));
+            rows.push_back({cfg.slot_id, "ok", {}, slot.Metrics(cfg.slot_id)});
+        }
+        std::ranges::reverse(rows);  // Finalization order need not match config order.
+        CHECK(dump.Finish(rows));
+    }
+    const auto saved = te::LoadPopulationConfig(config.string());
+    CHECK(saved.multi && saved.slots.size() == 2);
+    CHECK(Read(index).find("sample\ttraded\t7\t7/\tok\t3\t5\t5\t5\tQUOTE\t\n") != std::string::npos);
+    CHECK(Read(index).find("sample\tidle\t8\t8/\tok\t0\t0\t0\t0\tQUOTE\t\n") != std::string::npos);
+    CHECK(Read(root / "7" / "summary.txt").find("\nfills 3\n") != std::string::npos);
+    CHECK(Read(root / "7" / "trades_train.tsv").find("\nfill\t102\t3\t") != std::string::npos);
+    CHECK(Read(root / "8" / "trades_train.tsv").find("\nfill\t") == std::string::npos);
+    CHECK(Read(root / "8" / "summary.txt").find("\nfills 0\n") != std::string::npos);
+    {
+        auto unrelated = legacy;
+        unrelated.slots.front().slot_id = 42;
+        te::PopulationDump other(unrelated);
+        CHECK(other.Begin() && std::filesystem::exists(index));
+        te::PopulationDump single(legacy);
+        CHECK(single.Begin());
+        CHECK(!std::filesystem::exists(index));
+        CHECK(!te::PopulationDump(saved).Begin());
+        CHECK(single.Finish({}));
+    }
+    {
+        te::PopulationDump restart(saved);
+        CHECK(restart.Begin());
+        CHECK(!std::filesystem::exists(index));
+        CHECK(te::LoadPopulationConfig(config.string()).slots.size() == 2);
+        const te::SlotDumpResult interrupted[] = {
+            {7, "incomplete", "transport\tfailed\nat tick", {}}, {8, "error", "failed checkpoint", {}}};
+        // Prevent the rename. Its temporary file is cleaned up and the index can be retried.
+        std::filesystem::create_directory(index);
+        CHECK(!restart.Finish(interrupted));
+        CHECK(std::filesystem::remove(index));
+        CHECK(restart.Finish(interrupted));
+        CHECK(Read(index).find("\tQUOTE\ttransport failed at tick\n") != std::string::npos);
+        CHECK(Read(index).find("8\t8/\terror\t0\t0\t0\t0\tQUOTE\tfailed checkpoint\n") != std::string::npos);
+        for (const auto& entry : std::filesystem::directory_iterator(root))
+            CHECK(!entry.path().filename().string().starts_with("strategies.tsv."));
+    }
+    std::filesystem::remove_all(dir);
+}
 } // namespace
 int main() {
     TestExpected();
     TestFill();
     TestLedger();
     TestLedgerBatchesAndReversal();
+    TestFlatInstrumentKeepsUpdatingItsMark();
+    TestHypotheticalCloseUsesAvailableDepth();
     TestHedgeRiskUsesExecutedPosition();
+    TestDeltaPnlIncludesUnchangedMid();
     TestDumpReuseAndFinalFailure();
+    TestPopulationDumpAndRestart();
     return failures ? 1 : 0;
 }

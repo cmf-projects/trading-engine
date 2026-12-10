@@ -61,6 +61,13 @@ struct SlotBooks {
     bool prepared = false;
     Chain chain;
 
+    [[nodiscard]] const Book* Find(const std::string& component_id) const;
+
+    // Both operations touch this slot only. Rebind after dropping any books.
+    void DropMany(const std::unordered_set<std::string>& component_ids);
+    [[nodiscard]] Chain BoundChain(std::span<const LegDesc> legs, bool by_option_expiry,
+                                   const HedgeFutureBinding* hedge) const;
+
 private:
     friend class Books;
     // Offsets survive vector reallocations when a new instrument arrives.
@@ -74,13 +81,18 @@ public:
     void Prepare(std::uint32_t slot_id, std::span<const std::string> component_ids);
 
     // Groups the prepared books of this slot. Call once after Prepare.
-    void Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry = false);
+    void Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry = false,
+              const HedgeFutureBinding* hedge = nullptr);
     // Removes one book. The chain is stale until the next Bind.
     bool Drop(std::uint32_t slot_id, const std::string& component_id);
     // Removes these books from every slot. Rebind the chains before using them.
     void DropMany(const std::unordered_set<std::string>& component_ids);
 
+    void DropMany(std::uint32_t slot_id, const std::unordered_set<std::string>& component_ids);
+
     void Apply(const transport::BusTick& tick);
+    // References remain stable while subsequent frames retain the same slot set.
+    [[nodiscard]] SlotBooks& At(std::uint32_t slot_id) { return slots_.at(slot_positions_.at(slot_id)); }
 
     [[nodiscard]] const Chain* chain(std::uint32_t slot_id) const;
 
@@ -90,11 +102,13 @@ public:
 
 private:
     static Book* EnsureBook(SlotBooks&, const std::string& component_id);
+    SlotBooks& EnsureSlot(std::uint32_t slot_id);
     std::vector<SlotBooks> slots_;
+    std::unordered_map<std::uint32_t, std::size_t> slot_positions_;
 };
 
 // Prepared books of the slot. Pointers address those shells.
 [[nodiscard]] Chain BindChain(const Books& books, std::uint32_t slot_id, std::span<const LegDesc> legs,
-                              bool by_option_expiry = false);
+                              bool by_option_expiry = false, const HedgeFutureBinding* hedge = nullptr);
 
 }  // namespace te

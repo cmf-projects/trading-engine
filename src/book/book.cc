@@ -70,19 +70,20 @@ void ApplyUpdate(Book& book, const transport::BusBookUpdate& update, std::uint64
     update_side(book.asks, update.asks, book.ask_time_ns, false);
 }
 
-SlotBooks& EnsureSlot(std::vector<SlotBooks>& slots, std::uint32_t slot_id) {
-    for (SlotBooks& slot : slots) {
-        if (slot.slot_id == slot_id) {
-            return slot;
+}  // namespace
+
+SlotBooks& Books::EnsureSlot(std::uint32_t slot_id) {
+    const auto [it, created] = slot_positions_.try_emplace(slot_id, slots_.size());
+    if (created) {
+        try {
+            slots_.emplace_back().slot_id = slot_id;
+        } catch (...) {
+            slot_positions_.erase(it);
+            throw;
         }
     }
-    SlotBooks created;
-    created.slot_id = slot_id;
-    slots.push_back(std::move(created));
-    return slots.back();
+    return slots_[it->second];
 }
-
-}  // namespace
 
 Book* Books::EnsureBook(SlotBooks& slot, const std::string& id) {
     const auto found = slot.book_positions_.find(id);
@@ -111,7 +112,7 @@ void Books::Apply(const transport::BusTick& tick) {
         std::min(tick.n_books, static_cast<std::uint32_t>(tick.books.size()));
 
     for (const transport::BusSlotTick& slot_tick : tick.slots) {
-        SlotBooks& slot = EnsureSlot(slots_, slot_tick.slot_id);
+        SlotBooks& slot = EnsureSlot(slot_tick.slot_id);
         // Shared keyframe only. Later ticks leave n_books at 0.
         if (n_shared > 0) {
             for (std::uint32_t i = 0; i < n_shared; ++i) {
@@ -143,7 +144,7 @@ void Books::Apply(const transport::BusTick& tick) {
 }
 
 void Books::Prepare(std::uint32_t slot_id, std::span<const std::string> component_ids) {
-    SlotBooks& slot = EnsureSlot(slots_, slot_id);
+    SlotBooks& slot = EnsureSlot(slot_id);
     slot.prepared = false;
     slot.books.clear();
     slot.book_positions_.clear();
@@ -177,30 +178,38 @@ bool Books::Drop(std::uint32_t slot_id, const std::string& component_id) {
     return false;
 }
 
-void Books::DropMany(const std::unordered_set<std::string>& component_ids) {
-    if (component_ids.empty()) {
-        return;
-    }
-    for (SlotBooks& slot : slots_) {
-        const auto removed = std::erase_if(slot.books, [&](const Book& book) {
-            if (!component_ids.contains(book.component_id)) {
-                return false;
-            }
-            slot.book_positions_.erase(book.component_id);
-            return true;
-        });
-        if (removed != 0) {
-            for (std::size_t i = 0; i < slot.books.size(); ++i) {
-                slot.book_positions_.at(slot.books[i].component_id) = i;
-            }
+void SlotBooks::DropMany(const std::unordered_set<std::string>& component_ids) {
+    if (component_ids.empty()) return;
+    const auto removed = std::erase_if(books, [&](const Book& book) {
+        if (!component_ids.contains(book.component_id)) return false;
+        book_positions_.erase(book.component_id);
+        return true;
+    });
+    if (removed != 0) {
+        for (std::size_t i = 0; i < books.size(); ++i) {
+            book_positions_.at(books[i].component_id) = i;
         }
     }
 }
 
-void Books::Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry) {
+void Books::DropMany(const std::unordered_set<std::string>& component_ids) {
+    for (SlotBooks& slot : slots_) slot.DropMany(component_ids);
+}
+
+void Books::DropMany(std::uint32_t slot_id, const std::unordered_set<std::string>& component_ids) {
     for (SlotBooks& slot : slots_) {
         if (slot.slot_id == slot_id) {
-            slot.chain = BindChain(*this, slot_id, legs, by_option_expiry);
+            slot.DropMany(component_ids);
+            return;
+        }
+    }
+}
+
+void Books::Bind(std::uint32_t slot_id, std::span<const LegDesc> legs, bool by_option_expiry,
+                 const HedgeFutureBinding* hedge) {
+    for (SlotBooks& slot : slots_) {
+        if (slot.slot_id == slot_id) {
+            slot.chain = slot.BoundChain(legs, by_option_expiry, hedge);
             return;
         }
     }
@@ -215,13 +224,17 @@ const Chain* Books::chain(std::uint32_t slot_id) const {
     return nullptr;
 }
 
+const Book* SlotBooks::Find(const std::string& component_id) const {
+    const auto found = book_positions_.find(component_id);
+    return found == book_positions_.end() ? nullptr : &books[found->second];
+}
+
 const Book* Books::Find(std::uint32_t slot_id, const std::string& component_id) const {
     for (const SlotBooks& slot : slots_) {
         if (slot.slot_id != slot_id) {
             continue;
         }
-        const auto found = slot.book_positions_.find(component_id);
-        return found == slot.book_positions_.end() ? nullptr : &slot.books[found->second];
+        return slot.Find(component_id);
     }
     return nullptr;
 }

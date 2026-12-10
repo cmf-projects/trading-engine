@@ -61,8 +61,10 @@ target_compile_options(te_control PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_control PUBLIC cmf_wire Threads::Threads)
 
 add_library(te_config
+  src/config/market_time.cc
   src/config/smile_settings.cc
-  src/config/config.cc)
+  src/config/config.cc
+  src/config/population.cc)
 target_include_directories(te_config PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_config PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_config PUBLIC tomlplusplus::tomlplusplus)
@@ -74,10 +76,18 @@ target_include_directories(te_book PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_book PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_book PUBLIC cmf_wire te_log)
 
+# Limit OpenMP compilation to the scheduler; numerical libraries keep their
+# existing execution policy and do not start nested teams.
+find_package(OpenMP 4.0 REQUIRED COMPONENTS CXX)
+add_library(te_workers src/parallel/worker_team.cc)
+target_include_directories(te_workers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(te_workers PRIVATE OpenMP::OpenMP_CXX)
+
 add_library(te_strategy
   src/strategy/gamma_scalping/black76.cc
   src/strategy/gamma_scalping/filter.cc
   src/strategy/gamma_scalping/vol_misprice.cc
+  src/strategy/gamma_scalping/portfolio_entry.cc
   src/strategy/gamma_scalping/smile_dynamics.cc
   src/strategy/gamma_scalping/dynamics_checkpoint.cc
   src/strategy/gamma_scalping/svi.cc
@@ -107,7 +117,7 @@ if(NOT Eigen3_FOUND)
 endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JSON_C REQUIRED IMPORTED_TARGET json-c)
-target_link_libraries(te_strategy PRIVATE PkgConfig::JSON_C PUBLIC te_config te_book Eigen3::Eigen tomlplusplus::tomlplusplus)
+target_link_libraries(te_strategy PRIVATE PkgConfig::JSON_C PUBLIC te_workers te_config te_book Eigen3::Eigen tomlplusplus::tomlplusplus)
 
 add_library(te_portfolio
   src/strategy/gamma_scalping/portfolio.cc
@@ -160,6 +170,11 @@ function(te_bench target)
 endfunction()
 
 te_test(control te_control)
+te_test(feed_exit te_app)
+te_test(multi_feed te_app)
+te_test(multi_market te_app)
+set_tests_properties(multi_feed multi_market PROPERTIES TIMEOUT 20)
+set_tests_properties(feed_exit PROPERTIES TIMEOUT 15)
 te_test(config te_config)
 te_test(black76 te_strategy)
 te_test(vol_filter te_strategy)
@@ -193,6 +208,14 @@ te_bench(kalman_bench te_vector_filter)
 te_bench(gamma_cost_bench te_strategy)
 te_bench(hedge_cost_bench te_strategy)
 te_bench(hedge_forecast_bench te_strategy)
+find_package(Python3 3.11 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME compare_hedge_replay
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_hedge_replay_test.py
+            $<TARGET_FILE:hedge_forecast_bench> $<TARGET_FILE:feed_exit_test>)
+else()
+  message(STATUS "Skipping compare_hedge_replay test (requires Python 3.11+)")
+endif()
 te_bench(break_even_bench te_strategy)
 te_bench(dynamic_hedge_bench te_strategy)
 te_bench(discrete_hedge_bench te_strategy)

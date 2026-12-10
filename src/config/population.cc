@@ -1,0 +1,335 @@
+#include "config/config_table.hpp"
+#include "config/dump_files.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <map>
+#include <ostream>
+#include <set>
+#include <stdexcept>
+#include <string_view>
+
+namespace te {
+
+struct PopulationConfigSource {
+    toml::table hierarchy;
+    toml::table effective;
+};
+
+namespace {
+
+namespace fs = std::filesystem;
+using Keys = std::set<std::string_view>;
+constexpr std::string_view slot_fields[] = {"md_lag_ns", "delta_ns", "impact_lambda",
+                                             "strategy", "hedge_cost", "smile"};
+
+const toml::table& Table(const toml::table& parent, std::string_view key, std::string_view path) {
+    const auto* result = parent[key].as_table();
+    if (!result) throw std::runtime_error(std::string(path) + " must be a table");
+    return *result;
+}
+
+std::string String(const toml::table& parent, const char* key, const std::string& path) {
+    const auto* value = parent[key].as_string();
+    if (!value || value->get().empty()) throw std::runtime_error(path + "." + key + " must be a non-empty string");
+    return value->get();
+}
+
+toml::table& Subtable(toml::table& parent, std::string_view key) {
+    if (!parent.contains(key)) parent.insert(key, toml::table{});
+    return *parent[key].as_table();
+}
+
+void Merge(toml::table& base, const toml::table& overrides) {
+    for (const auto& [key, value] : overrides) {
+        if (value.is_table() && base[key].is_table()) {
+            Merge(*base[key].as_table(), *value.as_table());
+        } else {
+            base.insert_or_assign(key, value);
+        }
+    }
+}
+
+void CheckKeys(const toml::table& input, const Keys& keys, const std::string& path) {
+    for (const auto& [key, value] : input) {
+        if (!keys.contains(key.str())) throw std::runtime_error("unknown field " + path + std::string(key.str()));
+    }
+}
+
+void ValidatePopulation(const toml::table& population) {
+    CheckKeys(population, {"population_id", "uds_path", "dataset", "fut_dataset", "opt_dataset",
+        "class_code", "sec_code", "tick_size", "step_ns", "market_time"}, "population.");
+    if (population.contains("step_ns") && !population["step_ns"].is_integer())
+        throw std::runtime_error("population.step_ns must be an integer");
+    if (population.contains("market_time")) {
+        const auto& clock = Table(population, "market_time", "population.market_time");
+        CheckKeys(clock, {"timezone", "open_minute", "close_minute", "option_open_minute", "option_close_minute",
+            "option_expiry_minute", "option_last_trade_minute", "future_expiry_minute", "future_last_trade_minute",
+            "weekdays_only", "sessions_per_year", "closed_dates"}, "population.market_time.");
+        for (const auto& [key, value] : clock) {
+            if (key.str().ends_with("_minute") && !value.is_integer())
+                throw std::runtime_error("population.market_time." + std::string(key.str()) + " must be an integer");
+        }
+    }
+}
+
+void ValidateSettings(const toml::table& table, const std::string& path, const std::string& section = {}) {
+    static const std::map<std::string, Keys> sections = {
+        {"", {"strategy", "hedge_cost", "smile", "md_lag_ns", "delta_ns", "impact_lambda"}},
+        {"strategy", {"entry_mode", "entry_allocation", "staged_entry", "exit_mode", "holding_seconds",
+            "portfolio_management", "portfolio_rolling_exit", "portfolio_adaptive_exit", "portfolio_adaptive_entry",
+            "portfolio_allow_replacement", "portfolio_liquidate_from_ns",
+            "portfolio_min_entry_qty", "entry_max_residual_delta_pct", "iv_gap_short_only", "liquidate_from_ns",
+            "entry_require_hedge_resolution",
+            "entry_pnl_buffer", "entry_min_rv_iv_gap", "exit_pnl_buffer",
+            "adaptive_exit_min_gain", "adaptive_exit_error_multiplier", "adaptive_exit_hedge_step_seconds",
+            "q", "kalman_r_floor",
+            "edge_in", "edge_out", "qty", "position_limit",
+            "allow_reduce_on_invalid_smile", "hedge_band", "hedge_spread_mode", "hedge_spread_window_days",
+            "hedge_cost_ticks", "hedge_multiple", "hedge_max_residual_pct", "hedge_max_residual_delta",
+            "rv_bars", "rv_window_bars", "dump"}},
+        {"strategy.dump", {"batch_trades", "diagnostics", "pnl_currency", "option_multiplier",
+            "option_fx_to_pnl", "future_fx_to_pnl", "future_multiplier", "futures_fee_per_contract",
+            "option_entry_commission", "option_exit_commission", "option_multipliers", "option_fx_overrides",
+            "option_exit_commissions"}},
+        {"hedge_cost", {"enabled", "method", "monte_carlo"}},
+        {"hedge_cost.monte_carlo", {"paths", "time_step_seconds", "seed"}},
+    };
+    static const toml::table smile = SmileSettingsTable(SmileSettings{});
+    for (const auto& [name, value] : table) {
+        const std::string key(name.str());
+        const std::string field = section.empty() ? key : section + "." + key;
+        if ((field == "delta_ns" || field == "md_lag_ns" || field == "strategy.portfolio_liquidate_from_ns" ||
+             field == "strategy.liquidate_from_ns") && !value.is_integer())
+            throw std::runtime_error(path + "." + field + " must be an integer");
+        if (field == "strategy.mode" || field == "smile.dynamics.mode") {
+            throw std::runtime_error(path + "." + field + ": use run.mode" +
+                (field == "smile.dynamics.mode" ? " and smile.dynamics.enabled" : ""));
+        }
+        if (field == "strategy.dump.dir") throw std::runtime_error(path + "." + field + ": use run.dump_dir");
+        if (auto found = sections.find(section); found != sections.end()) {
+            if (!found->second.contains(key)) throw std::runtime_error("unknown field " + path + "." + field);
+        } else {
+            const auto& schema = section == "smile" ? smile : *smile["dynamics"].as_table();
+            if (!schema.contains(key) && field != "smile.dynamics.enabled") {
+                throw std::runtime_error("unknown field " + path + "." + field);
+            }
+        }
+        if (sections.contains(field) || field == "smile" || field == "smile.dynamics") {
+            ValidateSettings(Table(table, key, path + "." + field), path, field);
+        }
+    }
+}
+
+void PositiveDecimal(const std::string& text, const std::string& field) {
+    size_t end = 0;
+    double number = 0;
+    try {
+        number = std::stod(text, &end);
+    } catch (const std::exception&) {
+        // The same error identifies parse, range and sign failures.
+    }
+    if (end != text.size() || !std::isfinite(number) || number <= 0)
+        throw std::runtime_error(field + " must be a positive decimal string");
+}
+
+Config Expand(const toml::table& shared, const toml::table& parent, toml::table variant,
+              const std::string& mode, const std::string& dump_dir, const std::string& strategy_name,
+              const std::string& variant_name, std::uint32_t id) {
+    const auto path = "strategies." + strategy_name + ".variants." + variant_name;
+    variant.erase("slot_id");
+    ValidateSettings(variant, path);
+    toml::table effective = shared;
+    Merge(effective, parent);
+    Merge(effective, variant);
+    auto& strategy = Subtable(effective, "strategy");
+    strategy.insert("mode", mode);
+    Subtable(strategy, "dump").insert("dir", dump_dir);
+    auto& dynamics = Subtable(Subtable(effective, "smile"), "dynamics");
+    bool enabled = false;
+    if (auto* node = dynamics.get("enabled")) {
+        if (!node->is_boolean()) throw std::runtime_error(path + ".smile.dynamics.enabled must be boolean");
+        enabled = node->as_boolean()->get();
+        dynamics.erase("enabled");
+    }
+    dynamics.insert("mode", enabled ? mode : "disabled");
+    if (enabled && !dynamics.contains("model_path")) {
+        dynamics.insert("model_path", (fs::path(dump_dir) / String(shared, "population_id", "population") /
+            std::to_string(id) / "smile_dynamics.json").string());
+    }
+    Config cfg = detail::ParseConfig(effective, true);
+    cfg.slot_id = id;
+    cfg.strategy_name = strategy_name;
+    cfg.variant_name = variant_name;
+    PositiveDecimal(cfg.impact_lambda, path + ".impact_lambda");
+    if (!(cfg.edge_out >= 0 && cfg.edge_out < cfg.edge_in))
+        throw std::runtime_error(path + ".strategy.edge_out must be >= 0 and below strategy.edge_in");
+    if (cfg.qty < 0 || cfg.position_limit < 0)
+        throw std::runtime_error(path + ".strategy.qty and strategy.position_limit must be nonnegative");
+    if (cfg.rv_bars <= 0) throw std::runtime_error(path + ".strategy.rv_bars must be positive");
+    if (cfg.hedge_band < 0 || cfg.hedge_cost_ticks < 0 || cfg.hedge_multiple < 0)
+        throw std::runtime_error(path + ".strategy.hedge_band, hedge_cost_ticks and hedge_multiple must be nonnegative");
+    return cfg;
+}
+
+std::vector<fs::path> OwnedDumpPaths(const std::vector<Config>& slots) {
+    const auto root = fs::absolute(fs::path(slots.front().dump_dir) / slots.front().population_id);
+    std::vector<fs::path> paths{root, root / dump_files::config, root / dump_files::index};
+    for (const auto& slot : slots) {
+        const auto dir = root / std::to_string(slot.slot_id);
+        paths.push_back(dir);
+        for (const auto name : {dump_files::config, dump_files::summary, dump_files::model}) {
+            paths.push_back(dir / name);
+        }
+        paths.push_back(dir / dump_files::Trades(slot.strategy_mode));
+        // BeginSlot removes old diagnostics in both brief and full mode.
+        for (const auto name : dump_files::diagnostics) paths.push_back(dir / name);
+    }
+    for (auto& path : paths) {
+        std::error_code ec;
+        auto resolved = fs::weakly_canonical(path, ec);
+        path = ec ? path.lexically_normal() : std::move(resolved);
+    }
+    return paths;
+}
+
+bool SameFile(const fs::path& a, const fs::path& b) {
+    if (a == b) return true;
+    std::error_code ec;
+    return fs::equivalent(a, b, ec);
+}
+
+void ValidateCheckpoints(const std::vector<Config>& slots) {
+    struct Model { fs::path path; const Config* cfg; };
+    std::vector<Model> models;
+    if (std::ranges::none_of(slots, [](const Config& cfg) { return cfg.smile.dynamics.mode != "disabled"; })) return;
+    const auto outputs = OwnedDumpPaths(slots);
+    for (const auto& slot : slots) {
+        const auto& dynamics = slot.smile.dynamics;
+        if (dynamics.mode == "disabled") continue;
+        const auto path = fs::weakly_canonical(fs::absolute(dynamics.model_path));
+        const auto field = "strategies." + slot.strategy_name + ".variants." + slot.variant_name +
+            ".smile.dynamics.model_path (slot_id=" + std::to_string(slot.slot_id) + ")";
+        if (!path.has_filename() || fs::is_directory(path))
+            throw std::runtime_error(field + " must name a file: " + path.string());
+        for (const auto& output : outputs) {
+            if (SameFile(path, output))
+                throw std::runtime_error(field + " conflicts with dump path " + output.string());
+        }
+        for (const auto& model : models) {
+            if (dynamics.mode == "frozen" && model.cfg->smile.dynamics.mode == "frozen") continue;
+            if (SameFile(path, model.path))
+                throw std::runtime_error(field + " conflicts with slot_id=" +
+                    std::to_string(model.cfg->slot_id) + ": " + path.string());
+        }
+        models.push_back({path, &slot});
+    }
+}
+
+toml::table EffectivePopulationTable(const PopulationConfig& population) {
+    const auto& first = population.slots.front();
+    auto shared = detail::ConfigTable(first);
+    for (const auto key : slot_fields) shared.erase(key);
+    for (const auto key : {"slot_id", "strategy_name", "variant_name"}) shared.erase(key);
+    toml::table strategies;
+    for (const auto& slot : population.slots) {
+        auto effective = detail::ConfigTable(slot, true);
+        toml::table variant{{"slot_id", slot.slot_id}};
+        for (const auto key : slot_fields) variant.insert(key, effective.at(key));
+        auto& strategy = Subtable(variant, "strategy");
+        strategy.erase("mode");
+        Subtable(strategy, "dump").erase("dir");
+        auto& dynamics = Subtable(Subtable(variant, "smile"), "dynamics");
+        dynamics.erase("mode");
+        dynamics.insert("enabled", slot.smile.dynamics.mode != "disabled");
+        Subtable(Subtable(strategies, slot.strategy_name), "variants").insert(slot.variant_name, std::move(variant));
+    }
+    return toml::table{{"population", std::move(shared)},
+                       {"run", toml::table{{"mode", first.strategy_mode}, {"dump_dir", first.dump_dir}}},
+                       {"strategies", std::move(strategies)}};
+}
+
+}  // namespace
+
+PopulationConfig LoadPopulationConfig(const std::string& path) {
+    auto root = detail::ReadToml(path);
+    if (!root.contains("population") && !root.contains("strategies") && !root.contains("run")) {
+        return {{detail::ParseConfig(root)}, false};
+    }
+    CheckKeys(root, {"population", "run", "strategies"}, "");
+    const auto& shared = Table(root, "population", "population");
+    ValidatePopulation(shared);
+    String(shared, "fut_dataset", "population");
+    String(shared, "opt_dataset", "population");
+    const auto& run = Table(root, "run", "run");
+    CheckKeys(run, {"mode", "dump_dir", "workers"}, "run.");
+    PopulationConfig result{{}, true};
+    if (const auto workers = run["workers"]; workers) {
+        const auto count = workers.value<std::uint32_t>();
+        if (!workers.is_integer() || !count)
+            throw std::runtime_error("run.workers must be an integer between 0 and 4294967295");
+        result.workers = *count;
+    }
+    const auto mode = String(run, "mode", "run");
+    if (mode != "train" && mode != "frozen" && mode != "adaptive")
+        throw std::runtime_error("run.mode must be train, frozen or adaptive");
+    const auto dump_dir = String(run, "dump_dir", "run");
+    const auto& strategies = Table(root, "strategies", "strategies");
+    if (strategies.empty()) throw std::runtime_error("strategies must contain at least one strategy");
+    // Validate shared settings once, including constraints enforced by the venue at Open.
+    try {
+        const auto cfg = detail::ParseConfig(shared);
+        if (cfg.step_ns != -1 && cfg.step_ns <= 0) throw std::runtime_error("step_ns must be -1 or positive");
+        PositiveDecimal(cfg.tick_size, "tick_size");
+    } catch (const std::exception& ex) {
+        throw std::runtime_error(std::string("population: ") + ex.what());
+    }
+
+    std::set<std::uint32_t> ids;
+    for (const auto& [key, value] : strategies) {
+        const std::string name(key.str());
+        const auto group_path = "strategies." + name;
+        if (!detail::IsIdentifier(name)) throw std::runtime_error("invalid strategy name " + group_path);
+        const auto& group = Table(strategies, name, group_path);
+        const auto& variants = Table(group, "variants", group_path + ".variants");
+        if (variants.empty()) throw std::runtime_error(group_path + ".variants must contain at least one variant");
+        auto parent = group;
+        parent.erase("variants");
+        for (const auto& [variant_key, settings] : variants) {
+            const std::string variant(variant_key.str());
+            const auto slot_path = group_path + ".variants." + variant;
+            if (!detail::IsIdentifier(variant)) throw std::runtime_error("invalid variant name " + slot_path);
+            const auto& table = Table(variants, variant, slot_path);
+            std::string context = slot_path;
+            try {
+                const auto id = detail::ReadSlotId(table);
+                context += " (slot_id=" + std::to_string(id) + ")";
+                if (!ids.insert(id).second) throw std::runtime_error("duplicate slot_id");
+                ValidateSettings(parent, group_path);
+                result.slots.push_back(Expand(shared, parent, table, mode, dump_dir, name, variant, id));
+            } catch (const std::exception& ex) {
+                throw std::runtime_error(context + ": " + ex.what());
+            }
+        }
+    }
+    std::ranges::sort(result.slots, {}, &Config::slot_id);
+    ValidateCheckpoints(result.slots);
+    result.source = std::make_shared<const PopulationConfigSource>(std::move(root), EffectivePopulationTable(result));
+    return result;
+}
+
+void WritePopulationConfig(std::ostream& out, const PopulationConfig& population) {
+    if (population.slots.empty()) throw std::runtime_error("cannot write empty population");
+    const auto& first = population.slots.front();
+    if (!population.multi) {
+        WriteConfig(out, first);
+        return;
+    }
+    auto output = EffectivePopulationTable(population);
+    if (population.source && population.source->effective == output) output = population.source->hierarchy;
+    output["run"].as_table()->insert_or_assign("workers", population.workers);
+    out << output << '\n';
+}
+
+}  // namespace te

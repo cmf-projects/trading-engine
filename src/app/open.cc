@@ -10,6 +10,11 @@ std::expected<void, std::string> ValidateFeedConfig(const Config& cfg) {
 }
 
 transport::BusOpen MakeOpen(const Config& cfg) {
+    return MakeOpen(PopulationConfig{.slots = {cfg}});
+}
+
+transport::BusOpen MakeOpen(const PopulationConfig& population) {
+    const auto& cfg = population.slots.at(0);
     transport::BusOpen open;
     open.population_id = cfg.population_id;
     open.step_ns = cfg.step_ns;
@@ -31,12 +36,14 @@ transport::BusOpen MakeOpen(const Config& cfg) {
         .sec_code = "*",
         .tick_size = cfg.tick_size,
     });
-    open.slots.push_back(transport::BusSlotConfig{
-        .slot_id = 1,
-        .md_lag_ns = cfg.md_lag_ns,
-        .delta_ns = cfg.delta_ns,
-        .impact_lambda = cfg.impact_lambda,
-    });
+    for (const Config& slot : population.slots) {
+        open.slots.push_back(transport::BusSlotConfig{
+            .slot_id = slot.slot_id,
+            .md_lag_ns = slot.md_lag_ns,
+            .delta_ns = slot.delta_ns,
+            .impact_lambda = slot.impact_lambda,
+        });
+    }
     return open;
 }
 

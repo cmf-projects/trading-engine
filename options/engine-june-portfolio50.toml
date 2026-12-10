@@ -1,0 +1,66 @@
+# Контрольный портфельный бэктест XEUR с целью 50 опционов.
+# Лучший PnL по mid среди полных прогонов подбора, с открытой позицией на End.
+# Пути к данным отсчитываются от каталога venue, дамп и модель — от каталога listen.
+uds_path = "/tmp/cmf-population.sock"
+population_id = "june-portfolio50"
+fut_dataset = "data-xeur/june/fut"
+opt_dataset = "data-xeur/june/opt"
+class_code = "XEUR"
+sec_code = "FCEU"
+tick_size = "0.0001"
+md_lag_ns = 100000000
+delta_ns = 30000000
+step_ns = 500000000
+impact_lambda = "1e-15"
+
+[market_time]
+closed_dates = [20260403, 20260406]
+
+[strategy]
+entry_mode = "expected_pnl"
+entry_allocation = "portfolio"
+exit_mode = "hold_vs_close"
+exit_pnl_buffer = 0
+portfolio_management = "episode"
+holding_seconds = 259200
+mode = "train"
+edge_in = 0.01
+edge_out = 0.003
+qty = 50
+position_limit = 50
+allow_reduce_on_invalid_smile = true
+hedge_spread_mode = "fixed"
+hedge_band = 5
+hedge_cost_ticks = 1
+hedge_spread_window_days = 7
+hedge_multiple = 12
+rv_bars = 15
+q = 0.001
+
+[strategy.dump]
+dir = "dump"
+diagnostics = "brief"
+pnl_currency = "USD"
+option_multiplier = 100000
+future_multiplier = 100000
+option_entry_commission = 0.30
+option_exit_commission = 0.30
+futures_fee_per_contract = 0.30
+batch_trades = 20
+
+[smile]
+approximation = "svi"
+greeks_mode = "market"
+
+[smile.dynamics]
+mode = "train"
+model_path = "dump/june-portfolio50-smile.json"
+
+[hedge_cost]
+enabled = false
+method = "analytical"
+
+[hedge_cost.monte_carlo]
+time_step_seconds = 14400
+paths = 1000
+seed = 42

@@ -1,6 +1,8 @@
 #include "config/config.hpp"
 
+#include <algorithm>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -40,6 +42,14 @@ void ExpectThrow(const std::string& body, const char* what) {
     ::unlink(path.c_str());
 }
 
+void TestKalmanObservationVarianceFloor() {
+    const std::string header = "uds_path='/tmp/x'\npopulation_id='test'\n[strategy]\n";
+    ExpectThrow(header + "kalman_r_floor=0", "kalman_r_floor");
+    ExpectThrow(header + "kalman_r_floor=-0.01", "kalman_r_floor");
+    ExpectThrow(header + "kalman_r_floor=inf", "kalman_r_floor");
+    ExpectThrow(header + "kalman_r_floor='small'", "kalman_r_floor");
+}
+
 void TestConfigRoundTrip() {
     const auto input = WriteTemp(R"toml(
 uds_path = '/tmp/socket "quoted".sock'
@@ -59,7 +69,9 @@ mode = "frozen"
 entry_mode = "expected_pnl"
 holding_seconds = 123456.78901234567
 exit_mode = "hold_vs_close"
+staged_entry = true
 exit_pnl_buffer = 1.25
+kalman_r_floor = 0.000004
 hedge_spread_mode = "p90"
 hedge_spread_window_days = 3
 hedge_max_residual_pct = 1.25
@@ -89,7 +101,9 @@ model_path = '/tmp/model "quoted".json'
     te::WriteConfig(text, source);
     const auto result = te::LoadConfig(WriteTemp(text.str()));
     CHECK(result.has_strategy && !result.full_diagnostics);
+    CHECK(source.kalman_r_floor == 0.000004 && result.kalman_r_floor == source.kalman_r_floor);
     CHECK(result.exit_mode == te::ExitMode::HoldVsClose && result.exit_pnl_buffer == 1.25);
+    CHECK(result.entry_allocation == te::EntryAllocation::Staged);
     CHECK(result.uds_path == source.uds_path && result.dataset == source.dataset);
     CHECK(result.fut_dataset == source.fut_dataset && result.opt_dataset == source.opt_dataset);
     CHECK(result.class_code == "XEUR" && result.sec_code == "EUCO" && result.tick_size == "0.0001");
@@ -155,6 +169,97 @@ void TestHedgeSpreadMode() {
     ExpectThrow(base + "hedge_max_residual_pct = nan\n", "hedge_max_residual_pct");
 }
 
+void TestMarketTime() {
+    using namespace std::chrono;
+    const auto path = WriteTemp("uds_path='/tmp/x'\npopulation_id='test'\nclass_code='XEUR'\n"
+                                "sec_code='FCEU'\n[market_time]\nclosed_dates=[20260615]\n");
+    const auto config = te::LoadConfig(path);
+    ::unlink(path.c_str());
+    te::MarketTime clock;
+    clock.Configure(config.market_time);
+    const auto timestamp = [](int date, int hour) {
+        const auto day = sys_days{year{2026} / June / date};
+        return static_cast<std::uint64_t>(duration_cast<nanoseconds>((day + hours{hour}).time_since_epoch()).count());
+    };
+    CHECK(clock.Expiry(20260612) == timestamp(12, 14));
+    CHECK(clock.LastTrade(20260612) == timestamp(12, 13));
+    CHECK(clock.Expiry(20260615, false) == clock.LastTrade(20260615, false));
+    const auto cutoff = clock.LastTrade(20260612);
+    CHECK(clock.CanTrade(20260612, true, cutoff - 2, 1));
+    CHECK(!clock.CanTrade(20260612, true, cutoff - 1, 1));
+    CHECK(!clock.CanTrade(20260612, true, cutoff));
+    CHECK(!clock.CanTrade(20260612, true, timestamp(12, 14) + 1));
+    CHECK(clock.Tenor(20260612, timestamp(12, 14) + 1) < 0);
+    CHECK(std::abs(clock.Tenor(20260612, timestamp(12, 13)) * te::kSecondsPerYear - 3600) < 1e-9);
+    CHECK(!clock.SameSession(timestamp(12, 20), timestamp(15, 0)));
+    CHECK(clock.TradingSeconds(timestamp(12, 20), 53 * 3600.) == 3600);
+    CHECK(clock.AnnualTradingSeconds() == 252 * 22 * 3600);
+    std::ostringstream serialized;
+    te::WriteConfig(serialized, config);
+    const auto saved = WriteTemp(serialized.str());
+    const auto market_time = te::LoadConfig(saved).market_time;
+    CHECK(market_time.closed_dates == std::vector<int>{20260615});
+    CHECK(market_time.option_last_trade_minute == 900 && market_time.future_last_trade_minute == 900);
+    CHECK(!market_time.option_open_minute && !market_time.option_close_minute);
+    ::unlink(saved.c_str());
+
+    const std::string base = "uds_path='/tmp/x'\npopulation_id='test'\n[market_time]\n"
+                             "open_minute=540\nclose_minute=1020\nweekdays_only=true\n"
+                             "sessions_per_year=252\nclosed_dates=[20260615]\n";
+    ExpectThrow(base + "option_open_minute=1441", "option_open_minute");
+    ExpectThrow(base + "option_close_minute=539", "option session");
+    ExpectThrow(base + "option_open_minute=900\noption_close_minute=900", "option session");
+    const auto with_options = WriteTemp(base + "option_open_minute=600\noption_close_minute=900");
+    auto split = te::LoadConfig(with_options);
+    ::unlink(with_options.c_str());
+    std::ostringstream saved_split;
+    te::WriteConfig(saved_split, split);
+    const auto split_saved = WriteTemp(saved_split.str());
+    split = te::LoadConfig(split_saved);
+    ::unlink(split_saved.c_str());
+    CHECK(split.market_time.option_open_minute == 600 && split.market_time.option_close_minute == 900);
+    clock.Configure(split.market_time);
+
+    constexpr auto second = te::kNanosecondsPerSecond;
+    constexpr auto delay = 2 * second;
+    const auto option_open = timestamp(12, 10);
+    const auto option_close = timestamp(12, 15);
+    const auto future_close = timestamp(12, 17);
+    CHECK(!clock.CanTrade(0, true, option_open - 1, delay));
+    CHECK(clock.CanTrade(0, true, option_open, delay));
+    CHECK(clock.CanTrade(0, true, option_close - delay - 1, delay));
+    CHECK(!clock.CanTrade(0, true, option_close - delay, delay));
+    CHECK(!clock.CanTrade(0, true, option_close));
+    CHECK(clock.CanTrade(0, false, option_close, delay));
+    CHECK(clock.BeforeLastTrade(20260619, true, option_close, delay));
+    CHECK(!clock.CanTrade(0, true, timestamp(13, 11)));
+    CHECK(!clock.CanTrade(0, false, timestamp(15, 11)));
+
+    const te::IocTiming timing{delay, second};
+    const auto windows = clock.LiquidationSessions(option_close - 60 * second, 5 * 86400., 2, timing);
+    CHECK(windows.size() == 2);
+    if (windows.size() == 2) {
+        CHECK(windows[0].open == 0 && windows[0].close == 57);
+        CHECK(windows[1].open == double(timestamp(16, 10) - (option_close - 60 * second)) / second);
+    }
+    CHECK(clock.AnnualTradingSeconds() == 252 * 8 * 3600);
+    CHECK(clock.TradingSeconds(option_close, 3600) == 3600);
+
+    split.market_time.option_close_minute = 1080;
+    clock.Configure(split.market_time);
+    CHECK(clock.CanLiquidate(0, 0, future_close - 2 * delay - 1, delay));
+    CHECK(!clock.CanLiquidate(0, 0, future_close - 2 * delay, delay));
+    const auto future_limited = clock.LiquidationSessions(future_close - 60 * second, 120, 1, timing);
+    CHECK(future_limited.size() == 1 && future_limited.front().close == 55);
+    const auto strict = clock.LiquidationSessions(future_close - 60 * second, 120, 1, {delay, 0});
+    CHECK(strict.size() == 1 && std::abs(strict.front().close - (56 - 1e-9)) < 1e-12);
+
+    const auto midnight = timestamp(13, 0);
+    const te::MarketTime continuous;
+    CHECK(continuous.CanLiquidate(0, 0, midnight - second, delay));
+    CHECK(continuous.TradingSeconds(midnight - second, 10) == 10);
+}
+
 void TestEntryConfig() {
     const std::string base = "uds_path='/tmp/x'\npopulation_id='test'\n[strategy]\n";
     const auto load = [&](const std::string& extra) {
@@ -187,10 +292,13 @@ void TestEntryConfig() {
     CHECK(cfg.entry_mode == te::EntryMode::ExpectedPnl && cfg.holding_seconds == 3600);
     CHECK(cfg.OptionExitCommission("A") == .5 && cfg.OptionExitCommission("B") == 0);
     CHECK(cfg.exit_mode == te::ExitMode::IvGap && cfg.exit_pnl_buffer == 0);
+    CHECK(cfg.entry_allocation == te::EntryAllocation::Single);
     const std::string hold = "entry_mode='expected_pnl'\nholding_seconds=3600\nexit_mode='hold_vs_close'\n";
     const auto exit = load(hold + "exit_pnl_buffer=1.25");
     CHECK(exit.exit_mode == te::ExitMode::HoldVsClose && exit.exit_pnl_buffer == 1.25);
     ExpectThrow(base + "exit_mode='hold_vs_close'", "requires entry_mode expected_pnl");
+    ExpectThrow(base + "staged_entry=true", "staged_entry");
+    ExpectThrow(base + hold + "staged_entry='true'", "staged_entry");
     ExpectThrow(base + "exit_mode='typo'", "exit_mode");
     for (const auto* invalid : {"-1", "nan", "inf", "'money'"}) {
         ExpectThrow(base + hold + "exit_pnl_buffer=" + invalid, "exit_pnl_buffer");
@@ -201,6 +309,117 @@ void TestEntryConfig() {
         ExpectThrow(base + "entry_mode='expected_pnl'" + suffix, "holding_seconds");
     }
 }
+
+void TestPortfolioConfig() {
+    const std::string base = "uds_path='/tmp/x'\npopulation_id='test'\n[strategy]\n";
+    const std::string pnl = base + "entry_mode='expected_pnl'\nholding_seconds=3600\n";
+    const auto load = [](const std::string& body) {
+        const auto path = WriteTemp(body);
+        auto cfg = te::LoadConfig(path);
+        ::unlink(path.c_str());
+        return cfg;
+    };
+    const auto legacy = load(pnl + "staged_entry=true\n");
+    CHECK(legacy.entry_allocation == te::EntryAllocation::Staged);
+    const auto staged = load(pnl + "entry_allocation='staged'\n");
+    CHECK(staged.entry_allocation == legacy.entry_allocation);
+    const std::string portfolio = pnl + "entry_allocation='portfolio'\n";
+    CHECK(load(portfolio).portfolio_management == te::PortfolioManagement::Episode);
+    const std::string rolling_portfolio = portfolio + "exit_mode='hold_vs_close'\nportfolio_rolling_exit=true\n";
+    const auto rolling = load(rolling_portfolio);
+    CHECK(rolling.portfolio_rolling_exit);
+    ExpectThrow(portfolio + "portfolio_rolling_exit=true\n", "portfolio_rolling_exit");
+    ExpectThrow(rolling_portfolio + "portfolio_management='rebalance'\n", "portfolio_rolling_exit");
+    ExpectThrow(pnl + "exit_mode='hold_vs_close'\nportfolio_rolling_exit=true\n", "portfolio_rolling_exit");
+    const auto adaptive_portfolio = portfolio + "exit_mode='hold_vs_close'\nportfolio_adaptive_exit=true\n";
+    const auto adaptive = load(adaptive_portfolio);
+    const auto margin = load(adaptive_portfolio + "adaptive_exit_min_gain=50\nadaptive_exit_error_multiplier=0.5\n"
+                                                  "adaptive_exit_hedge_step_seconds=1800\n"
+                                                  "portfolio_adaptive_entry=true\n");
+    CHECK(margin.adaptive_exit_min_gain == 50 && margin.adaptive_exit_error_multiplier == .5);
+    CHECK(margin.adaptive_exit_hedge_step_seconds == 1800);
+    CHECK(margin.portfolio_adaptive_entry && !adaptive.portfolio_adaptive_entry);
+    ExpectThrow(adaptive_portfolio + "portfolio_adaptive_entry=true\n", "portfolio_adaptive_entry");
+    ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=50\nportfolio_adaptive_entry=1\n",
+                "portfolio_adaptive_entry");
+    ExpectThrow(rolling_portfolio + "adaptive_exit_hedge_step_seconds=1800\n", "adaptive_exit_hedge_step_seconds");
+    ExpectThrow(adaptive_portfolio + "adaptive_exit_hedge_step_seconds=1800.5\n", "adaptive_exit_hedge_step_seconds");
+    ExpectThrow(adaptive_portfolio + "adaptive_exit_hedge_step_seconds=0\n", "adaptive_exit_hedge_step_seconds");
+    CHECK(load(adaptive_portfolio + "adaptive_exit_min_gain=50\n").adaptive_exit_error_multiplier == 1);
+    ExpectThrow(rolling_portfolio + "adaptive_exit_min_gain=50\n", "adaptive_exit_min_gain");
+    ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=50\n[hedge_cost]\nenabled=false\n",
+                "adaptive_exit_min_gain");
+    ExpectThrow(adaptive_portfolio + "adaptive_exit_error_multiplier=1\n", "adaptive_exit_error_multiplier");
+    for (const std::string invalid : {"0", "-1", "inf", "nan", "'50'"}) {
+        ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=" + invalid, "adaptive_exit_min_gain");
+    }
+    for (const std::string invalid : {"-1", "inf", "nan", "'1'"}) {
+        ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=50\nadaptive_exit_error_multiplier=" + invalid,
+                    "adaptive_exit_error_multiplier");
+    }
+    CHECK(adaptive.portfolio_adaptive_exit && !adaptive.portfolio_rolling_exit);
+    ExpectThrow(portfolio + "portfolio_adaptive_exit=true\n", "portfolio_adaptive_exit");
+    ExpectThrow(rolling_portfolio + "portfolio_adaptive_exit=true\n", "portfolio_adaptive_exit");
+    const auto rebalance = load(portfolio + "exit_mode='hold_vs_close'\nportfolio_management='rebalance'\n"
+                                          "portfolio_allow_replacement=false\n"
+                                          "qty=20\nposition_limit=20\nportfolio_min_entry_qty=20\n"
+                                          "entry_max_residual_delta_pct=5\nentry_require_hedge_resolution=true\n"
+                                          "portfolio_liquidate_from_ns=1775653200000000000\n");
+    CHECK(rebalance.portfolio_management == te::PortfolioManagement::Rebalance);
+    CHECK(!rebalance.portfolio_allow_replacement);
+    CHECK(rebalance.portfolio_liquidate_from_ns == 1775653200000000000ULL);
+    CHECK(rebalance.portfolio_min_entry_qty == 20);
+    CHECK(rebalance.entry_max_residual_delta_pct == 5);
+    CHECK(rebalance.entry_require_hedge_resolution);
+    for (const auto* original : {&legacy, &staged, &rebalance, &rolling, &adaptive, &margin}) {
+        std::ostringstream serialized;
+        te::WriteConfig(serialized, *original);
+        const auto roundtrip = load(serialized.str());
+        CHECK(roundtrip.entry_allocation == original->entry_allocation);
+        CHECK(roundtrip.portfolio_management == original->portfolio_management);
+        CHECK(roundtrip.portfolio_rolling_exit == original->portfolio_rolling_exit);
+        CHECK(roundtrip.portfolio_adaptive_exit == original->portfolio_adaptive_exit);
+        CHECK(roundtrip.portfolio_adaptive_entry == original->portfolio_adaptive_entry);
+        CHECK(roundtrip.adaptive_exit_min_gain == original->adaptive_exit_min_gain);
+        CHECK(roundtrip.adaptive_exit_error_multiplier == original->adaptive_exit_error_multiplier);
+        CHECK(roundtrip.adaptive_exit_hedge_step_seconds == original->adaptive_exit_hedge_step_seconds);
+        CHECK(roundtrip.portfolio_allow_replacement == original->portfolio_allow_replacement);
+        CHECK(roundtrip.portfolio_liquidate_from_ns == original->portfolio_liquidate_from_ns);
+        CHECK(roundtrip.portfolio_min_entry_qty == original->portfolio_min_entry_qty);
+        CHECK(roundtrip.entry_max_residual_delta_pct == original->entry_max_residual_delta_pct);
+        CHECK(roundtrip.entry_require_hedge_resolution == original->entry_require_hedge_resolution);
+    }
+    ExpectThrow(pnl + "entry_allocation='unknown'\n", "entry_allocation");
+    ExpectThrow(base + "entry_allocation='portfolio'\n", "expected_pnl");
+    ExpectThrow(base + "entry_allocation='staged'\n", "expected_pnl");
+    ExpectThrow(portfolio + "staged_entry=false\n", "staged_entry");
+    ExpectThrow(portfolio + "portfolio_management='rebalance'\n", "hold_vs_close");
+    ExpectThrow(portfolio + "portfolio_management='unknown'\n", "portfolio_management");
+    ExpectThrow(pnl + "portfolio_management='episode'\n", "portfolio");
+    ExpectThrow(pnl + "portfolio_liquidate_from_ns=123\n", "portfolio");
+    ExpectThrow(portfolio + "portfolio_liquidate_from_ns=0\n", "portfolio_liquidate_from_ns");
+    ExpectThrow(pnl + "portfolio_min_entry_qty=1\n", "portfolio_min_entry_qty");
+    ExpectThrow(portfolio + "portfolio_min_entry_qty=20\n", "portfolio_min_entry_qty");
+    ExpectThrow(portfolio + "portfolio_min_entry_qty=1.0\n", "portfolio_min_entry_qty");
+    const auto short_only = load(base + "iv_gap_short_only=true\nliquidate_from_ns=1775653200000000000\n"
+                                        "entry_max_residual_delta_pct=5\n");
+    CHECK(short_only.iv_gap_short_only);
+    CHECK(short_only.entry_max_residual_delta_pct == 5);
+    CHECK(short_only.liquidate_from_ns == 1775653200000000000ULL);
+    std::ostringstream short_serialized;
+    te::WriteConfig(short_serialized, short_only);
+    const auto short_roundtrip = load(short_serialized.str());
+    CHECK(short_roundtrip.iv_gap_short_only);
+    CHECK(short_roundtrip.entry_max_residual_delta_pct == 5);
+    CHECK(short_roundtrip.liquidate_from_ns == short_only.liquidate_from_ns);
+    ExpectThrow(pnl + "iv_gap_short_only=true\n", "iv_gap_short_only");
+    ExpectThrow(portfolio + "liquidate_from_ns=123\n", "liquidate_from_ns");
+    ExpectThrow(base + "liquidate_from_ns=0\n", "liquidate_from_ns");
+    ExpectThrow(pnl + "entry_max_residual_delta_pct=105\n", "entry_max_residual_delta_pct");
+    ExpectThrow(pnl + "entry_require_hedge_resolution=true\n", "entry_max_residual_delta_pct");
+    ExpectThrow(pnl + "entry_max_residual_delta_pct=5\nentry_require_hedge_resolution=1\n", "entry_require_hedge_resolution");
+}
+
 
 void TestSviConfig() {
     const std::string hdr = "uds_path = '/tmp/x.sock'\npopulation_id = 'test'\n[strategy]\n";
@@ -262,6 +481,212 @@ void TestGammaMultipliers() {
     ExpectThrow(hdr + "option_multipliers={put=nan}", "multiplier");
     ExpectThrow(hdr + "option_multiplier='50'", "multiplier");
 }
+std::string EffectiveText(const te::Config& cfg) {
+    std::ostringstream out;
+    te::WriteConfig(out, cfg);
+    return out.str();
+}
+
+std::string PopulationText(const te::PopulationConfig& cfg) {
+    std::ostringstream out;
+    te::WritePopulationConfig(out, cfg);
+    return out.str();
+}
+
+te::PopulationConfig PopulationFrom(const std::string& body) {
+    const auto path = WriteTemp(body);
+    try {
+        auto cfg = te::LoadPopulationConfig(path);
+        ::unlink(path.c_str());
+        return cfg;
+    } catch (...) {
+        ::unlink(path.c_str());
+        throw;
+    }
+}
+
+const std::string shared = "[population]\nuds_path='/tmp/s'\npopulation_id='compare'\nfut_dataset='f'\nopt_dataset='o'\n";
+
+void TestPopulationExample() {
+    auto legacy = PopulationFrom("uds_path='/tmp/s'\npopulation_id='compare'\n");
+    CHECK(!legacy.multi && legacy.slots.size() == 1 && legacy.slots[0].slot_id == 1);
+    CHECK(legacy.slots[0].smile.dynamics.model_path == "smile_dynamics.json");
+    CHECK(legacy.workers == 0 && PopulationText(legacy).find("workers") == std::string::npos);
+
+    const auto example = std::filesystem::path(__FILE__).parent_path().parent_path() / "options/engine-multi.example.toml";
+    const auto population = te::LoadPopulationConfig(example.string());
+    CHECK(population.multi && population.slots.size() == 4);
+    const auto& slots = population.slots;
+    CHECK(slots[0].slot_id == 1 && slots[0].strategy_name == "single" && slots[0].variant_name == "analytical");
+    CHECK(slots[1].slot_id == 2 && slots[1].strategy_name == "single" && slots[1].variant_name == "mc");
+    CHECK(slots[2].slot_id == 7 && slots[2].strategy_name == "portfolio" && slots[2].variant_name == "fast_mc");
+    CHECK(slots[3].slot_id == 8 && slots[3].strategy_name == "portfolio" && slots[3].variant_name == "off");
+    for (const auto& cfg : slots) {
+        CHECK(cfg.strategy_mode == "train");
+        CHECK(cfg.qty == (cfg.slot_id <= 2 ? 10 : 50));
+        CHECK(cfg.holding_seconds == (cfg.slot_id <= 2 ? 3600 : 14400));
+        CHECK(cfg.entry_allocation == (cfg.slot_id <= 2 ? te::EntryAllocation::Single : te::EntryAllocation::Portfolio));
+        CHECK(cfg.smile.greeks_mode == (cfg.slot_id <= 2 ? "market" : "effective"));
+        CHECK(cfg.smile.dynamics.mode == (cfg.slot_id <= 2 ? "disabled" : "train"));
+        CHECK(cfg.hedge_cost.time_step_seconds == (cfg.slot_id <= 2 ? 60 : 300));
+        CHECK(cfg.hedge_cost.enabled == (cfg.slot_id != 8));
+        const auto single = PopulationFrom(EffectiveText(cfg));
+        CHECK(!single.multi && single.slots.size() == 1 && EffectiveText(single.slots[0]) == EffectiveText(cfg));
+    }
+    CHECK(slots[0].hedge_cost.method == te::HedgeCostMethod::Analytical);
+    CHECK(slots[1].hedge_cost.method == te::HedgeCostMethod::MonteCarlo &&
+          slots[1].hedge_cost.paths == 1000 && slots[1].hedge_cost.seed == 42);
+    CHECK(slots[2].hedge_cost.method == te::HedgeCostMethod::FastMonteCarlo &&
+          slots[2].hedge_cost.paths == 256 && slots[2].hedge_cost.seed == 17);
+    CHECK(slots[2].smile.dynamics.model_path == "dump/xeur-method-comparison/7/smile_dynamics.json");
+    CHECK(slots[3].smile.dynamics.model_path == "dump/xeur-method-comparison/8/smile_dynamics.json");
+    auto copy = population;
+    std::reverse(copy.slots.begin(), copy.slots.end());
+    const auto rerun = PopulationFrom(PopulationText(copy));
+    CHECK(rerun.multi && rerun.slots.size() == slots.size());
+    for (size_t i = 0; i < slots.size(); ++i) CHECK(EffectiveText(rerun.slots[i]) == EffectiveText(slots[i]));
+}
+
+void TestPopulationOptionHours() {
+    const std::string variant = "[strategies.gamma.variants.a]\nslot_id=1\n";
+    const auto population = PopulationFrom(shared + "[population.market_time]\n"
+        "option_open_minute=480\noption_close_minute=1140\n"
+        "[run]\nmode='train'\ndump_dir='d'\n" + variant);
+    const auto& settings = population.slots.front().market_time;
+    CHECK(settings.option_open_minute == 480 && settings.option_close_minute == 1140);
+    const auto round_trip = PopulationFrom(PopulationText(population));
+    const auto& saved = round_trip.slots.front().market_time;
+    CHECK(saved.option_open_minute == 480 && saved.option_close_minute == 1140);
+}
+
+void TestAdaptiveExitPopulationVariant() {
+    const auto population = PopulationFrom(shared +
+        "[run]\nmode='train'\ndump_dir='d'\n[strategies.gamma]\nstrategy.entry_mode='expected_pnl'\n"
+        "strategy.exit_mode='hold_vs_close'\nstrategy.holding_seconds=3600\n"
+        "strategy.entry_allocation='portfolio'\n"
+        "[strategies.gamma.variants.fixed]\nslot_id=1\n"
+        "[strategies.gamma.variants.adaptive]\nslot_id=2\nstrategy.portfolio_adaptive_exit=true\n"
+        "strategy.adaptive_exit_min_gain=50\nstrategy.adaptive_exit_error_multiplier=2\n"
+        "strategy.portfolio_adaptive_entry=true\n");
+    CHECK(population.slots.size() == 2);
+    CHECK(!population.slots.at(0).portfolio_adaptive_exit);
+    CHECK(population.slots.at(1).portfolio_adaptive_exit);
+    CHECK(population.slots.at(1).adaptive_exit_min_gain == 50);
+    CHECK(population.slots.at(1).adaptive_exit_error_multiplier == 2);
+    CHECK(population.slots.at(1).portfolio_adaptive_entry && !population.slots.at(0).portfolio_adaptive_entry);
+}
+
+void TestPopulationInheritance() {
+    const auto header = shared + "[run]\nmode='adaptive'\ndump_dir='d'\n";
+    const std::string group = "[strategies.abc]\nmd_lag_ns=9\ndelta_ns=123\nstrategy.qty=4\n"
+        "strategy.dump.option_fx_overrides={'a.b'=2, c=3}\nsmile.approximation='svi'\nsmile.dynamics.enabled=true\n";
+    const std::string first = "[strategies.abc.variants.v]\nslot_id=4294967295\nmd_lag_ns=0\n"
+        "strategy.qty=0\nhedge_cost.enabled=false\nstrategy.dump.option_fx_overrides={'a.b'=4, d=5}\n";
+    const std::string second = "[strategies.abc.variants.second]\nslot_id=5\nsmile.dynamics.enabled=false\n";
+    const std::string other = "[strategies.other.variants.v]\nslot_id=6\n";
+    const auto a = PopulationFrom(header + group + first + second + other);
+    const auto b = PopulationFrom(header + other + group + second + first);
+    CHECK(PopulationText(a) == PopulationText(b));
+    CHECK(a.slots[0].qty == 4 && a.slots[0].md_lag_ns == 9 && a.slots[0].hedge_cost.enabled);
+    CHECK(a.slots[0].OptionFx("a.b") == 2 && a.slots[0].smile.dynamics.mode == "disabled");
+    CHECK(a.slots[1].qty == 1 && a.slots[1].option_fx_overrides.empty());
+    CHECK(a.slots[2].qty == 0 && a.slots[2].md_lag_ns == 0 && a.slots[2].delta_ns == 123);
+    CHECK(!a.slots[2].hedge_cost.enabled && a.slots[2].smile.dynamics.mode == "adaptive");
+    CHECK(a.slots[2].OptionFx("a.b") == 4 && a.slots[2].OptionFx("c") == 3 && a.slots[2].OptionFx("d") == 5);
+    const auto saved = PopulationText(a);
+    CHECK(PopulationText(PopulationFrom(saved)) == saved);
+    const auto extended = PopulationFrom(saved + "[strategies.abc.variants.third]\nslot_id=7\n");
+    const auto& added = extended.slots.at(2);
+    CHECK(added.slot_id == 7 && added.qty == 4 && added.md_lag_ns == 9 && added.delta_ns == 123);
+    CHECK(added.OptionFx("a.b") == 2 && added.OptionFx("c") == 3 && added.smile.dynamics.mode == "adaptive");
+    CHECK(added.smile.dynamics.model_path == "d/compare/7/smile_dynamics.json");
+
+    auto edited = a;
+    edited.slots[0].qty = 9;
+    CHECK(PopulationFrom(PopulationText(edited)).slots[0].qty == 9);
+}
+
+void TestPopulationWorkers() {
+    const auto header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
+    const std::string group = "[strategies.a]\nstrategy.qty=12\n[strategies.a.variants.b]\nslot_id=1\n";
+    auto original = PopulationFrom(header + group);
+    CHECK(original.workers == 0);
+    for (const std::uint32_t count : {0u, 1u, 4u, UINT32_MAX}) {
+        const auto loaded = PopulationFrom(header + "workers=" + std::to_string(count) + "\n" + group);
+        CHECK(loaded.workers == count && PopulationFrom(PopulationText(loaded)).workers == count);
+        original.workers = count;
+        const auto extended = PopulationFrom(PopulationText(original) + "[strategies.a.variants.c]\nslot_id=2\n");
+        CHECK(extended.workers == count && extended.slots.at(1).qty == 12);
+        te::PopulationConfig constructed{original.slots, true};
+        constructed.workers = count;
+        CHECK(PopulationFrom(PopulationText(constructed)).workers == count);
+    }
+}
+
+void TestPopulationValidation() {
+    const std::string header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
+    const std::string variant = "[strategies.a.variants.b]\nslot_id=4\n";
+    const auto reject = [](const std::string& body, std::initializer_list<std::string_view> fields) {
+        try {
+            (void)PopulationFrom(body);
+            CHECK(false);
+        } catch (const std::exception& ex) {
+            for (const auto field : fields) {
+                if (std::string_view(ex.what()).find(field) == std::string_view::npos) {
+                    std::cerr << "missing " << field << " in " << ex.what() << "\n";
+                    CHECK(false);
+                }
+            }
+        }
+    };
+    for (const auto invalid : {"-1", "4294967296", "1.0", "true", "'2'", "[]"}) {
+        reject(header + "workers=" + invalid + "\n" + variant, {"run.workers"});
+    }
+    reject(header + "[strategies.a]\nworkers=2\n" + variant, {"strategies.a.workers", "slot_id=4"});
+    reject(header + variant + "workers=2", {"strategies.a.variants.b.workers", "slot_id=4"});
+    reject(header, {"strategies"});
+    reject(header + "[strategies]", {"strategies"});
+    reject(header + "[strategies.a.variants]", {"strategies.a.variants"});
+    reject(header + "[strategies.a.variants.b]", {"strategies.a.variants.b", "slot_id"});
+    for (const auto id : {"-1", "0", "4294967296", "1.0", "true"}) {
+        reject(header + "[strategies.a.variants.b]\nslot_id=" + id, {"slot_id"});
+    }
+    reject(header + variant + "[strategies.c.variants.b]\nslot_id=4", {"slot_id=4", "duplicate"});
+    reject("uds_path='/tmp/old'\n" + header + variant, {"uds_path"});
+    reject(header + "[strategies.'a.b'.variants.x]\nslot_id=3", {"strategies.a.b"});
+    reject(header + "[strategies.a.variants.'b+']\nslot_id=3", {"strategies.a.variants.b+"});
+    reject(header + variant + "strategy.mode='adaptive'", {"strategy.mode", "run.mode", "slot_id=4"});
+    reject(header + variant + "smile.dynamics.mode='frozen'", {"smile.dynamics.mode", "run.mode", "slot_id=4"});
+    reject(header + variant + "strategy.dump.dir='x'", {"strategy.dump.dir", "run.dump_dir", "slot_id=4"});
+    reject(header + variant + "strategy.dump.diagnostix='brief'", {"strategies.a.variants.b.strategy.dump.diagnostix", "slot_id=4"});
+    reject(header + variant + "smile.svi_max_iteration=0", {"smile.svi_max_iteration", "slot_id=4"});
+    reject(header + variant + "strategy.qty='typo'", {"strategy.qty", "slot_id=4"});
+    reject(header + variant + "smile.dynamics.enabled=1", {"smile.dynamics.enabled", "slot_id=4"});
+    reject(header + variant + "smile.approximation='svi'\nsmile.greeks_mode='effective'", {"effective", "slot_id=4"});
+    reject(header + variant + "delta_ns=0", {"delta_ns", "slot_id=4"});
+    reject(header + variant + "impact_lambda='oops'", {"impact_lambda", "slot_id=4"});
+    reject(shared + "[run]\nmode='unknown'\ndump_dir='d'\n" + variant, {"run.mode"});
+    reject(shared + variant, {"run"});
+    reject("[run]\nmode='train'\ndump_dir='d'\n" + variant, {"population"});
+
+    const std::string models = "[strategies.a]\nsmile.approximation='svi'\nsmile.dynamics.enabled=true\n"
+        "smile.dynamics.model_path='./seed.json'\n" + variant +
+        "[strategies.a.variants.c]\nslot_id=5\nsmile.dynamics.model_path='seed.json'\n";
+    reject(header + models, {"model_path", "slot_id=4", "slot_id=5"});
+    const auto active = variant + "smile.approximation='svi'\nsmile.dynamics.enabled=true\n";
+    const std::string neighbor = "[strategies.b.variants.c]\nslot_id=5\nstrategy.dump.diagnostics='brief'\n";
+    for (const auto name : {"config.toml", "strategies.tsv", "4/config.toml", "4/model.toml",
+                            "5/summary.txt", "5/trades_train.tsv", "5/hedge_risk.tsv", "5"}) {
+        reject(header + active + "smile.dynamics.model_path='d/compare/" + name + "'\n" + neighbor,
+               {"model_path", "slot_id=4", name});
+    }
+    reject(shared + "[run]\nmode='frozen'\ndump_dir='d'\n" + active +
+           "smile.dynamics.model_path='d/compare/4/trades_frozen.tsv'", {"model_path", "slot_id=4", "trades_frozen.tsv"});
+    reject(header + active + "smile.dynamics.model_path='/tmp'", {"model_path", "slot_id=4", "/tmp"});
+    CHECK(PopulationFrom(shared + "[run]\nmode='frozen'\ndump_dir='d'\n" + models).slots.size() == 2);
+    CHECK(PopulationFrom(header + models + "smile.dynamics.enabled=false").slots.size() == 2);
+}
+
 void TestMissingFile() {
     bool threw = false;
     try {
@@ -278,12 +703,21 @@ void TestMissingFile() {
 int main() {
     TestReadsBothKeys();
     TestConfigRoundTrip();
+    TestKalmanObservationVarianceFloor();
     TestSmileReductionPolicy();
     TestHedgeSpreadMode();
     TestEntryConfig();
+    TestPortfolioConfig();
+    TestMarketTime();
     TestSviConfig();
     TestSmileCombinations();
     TestMissingFile();
+    TestPopulationExample();
+    TestPopulationOptionHours();
+    TestAdaptiveExitPopulationVariant();
+    TestPopulationInheritance();
+    TestPopulationWorkers();
+    TestPopulationValidation();
     TestGammaMultipliers();
     ExpectThrow("uds_path = \"/tmp/x.sock\"\n", "population_id");
     ExpectThrow("population_id = \"te-1\"\n", "uds_path");

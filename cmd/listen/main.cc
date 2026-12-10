@@ -1,3 +1,4 @@
+#include "app/open.hpp"
 #include "config/config.hpp"
 #include "control/conn.hpp"
 #include "app/run.hpp"
@@ -28,7 +29,12 @@ int main(int argc, char** argv) {
     (void)argv;
 
     try {
-        const te::Config cfg = te::LoadConfig(ConfigPath());
+        const auto population = te::LoadPopulationConfig(ConfigPath());
+        const auto& cfg = population.slots.front();
+        if (auto valid = te::ValidateFeedConfig(cfg); !valid) {
+            LOG_ERROR("{}", valid.error());
+            return EXIT_FAILURE;
+        }
         te::ControlConn conn = te::ControlConn::Connect(cfg.uds_path);
         if (!conn.valid()) {
             LOG_ERROR("connect failed: {}", cfg.uds_path);
@@ -43,8 +49,9 @@ int main(int argc, char** argv) {
             return EXIT_FAILURE;
         }
 
-        const te::FeedResult result = te::RunFeed(conn, cfg, ack);
+        const te::FeedResult result = te::RunFeed(conn, population, ack);
         if (!result.ok) {
+            LOG_ERROR("{}", result.error);
             return EXIT_FAILURE;
         }
         LOG_INFO("ticks={} trades={}", result.ticks, result.trades);

@@ -1,7 +1,8 @@
-#include "config/config.hpp"
+#include "config/config_table.hpp"
 
 #include <toml++/toml.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -11,9 +12,9 @@
 #include <string>
 
 namespace te {
-namespace {
+namespace detail {
 
-[[nodiscard]] bool IsPopulationId(const std::string& id) {
+[[nodiscard]] bool IsIdentifier(const std::string& id) {
     if (id.empty()) {
         return false;
     }
@@ -26,6 +27,17 @@ namespace {
     }
     return true;
 }
+
+std::uint32_t ReadSlotId(const toml::table& table) {
+    const auto* value = table["slot_id"].as_integer();
+    if (!value || value->get() <= 0 || value->get() > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::runtime_error("slot_id must be a positive uint32 integer");
+    }
+    return static_cast<std::uint32_t>(value->get());
+}
+
+}  // namespace detail
+namespace {
 
 [[nodiscard]] std::string RequiredString(const toml::table& table, const char* key) {
     const auto* value = table[key].as_string();
@@ -64,6 +76,65 @@ namespace {
     return static_cast<std::uint64_t>(value);
 }
 
+void ReadMarketTime(const toml::table& root, Config& cfg) {
+    auto& clock = cfg.market_time;
+    if (cfg.class_code == "XEUR" && (cfg.sec_code == "FCEU" || cfg.sec_code == "EUCO")) {
+        clock = {"Europe/Berlin", 60, 1380, 960, 900, true, 252, {}, 900, 900, {}, {}};
+    }
+    if (root.contains("market_time")) {
+        const auto* table = root["market_time"].as_table();
+        if (!table) {
+            throw std::runtime_error("market_time must be a table");
+        }
+        clock.timezone = OptionalString(*table, "timezone", clock.timezone);
+        const auto minute = [&](const char* key, int fallback) {
+            const auto value = OptionalI64(*table, key, fallback);
+            if (value < 0 || value > 1440) {
+                throw std::runtime_error(std::string("invalid market_time.") + key);
+            }
+            return static_cast<int>(value);
+        };
+        clock.open_minute = minute("open_minute", clock.open_minute);
+        clock.close_minute = minute("close_minute", clock.close_minute);
+        if (table->contains("option_open_minute")) {
+            clock.option_open_minute = minute("option_open_minute", clock.open_minute);
+        }
+        if (table->contains("option_close_minute")) {
+            clock.option_close_minute = minute("option_close_minute", clock.close_minute);
+        }
+        clock.option_expiry_minute = minute("option_expiry_minute", clock.option_expiry_minute);
+        clock.future_expiry_minute = minute("future_expiry_minute", clock.future_expiry_minute);
+        if (table->contains("option_last_trade_minute")) {
+            clock.option_last_trade_minute = minute("option_last_trade_minute", clock.option_expiry_minute);
+        }
+        if (table->contains("future_last_trade_minute")) {
+            clock.future_last_trade_minute = minute("future_last_trade_minute", clock.future_expiry_minute);
+        }
+        if (table->contains("weekdays_only")) {
+            const auto* value = (*table)["weekdays_only"].as_boolean();
+            if (!value) throw std::runtime_error("market_time.weekdays_only must be boolean");
+            clock.weekdays_only = value->get();
+        }
+        if (table->contains("sessions_per_year")) {
+            const auto value = (*table)["sessions_per_year"].value<double>();
+            if (!value) throw std::runtime_error("market_time.sessions_per_year must be numeric");
+            clock.sessions_per_year = *value;
+        }
+        if (table->contains("closed_dates")) {
+            const auto* dates = (*table)["closed_dates"].as_array();
+            if (!dates) throw std::runtime_error("market_time.closed_dates must be an array");
+            for (const auto& date : *dates) {
+                const auto* value = date.as_integer();
+                if (!value || value->get() < 19700101 || value->get() > 99991231) {
+                    throw std::runtime_error("invalid market_time.closed_dates entry");
+                }
+                clock.closed_dates.push_back(static_cast<int>(value->get()));
+            }
+        }
+    }
+    MarketTime{}.Configure(clock);
+}
+
 void ReadHedgeCost(const toml::table& root, HedgeCostSettings& cfg) {
     if (!root.contains("hedge_cost")) return;
     const auto* table = root["hedge_cost"].as_table();
@@ -97,24 +168,28 @@ void ReadHedgeCost(const toml::table& root, HedgeCostSettings& cfg) {
 
 }  // namespace
 
-Config LoadConfig(const std::string& path) {
+toml::table detail::ReadToml(const std::string& path) {
     if (!std::filesystem::exists(path)) {
         throw std::runtime_error(path + ": config file not found");
     }
 
-    toml::table table;
     try {
-        table = toml::parse_file(path);
+        return toml::parse_file(path);
     } catch (const toml::parse_error& ex) {
         throw std::runtime_error(path + ": " + std::string(ex.description()));
     }
+}
 
+Config detail::ParseConfig(const toml::table& table, bool strict) {
     Config cfg;
+    if (table.contains("slot_id")) cfg.slot_id = ReadSlotId(table);
+    cfg.strategy_name = OptionalString(table, "strategy_name", {});
+    cfg.variant_name = OptionalString(table, "variant_name", {});
     ReadHedgeCost(table, cfg.hedge_cost);
     cfg.smile = ReadSmileSettings(table);
     cfg.uds_path = RequiredString(table, "uds_path");
     cfg.population_id = RequiredString(table, "population_id");
-    if (!IsPopulationId(cfg.population_id)) {
+    if (!IsIdentifier(cfg.population_id)) {
         throw std::runtime_error("toml: population_id must match [A-Za-z0-9_-]+");
     }
     cfg.dataset = OptionalString(table, "dataset", cfg.dataset);
@@ -122,6 +197,7 @@ Config LoadConfig(const std::string& path) {
     cfg.opt_dataset = OptionalString(table, "opt_dataset", cfg.opt_dataset);
     cfg.class_code = OptionalString(table, "class_code", cfg.class_code);
     cfg.sec_code = OptionalString(table, "sec_code", cfg.sec_code);
+    ReadMarketTime(table, cfg);
     cfg.tick_size = OptionalString(table, "tick_size", cfg.tick_size);
     cfg.md_lag_ns = OptionalU64(table, "md_lag_ns", cfg.md_lag_ns);
     cfg.delta_ns = OptionalU64(table, "delta_ns", cfg.delta_ns);
@@ -139,6 +215,10 @@ Config LoadConfig(const std::string& path) {
             if (!strategy->contains(key)) {
                 return;
             }
+            if (strict && (!(*strategy)[key].is_number() ||
+                           !std::isfinite((*strategy)[key].value_or(std::numeric_limits<double>::quiet_NaN())))) {
+                throw std::runtime_error(std::string("strategy.") + key + " must be a finite number");
+            }
             if (const auto value = (*strategy)[key].value<double>()) {
                 slot = *value;
                 return;
@@ -148,6 +228,10 @@ Config LoadConfig(const std::string& path) {
             }
         };
         auto integer = [&](const char* key, int& slot) {
+            if (strict && strategy->contains(key) &&
+                (!(*strategy)[key].is_integer() || !(*strategy)[key].value<int>())) {
+                throw std::runtime_error(std::string("strategy.") + key + " must be an integer within range");
+            }
             if (const auto value = (*strategy)[key].value<std::int64_t>()) {
                 slot = static_cast<int>(*value);
             }
@@ -165,6 +249,29 @@ Config LoadConfig(const std::string& path) {
         } else if (entry != "iv_gap") {
             throw std::runtime_error("toml: entry_mode must be iv_gap or expected_pnl");
         }
+        if (strategy->contains("entry_allocation") && strategy->contains("staged_entry")) {
+            throw std::runtime_error("toml: entry_allocation and staged_entry cannot be used together");
+        }
+        const auto allocation = OptionalString(*strategy, "entry_allocation", "single");
+        if (allocation == "staged") {
+            cfg.entry_allocation = EntryAllocation::Staged;
+        } else if (allocation == "portfolio") {
+            cfg.entry_allocation = EntryAllocation::Portfolio;
+        } else if (allocation != "single") {
+            throw std::runtime_error("toml: entry_allocation must be single, staged, or portfolio");
+        }
+        if (const auto setting = (*strategy)["staged_entry"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || (enabled->get() && cfg.entry_mode != EntryMode::ExpectedPnl)) {
+                throw std::runtime_error("toml: staged_entry must be a boolean and requires expected_pnl when enabled");
+            }
+            if (enabled->get()) {
+                cfg.entry_allocation = EntryAllocation::Staged;
+            }
+        }
+        if (cfg.entry_allocation != EntryAllocation::Single && cfg.entry_mode != EntryMode::ExpectedPnl) {
+            throw std::runtime_error("toml: entry_allocation staged or portfolio requires entry_mode expected_pnl");
+        }
         if (strategy->contains("holding_seconds") || cfg.entry_mode == EntryMode::ExpectedPnl) {
             number("holding_seconds", cfg.holding_seconds);
             if (!std::isfinite(cfg.holding_seconds) || cfg.holding_seconds <= 0) {
@@ -179,12 +286,116 @@ Config LoadConfig(const std::string& path) {
         } else if (exit != "iv_gap") {
             throw std::runtime_error("toml: exit_mode must be iv_gap or hold_vs_close");
         }
+        if (strategy->contains("portfolio_management")) {
+            const auto management = OptionalString(*strategy, "portfolio_management", "episode");
+            if (cfg.entry_allocation != EntryAllocation::Portfolio) {
+                throw std::runtime_error("toml: portfolio_management requires entry_allocation portfolio");
+            }
+            if (management == "rebalance" && cfg.exit_mode == ExitMode::HoldVsClose) {
+                cfg.portfolio_management = PortfolioManagement::Rebalance;
+            } else if (management == "rebalance") {
+                throw std::runtime_error("toml: portfolio_management rebalance requires exit_mode hold_vs_close");
+            } else if (management != "episode") {
+                throw std::runtime_error("toml: portfolio_management must be episode or rebalance");
+            }
+        }
+        if (const auto setting = (*strategy)["portfolio_rolling_exit"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || (enabled->get() && (cfg.entry_allocation != EntryAllocation::Portfolio ||
+                cfg.portfolio_management != PortfolioManagement::Episode || cfg.exit_mode != ExitMode::HoldVsClose))) {
+                throw std::runtime_error("toml: portfolio_rolling_exit must be a boolean and requires portfolio episode and hold_vs_close when enabled");
+            }
+            cfg.portfolio_rolling_exit = enabled->get();
+        }
+        if (const auto setting = (*strategy)["portfolio_adaptive_exit"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || (enabled->get() && (cfg.entry_allocation != EntryAllocation::Portfolio ||
+                cfg.portfolio_management != PortfolioManagement::Episode || cfg.exit_mode != ExitMode::HoldVsClose ||
+                cfg.portfolio_rolling_exit))) {
+                throw std::runtime_error("toml: portfolio_adaptive_exit must be a boolean and requires portfolio episode, hold_vs_close and portfolio_rolling_exit disabled when enabled");
+            }
+            cfg.portfolio_adaptive_exit = enabled->get();
+        }
+        if (const auto setting = (*strategy)["portfolio_allow_replacement"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || cfg.portfolio_management != PortfolioManagement::Rebalance) {
+                throw std::runtime_error("toml: portfolio_allow_replacement must be a boolean and requires portfolio_management rebalance");
+            }
+            cfg.portfolio_allow_replacement = enabled->get();
+        }
+        if (strategy->contains("portfolio_liquidate_from_ns")) {
+            const auto time = OptionalU64(*strategy, "portfolio_liquidate_from_ns", 0);
+            if (time == 0 || cfg.entry_allocation != EntryAllocation::Portfolio) {
+                throw std::runtime_error("toml: portfolio_liquidate_from_ns must be positive and requires entry_allocation portfolio");
+            }
+            cfg.portfolio_liquidate_from_ns = time;
+        }
+        if (strategy->contains("liquidate_from_ns")) {
+            const auto time = OptionalU64(*strategy, "liquidate_from_ns", 0);
+            if (time == 0 || cfg.entry_allocation == EntryAllocation::Portfolio) {
+                throw std::runtime_error("toml: liquidate_from_ns must be positive and requires single or staged entry_allocation");
+            }
+            cfg.liquidate_from_ns = time;
+        }
+        if (const auto setting = (*strategy)["iv_gap_short_only"]; setting) {
+            if (!setting.is_boolean() || cfg.entry_mode != EntryMode::IvGap) {
+                throw std::runtime_error("toml: iv_gap_short_only must be a boolean and requires entry_mode iv_gap");
+            }
+            cfg.iv_gap_short_only = setting.as_boolean()->get();
+        }
+        if (strategy->contains("entry_pnl_buffer")) {
+            cfg.entry_pnl_buffer = -1;
+            number("entry_pnl_buffer", cfg.entry_pnl_buffer);
+            if (cfg.entry_mode != EntryMode::ExpectedPnl || !std::isfinite(cfg.entry_pnl_buffer) ||
+                cfg.entry_pnl_buffer < 0) {
+                throw std::runtime_error("toml: entry_pnl_buffer requires expected_pnl and a finite nonnegative number");
+            }
+        }
+        if (strategy->contains("entry_min_rv_iv_gap")) {
+            cfg.entry_min_rv_iv_gap = -1;
+            number("entry_min_rv_iv_gap", cfg.entry_min_rv_iv_gap);
+            if (cfg.entry_mode != EntryMode::ExpectedPnl || !std::isfinite(cfg.entry_min_rv_iv_gap) ||
+                cfg.entry_min_rv_iv_gap < 0) {
+                throw std::runtime_error("toml: entry_min_rv_iv_gap requires expected_pnl and a finite nonnegative number");
+            }
+        }
         if (strategy->contains("exit_pnl_buffer")) {
             cfg.exit_pnl_buffer = -1;
             number("exit_pnl_buffer", cfg.exit_pnl_buffer);
             if (!std::isfinite(cfg.exit_pnl_buffer) || cfg.exit_pnl_buffer < 0) {
                 throw std::runtime_error("toml: exit_pnl_buffer must be finite and nonnegative");
             }
+        }
+        if (const auto gain = (*strategy)["adaptive_exit_min_gain"]; gain) {
+            cfg.adaptive_exit_min_gain = gain.value<double>();
+            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled || !gain.is_number() ||
+                !cfg.adaptive_exit_min_gain || !std::isfinite(*cfg.adaptive_exit_min_gain) ||
+                *cfg.adaptive_exit_min_gain <= 0) {
+                throw std::runtime_error("toml: adaptive_exit_min_gain must be finite and positive and requires portfolio_adaptive_exit and hedge_cost.enabled");
+            }
+        }
+        if (const auto error = (*strategy)["adaptive_exit_error_multiplier"]; error) {
+            const auto multiplier = error.value<double>();
+            if (!cfg.adaptive_exit_min_gain || !error.is_number() || !multiplier ||
+                !std::isfinite(*multiplier) || *multiplier < 0) {
+                throw std::runtime_error("toml: adaptive_exit_error_multiplier must be finite and nonnegative and requires adaptive_exit_min_gain");
+            }
+            cfg.adaptive_exit_error_multiplier = *multiplier;
+        }
+        if (const auto step = (*strategy)["adaptive_exit_hedge_step_seconds"]; step) {
+            const auto seconds = step.value<int>();
+            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled || !step.is_integer() || !seconds ||
+                *seconds <= 0) {
+                throw std::runtime_error("toml: adaptive_exit_hedge_step_seconds must be a positive integer and requires portfolio_adaptive_exit and hedge_cost.enabled");
+            }
+            cfg.adaptive_exit_hedge_step_seconds = *seconds;
+        }
+        if (const auto setting = (*strategy)["portfolio_adaptive_entry"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || (enabled->get() && !cfg.adaptive_exit_min_gain)) {
+                throw std::runtime_error("toml: portfolio_adaptive_entry must be a boolean and requires adaptive_exit_min_gain when enabled");
+            }
+            cfg.portfolio_adaptive_entry = enabled->get();
         }
         number("edge_in", cfg.edge_in);
         number("edge_out", cfg.edge_out);
@@ -214,10 +425,57 @@ Config LoadConfig(const std::string& path) {
             }
             cfg.hedge_max_residual_pct = pct;
         }
+        if (strategy->contains("hedge_max_residual_delta")) {
+            double limit = -1;
+            number("hedge_max_residual_delta", limit);
+            if (!(limit >= 0 && std::isfinite(limit))) {
+                throw std::runtime_error("toml: hedge_max_residual_delta must be finite and non-negative");
+            }
+            cfg.hedge_max_residual_delta = limit;
+        }
         number("q", cfg.strategy_q);
+        if (!(cfg.strategy_q >= 0 && std::isfinite(cfg.strategy_q * cfg.strategy_q))) {
+            throw std::runtime_error("toml: q must be non-negative with finite variance");
+        }
+        if (strategy->contains("kalman_r_floor")) {
+            const auto floor = (*strategy)["kalman_r_floor"].value<double>();
+            if (!floor || !std::isfinite(*floor) || *floor <= 0) {
+                throw std::runtime_error("toml: kalman_r_floor must be finite and positive");
+            }
+            cfg.kalman_r_floor = *floor;
+        }
         integer("qty", cfg.qty);
         integer("position_limit", cfg.position_limit);
+        if (const auto setting = (*strategy)["portfolio_min_entry_qty"]; setting) {
+            const auto minimum = setting.is_integer() ? setting.value<int>() : std::nullopt;
+            if (!minimum || cfg.entry_allocation != EntryAllocation::Portfolio ||
+                *minimum <= 0 || *minimum > std::min(cfg.qty, cfg.position_limit)) {
+                throw std::runtime_error("toml: portfolio_min_entry_qty requires entry_allocation portfolio and must be within the position target");
+            }
+            cfg.portfolio_min_entry_qty = *minimum;
+        }
+        if (const auto setting = (*strategy)["entry_max_residual_delta_pct"]; setting) {
+            const auto pct = setting.is_number() ? setting.value<double>() : std::nullopt;
+            if (!pct || !(*pct >= 0 && *pct <= 100)) {
+                throw std::runtime_error("toml: entry_max_residual_delta_pct must be a number in [0, 100]");
+            }
+            cfg.entry_max_residual_delta_pct = pct;
+        }
+        if (const auto setting = (*strategy)["entry_require_hedge_resolution"]; setting) {
+            const auto* enabled = setting.as_boolean();
+            if (!enabled || (enabled->get() && !cfg.entry_max_residual_delta_pct)) {
+                throw std::runtime_error("toml: entry_require_hedge_resolution must be a boolean and requires entry_max_residual_delta_pct when enabled");
+            }
+            cfg.entry_require_hedge_resolution = enabled->get();
+        }
         integer("rv_bars", cfg.rv_bars);
+        if (const auto window = (*strategy)["rv_window_bars"]; window) {
+            const auto bars = window.value<int>();
+            if (!window.is_integer() || !bars || *bars < 0 || (*bars != 0 && *bars < cfg.rv_bars)) {
+                throw std::runtime_error("toml: rv_window_bars must be zero or at least rv_bars");
+            }
+            cfg.rv_window_bars = *bars;
+        }
         if (const toml::table* dump = (*strategy)["dump"].as_table()) {
             const auto diagnostics = OptionalString(*dump, "diagnostics", "full");
             if (diagnostics != "full" && diagnostics != "brief") {
@@ -225,7 +483,7 @@ Config LoadConfig(const std::string& path) {
             }
             cfg.full_diagnostics = diagnostics == "full";
             cfg.pnl_currency = OptionalString(*dump, "pnl_currency", cfg.pnl_currency);
-            if (!IsPopulationId(cfg.pnl_currency)) {
+            if (!IsIdentifier(cfg.pnl_currency)) {
                 throw std::runtime_error("invalid pnl_currency identifier");
             }
             const auto amount = [](const toml::node& node, const char* key, bool allow_zero) {
@@ -263,6 +521,10 @@ Config LoadConfig(const std::string& path) {
             if (const auto* dir = (*dump)["dir"].as_string()) {
                 cfg.dump_dir = dir->get();
             }
+            if (strict && dump->contains("batch_trades") &&
+                (!(*dump)["batch_trades"].is_integer() || !(*dump)["batch_trades"].value<int>())) {
+                throw std::runtime_error("strategy.dump.batch_trades must be an integer within range");
+            }
             if (const auto batch = (*dump)["batch_trades"].value<std::int64_t>()) {
                 cfg.dump_batch_trades = static_cast<int>(*batch);
             }
@@ -272,7 +534,7 @@ Config LoadConfig(const std::string& path) {
     return cfg;
 }
 
-void WriteConfig(std::ostream& out, const Config& cfg) {
+toml::table detail::ConfigTable(const Config& cfg, bool include_strategy) {
     toml::table root{
         {"uds_path", cfg.uds_path},
         {"population_id", cfg.population_id},
@@ -294,6 +556,9 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
             }},
         }},
     };
+    if (cfg.slot_id != 1 || !cfg.strategy_name.empty()) root.insert("slot_id", cfg.slot_id);
+    if (!cfg.strategy_name.empty()) root.insert("strategy_name", cfg.strategy_name);
+    if (!cfg.variant_name.empty()) root.insert("variant_name", cfg.variant_name);
     for (const auto& [key, value] : {std::pair{"dataset", &cfg.dataset},
                                      std::pair{"fut_dataset", &cfg.fut_dataset},
                                      std::pair{"opt_dataset", &cfg.opt_dataset}}) {
@@ -302,13 +567,40 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
         }
     }
 
-    if (cfg.has_strategy) {
+    const auto& clock = cfg.market_time;
+    toml::array closed_dates;
+    for (int date : clock.closed_dates) {
+        closed_dates.push_back(date);
+    }
+    toml::table market_time{
+        {"timezone", clock.timezone}, {"weekdays_only", clock.weekdays_only},
+        {"open_minute", clock.open_minute}, {"close_minute", clock.close_minute},
+        {"option_expiry_minute", clock.option_expiry_minute}, {"future_expiry_minute", clock.future_expiry_minute},
+        {"sessions_per_year", clock.sessions_per_year}, {"closed_dates", std::move(closed_dates)},
+    };
+    if (clock.option_open_minute) {
+        market_time.insert("option_open_minute", *clock.option_open_minute);
+    }
+    if (clock.option_close_minute) {
+        market_time.insert("option_close_minute", *clock.option_close_minute);
+    }
+    if (clock.option_last_trade_minute) {
+        market_time.insert("option_last_trade_minute", *clock.option_last_trade_minute);
+    }
+    if (clock.future_last_trade_minute) {
+        market_time.insert("future_last_trade_minute", *clock.future_last_trade_minute);
+    }
+    root.insert("market_time", std::move(market_time));
+
+    if (cfg.has_strategy || include_strategy) {
         toml::table strategy{
             {"mode", cfg.strategy_mode},
             {"entry_mode", cfg.entry_mode == EntryMode::ExpectedPnl ? "expected_pnl" : "iv_gap"},
+            {"entry_allocation", EntryAllocationName(cfg.entry_allocation)},
             {"exit_mode", cfg.exit_mode == ExitMode::HoldVsClose ? "hold_vs_close" : "iv_gap"},
             {"exit_pnl_buffer", cfg.exit_pnl_buffer},
             {"q", cfg.strategy_q},
+            {"kalman_r_floor", cfg.kalman_r_floor},
             {"edge_in", cfg.edge_in},
             {"edge_out", cfg.edge_out},
             {"qty", cfg.qty},
@@ -321,11 +613,55 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
             {"hedge_multiple", cfg.hedge_multiple},
             {"rv_bars", cfg.rv_bars},
         };
+        if (cfg.entry_pnl_buffer > 0) {
+            strategy.insert("entry_pnl_buffer", cfg.entry_pnl_buffer);
+        }
+        if (cfg.entry_min_rv_iv_gap > 0) {
+            strategy.insert("entry_min_rv_iv_gap", cfg.entry_min_rv_iv_gap);
+        }
+        if (cfg.rv_window_bars > 0) {
+            strategy.insert("rv_window_bars", cfg.rv_window_bars);
+        }
         if (cfg.holding_seconds > 0) {
             strategy.insert("holding_seconds", cfg.holding_seconds);
         }
+        if (cfg.entry_allocation == EntryAllocation::Portfolio) {
+            strategy.insert("portfolio_management", PortfolioManagementName(cfg.portfolio_management));
+            if (cfg.portfolio_rolling_exit) strategy.insert("portfolio_rolling_exit", true);
+            if (cfg.portfolio_adaptive_exit) strategy.insert("portfolio_adaptive_exit", true);
+            if (cfg.portfolio_adaptive_entry) strategy.insert("portfolio_adaptive_entry", true);
+            if (cfg.adaptive_exit_min_gain) {
+                strategy.insert("adaptive_exit_min_gain", *cfg.adaptive_exit_min_gain);
+                strategy.insert("adaptive_exit_error_multiplier", cfg.adaptive_exit_error_multiplier);
+            }
+            if (cfg.adaptive_exit_hedge_step_seconds) {
+                strategy.insert("adaptive_exit_hedge_step_seconds", *cfg.adaptive_exit_hedge_step_seconds);
+            }
+            if (cfg.portfolio_min_entry_qty != 1) {
+                strategy.insert("portfolio_min_entry_qty", cfg.portfolio_min_entry_qty);
+            }
+            if (cfg.portfolio_management == PortfolioManagement::Rebalance) {
+                strategy.insert("portfolio_allow_replacement", cfg.portfolio_allow_replacement);
+            }
+            if (cfg.portfolio_liquidate_from_ns) {
+                strategy.insert("portfolio_liquidate_from_ns", static_cast<std::int64_t>(*cfg.portfolio_liquidate_from_ns));
+            }
+        }
+        if (cfg.entry_max_residual_delta_pct) {
+            strategy.insert("entry_max_residual_delta_pct", *cfg.entry_max_residual_delta_pct);
+        }
+        if (cfg.entry_require_hedge_resolution) {
+            strategy.insert("entry_require_hedge_resolution", true);
+        }
+        if (cfg.iv_gap_short_only) strategy.insert("iv_gap_short_only", true);
+        if (cfg.liquidate_from_ns) {
+            strategy.insert("liquidate_from_ns", static_cast<std::int64_t>(*cfg.liquidate_from_ns));
+        }
         if (cfg.hedge_max_residual_pct) {
             strategy.insert("hedge_max_residual_pct", *cfg.hedge_max_residual_pct);
+        }
+        if (cfg.hedge_max_residual_delta) {
+            strategy.insert("hedge_max_residual_delta", *cfg.hedge_max_residual_delta);
         }
         toml::table dump{
             {"dir", cfg.dump_dir},
@@ -355,7 +691,15 @@ void WriteConfig(std::ostream& out, const Config& cfg) {
         strategy.insert("dump", std::move(dump));
         root.insert("strategy", std::move(strategy));
     }
-    out << root << '\n';
+    return root;
+}
+
+Config LoadConfig(const std::string& path) {
+    return detail::ParseConfig(detail::ReadToml(path));
+}
+
+void WriteConfig(std::ostream& out, const Config& cfg) {
+    out << detail::ConfigTable(cfg) << '\n';
 }
 
 }  // namespace te

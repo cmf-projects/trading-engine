@@ -5,6 +5,8 @@
 // whose gamma of that kind is not strictly positive. The Kalman strike order
 // and the smile knots are not rearranged.
 
+#include "common/time.hpp"
+
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -27,9 +29,6 @@ struct StrikeAnalytics {
     std::optional<double> gamma_exposure;
     std::optional<double> gamma_efficiency;
 };
-
-// One year in the Black-76 clock: 365 days of 86400 seconds.
-inline constexpr double kSecondsPerYear = 365.0 * 24.0 * 60.0 * 60.0;
 
 // H and 1/H are filled once, when the holding list changes.
 struct HoldingHorizon {
@@ -88,7 +87,8 @@ void FillCostBreakEven(const StrikeAnalytics& row, double forward, double theta,
 
 // Gamma, annual theta and round trip must use the same monetary scale.
 [[nodiscard]] std::optional<double> BreakEvenWithCost(double gamma, double forward, double theta,
-                                                      double round_trip, double holding_years);
+                                                      double round_trip, double holding_years,
+                                                      std::optional<double> variance_years = {});
 
 // One horizon, same order as rows. Missing break-evens are left out.
 [[nodiscard]] std::vector<double> RankCostBreakEven(std::span<const StrikeAnalytics> rows,

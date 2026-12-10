@@ -1,4 +1,5 @@
 #include "strategy/gamma_scalping/hedge_forecast.hpp"
+#include "strategy/gamma_scalping/gamma_score.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -71,6 +72,40 @@ void Benchmark(double holding_seconds, int repetitions, std::initializer_list<in
     }
 }
 
+void BenchmarkPortfolioGrid() {
+    const te::HedgeCostSettings settings{true, te::HedgeCostMethod::Analytical, 1, 60, 42};
+    te::HedgeBandPolicy policy;
+    policy.hedge_band = .55;
+    auto legs = Contracts(2);
+    for (std::size_t i = 0; i < legs.size(); ++i) {
+        auto& leg = legs[i];
+        leg.option.strike = 100 + 2 * i;
+        leg.futures_per_delta = 20;
+        const auto greeks = te::PriceDeltaGamma(leg.right, leg.option);
+        leg.delta = greeks.delta;
+        leg.gamma = greeks.gamma;
+    }
+    const std::vector<std::vector<te::HedgeLegQuantity>> alternatives{{{0, 1}, {1, 1}}, {{0, 2}, {1, 1}}};
+    std::cout << "reviews\twidth\tp50_ms\tbase_rebalance\tbase_closing\tcandidate_rebalance\tcandidate_closing\n";
+    for (const int reviews : {60, 240}) {
+        const te::HedgeForecastMarket market{100, .30, 60. * reviews + 1., .01, 1, .10};
+        const auto predict = [&] { return te::ForecastPortfolioHedges(legs, alternatives, -2, market, policy, settings); };
+        const auto reference = predict();
+        if (!reference.front() || !reference.back()) throw std::runtime_error("unpriceable portfolio benchmark");
+        std::vector<double> times;
+        for (int rep = 0; rep < 11; ++rep) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto forecasts = predict();
+            times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            if (!forecasts.front() || !forecasts.back()) throw std::runtime_error("unpriceable portfolio benchmark");
+        }
+        std::ranges::sort(times);
+        std::cout << reviews << '\t' << reference.front()->analytical_grid_width << '\t' << Percentile(times, .50)
+                  << '\t' << reference.front()->rebalance << '\t' << reference.front()->closing << '\t'
+                  << reference.back()->rebalance << '\t' << reference.back()->closing << '\n';
+    }
+}
+
 struct ObservedDelta {
     double elapsed, option_delta;
 };
@@ -79,12 +114,15 @@ te::HedgeForecast ReplayGrid(std::span<const ObservedDelta> observations, int st
                              const te::HedgeForecastMarket& market, const te::HedgeBandPolicy& policy) {
     te::HedgeForecast result;
     double position = 0;
-    double next_review = 0;
+    const auto reviews = te::HedgeReviewTimes(market, step);
+    auto review = reviews.begin();
     bool initial = true;
     for (const auto& [elapsed, delta] : observations) {
-        if (elapsed < next_review)
+        if (!initial && (review == reviews.end() || elapsed < *review))
             continue;
-        next_review = (std::floor(elapsed / step) + 1) * step;
+        while (review != reviews.end() && *review <= elapsed) {
+            ++review;
+        }
         const int order = te::DecideDeltaHedge(policy, 1, {delta, 0}, position, market.tick, market.cost_ticks).order;
         if (initial) {
             result.initial = std::abs(order) * market.cost_per_contract;
@@ -102,16 +140,31 @@ te::HedgeForecast ReplayGrid(std::span<const ObservedDelta> observations, int st
 }
 
 // Compare forecasts from identical entry snapshots supplied by the replay script.
-void ReplayForecasts() {
-    std::cout << "episode\tstep_seconds\tmethod\trebalance_lots\tinitial_lots\tclosing_lots\n";
+void ReplayForecasts(const te::Config* cfg = nullptr) {
+    std::cout << "episode\tstep_seconds\tmethod\trebalance_lots\tinitial_lots\tclosing_lots\tstatus\tp90\tp95\n";
+    te::MarketTime clock;
+    if (cfg) {
+        clock.Configure(cfg->market_time);
+    }
     std::string episode;
     double strike, iv, tenor, scale, band;
     char side;
     te::HedgeForecastMarket market;
     size_t count;
-    while (std::cin >> episode >> side >> strike >> iv >> tenor >> scale >> band >> market.forward >> market.rv
-                    >> market.holding_seconds >> market.tick >> market.cost_ticks >> count) {
+    while (std::cin >> episode) {
+        if (!(std::cin >> side >> strike >> iv >> tenor >> scale >> band >> market.forward >> market.rv
+                       >> market.holding_seconds >> market.tick >> market.cost_ticks >> count) ||
+            (side != 'C' && side != 'P')) {
+            throw std::runtime_error("invalid replay snapshot");
+        }
         market.cost_per_contract = 1;
+        auto historical_market = market;
+        if (cfg) {
+            if (!(std::cin >> market.time_ns >> historical_market.time_ns >> historical_market.holding_seconds)) {
+                throw std::runtime_error("missing replay clock");
+            }
+            market.clock = historical_market.clock = &clock;
+        }
         std::vector<ObservedDelta> observations(count);
         for (auto& [elapsed, delta] : observations) {
             if (!(std::cin >> elapsed >> delta))
@@ -123,16 +176,34 @@ void ReplayForecasts() {
         const te::HedgeContract contract{option, right, scale, g.delta, g.gamma, {}};
         te::HedgeBandPolicy policy;
         policy.hedge_band = band;
+        if (cfg) {
+            policy.hedge_max_residual_delta = cfg->hedge_max_residual_delta;
+        }
+        const bool after_expiry = market.holding_seconds > tenor * te::kSecondsPerYear;
         for (const int step : {600, 120, 60, 30, 10}) {
-            const auto write = [&](std::string_view method, const te::HedgeForecast& out) {
-                std::cout << episode << '\t' << step << '\t' << method << '\t' << out.volume << '\t'
-                          << out.initial << '\t' << out.closing << '\n';
+            const auto write = [&](std::string_view method, const te::HedgeForecast* out, std::string_view status) {
+                std::cout << episode << '\t' << step << '\t' << method << '\t';
+                if (out) {
+                    std::cout << out->volume << '\t' << out->initial << '\t' << out->closing;
+                } else {
+                    std::cout << "nan\tnan\tnan";
+                }
+                std::cout << '\t' << status << '\t' << (out ? out->p90 : NAN) << '\t' << (out ? out->p95 : NAN) << '\n';
             };
-            write("historical_grid", ReplayGrid(observations, step, market, policy));
+            if (after_expiry) {
+                write("historical_grid", nullptr, "after_expiry");
+            } else if (observations.empty()) {
+                write("historical_grid", nullptr, "missing_observations");
+            } else {
+                const auto historical = ReplayGrid(observations, step, historical_market, policy);
+                write("historical_grid", &historical, "ok");
+            }
             for (const auto method : kMethods) {
-                const auto out = te::ForecastHedges(std::span(&contract, 1), market, policy,
-                                                    {true, method, 4096, step, 42}).front().value();
-                write(te::HedgeCostMethodName(method), out);
+                const auto priced = te::ForecastHedges(std::span(&contract, 1), market, policy,
+                                                      {true, method, 4096, step, 42});
+                const auto& out = priced.front();
+                const auto status = out ? "ok" : after_expiry ? "after_expiry" : "unpriceable_forecast";
+                write(te::HedgeCostMethodName(method), out ? &*out : nullptr, status);
             }
         }
     }
@@ -146,6 +217,11 @@ int main(int argc, char** argv) {
     std::cout << std::setprecision(10);
     if (argc == 2 && std::string_view(argv[1]) == "--replay")
         ReplayForecasts();
+    else if (argc == 3 && std::string_view(argv[1]) == "--replay") {
+        const auto cfg = te::LoadConfig(argv[2]);
+        ReplayForecasts(&cfg);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--portfolio-grid")
+        BenchmarkPortfolioGrid();
     else if (argc == 2 && std::string_view(argv[1]) == "--long")
         Benchmark(72. * 3600, 11, {1});
     else
