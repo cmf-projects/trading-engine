@@ -687,6 +687,98 @@ void TestPopulationValidation() {
     CHECK(PopulationFrom(header + models + "smile.dynamics.enabled=false").slots.size() == 2);
 }
 
+void TestEstimatorConfig() {
+    const std::string single = "uds_path='/tmp/iv.sock'\npopulation_id='iv-test'\nfut_dataset='fut'\nopt_dataset='opt'\n";
+    const auto path = WriteTemp(single + R"toml(
+[run]
+task='estimator'
+mode='frozen'
+dump_dir='iv-dump'
+workers=2
+[estimator]
+enabled=false
+sample_seconds=5
+forecast_seconds=10
+max_quote_age_seconds=0
+horizons_seconds=[30,60]
+[[estimator.models]]
+id='last'
+kind='persistence'
+min_observations=1
+[[estimator.models]]
+id='slow'
+kind='ewma'
+half_life_seconds=45
+min_observations=3
+)toml");
+    const auto population = te::LoadPopulationConfig(path);
+    const auto& cfg = population.slots.front();
+    CHECK(!population.multi && population.workers == 2);
+    CHECK(cfg.run_task == "estimator" && cfg.estimator.enabled);
+    CHECK(cfg.strategy_mode == "frozen" && cfg.dump_dir == "iv-dump");
+    CHECK(cfg.estimator.sample_seconds == 5 && cfg.estimator.forecast_seconds == 10);
+    CHECK(cfg.estimator.horizons_seconds == std::vector<int>({30, 60}));
+    CHECK(cfg.estimator.models.size() == 2 && cfg.estimator.models[1].half_life_seconds == 45);
+    std::ostringstream saved;
+    te::WritePopulationConfig(saved, population);
+    const auto restored = te::LoadPopulationConfig(WriteTemp(saved.str()));
+    CHECK(restored.workers == 2 && restored.slots.front().run_task == "estimator");
+    CHECK(restored.slots.front().estimator.models[1].min_observations == 3);
+    ExpectThrow(single + "[run]\ntask='typo'", "run.task");
+    ExpectThrow(single + "[run]\ntask='estimator'\nunknown=1", "unknown field run.unknown");
+    ExpectThrow(single + "[estimator]\nsample_seconds=0", "sampling/forecast");
+    ExpectThrow(single + "[estimator]\nsample_seconds=7\nforecast_seconds=10", "forecast_seconds");
+    ExpectThrow(single + "[estimator]\nhorizons_seconds=[30,30]", "horizons");
+    ExpectThrow(single + "[estimator]\nhorizons_seconds=[]", "horizons");
+    ExpectThrow(single + "[estimator]\nmodels=[]", "models");
+    ExpectThrow(single + "[estimator]\nmax_quote_age_seconds=-1", "max quote age");
+    ExpectThrow(single + "[estimator]\nsample_second=60", "unknown field estimator.sample_second");
+    ExpectThrow(single + "[[estimator.models]]\nid='x'\nkind='wrong'", "kind");
+    ExpectThrow(single + "[[estimator.models]]\nid='x'\nkind='ewma'\nhalf_life_second=2", "half_life_second");
+    ExpectThrow(single + "[[estimator.models]]\nid='x'\nkind='ewma'\n[[estimator.models]]\nid='x'\nkind='rolling'", "unique");
+
+    const auto dotted = te::LoadConfig(WriteTemp(single +
+        "[[estimator.models]]\nid='ewma.v1'\nkind='ewma'\n"));
+    CHECK(dotted.estimator.models.front().id == "ewma.v1");
+    CHECK(te::ValidateEstimatorSettings(dotted.estimator));
+    const auto empty_dump = te::LoadConfig(WriteTemp(single + "[strategy.dump]\ndir=''\n"));
+    CHECK(empty_dump.dump_dir.empty());
+    std::ostringstream normalized;
+    te::WriteConfig(normalized, empty_dump);
+    const auto normalized_cfg = te::LoadPopulationConfig(WriteTemp(normalized.str()));
+    CHECK(normalized_cfg.slots.front().dump_dir == "dump");
+
+    const std::string multi = R"toml(
+[population]
+uds_path='/tmp/iv.sock'
+population_id='iv-multi'
+fut_dataset='fut'
+opt_dataset='opt'
+[run]
+task='estimator'
+mode='frozen'
+dump_dir='iv-dump'
+[estimator]
+horizons_seconds=[60]
+sample_seconds=10
+forecast_seconds=20
+[strategies.iv.variants.first]
+slot_id=1
+[strategies.iv.variants.second]
+slot_id=2
+estimator.forecast_seconds=30
+)toml";
+    const auto both = te::LoadPopulationConfig(WriteTemp(multi));
+    CHECK(both.multi && both.slots.size() == 2);
+    CHECK(both.slots[0].run_task == "estimator" && both.slots[1].estimator.enabled);
+    CHECK(both.slots[0].estimator.forecast_seconds == 20 && both.slots[1].estimator.forecast_seconds == 30);
+    std::ostringstream replay;
+    te::WritePopulationConfig(replay, both);
+    const auto again = te::LoadPopulationConfig(WriteTemp(replay.str()));
+    CHECK(again.slots[1].estimator.forecast_seconds == 30 && again.slots[1].run_task == "estimator");
+    ::unlink(path.c_str());
+}
+
 void TestMissingFile() {
     bool threw = false;
     try {
@@ -702,6 +794,7 @@ void TestMissingFile() {
 
 int main() {
     TestReadsBothKeys();
+    TestEstimatorConfig();
     TestConfigRoundTrip();
     TestKalmanObservationVarianceFloor();
     TestSmileReductionPolicy();

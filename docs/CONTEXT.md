@@ -59,6 +59,13 @@ CONFIG=options/engine-multi.example.toml ./build/listen
 
 В общих часах ошибка у одного слота при `End` даёт ненулевой код процесса. Каждый слот финализирует свои файлы. Индекс отличает штатно завершившиеся слоты (`ok`), локальную ошибку (`error`) и прерванную сессию (`incomplete`). [Сравнение с одиночными прогонами на XEUR](validation/multi-strategy-xeur.md)
 
+## Эксперименты с прогнозом IV
+
+`run.task = "estimator"` включает проверку моделей IV по всем доступным опционам
+без торговых решений. В обычном режиме журнал подключается через
+`estimator.enabled = true`. Форматы логов, причинная проверка и отчёт по каждому
+контракту описаны в [ESTIMATOR_EVALUATION.md](ESTIMATOR_EVALUATION.md).
+
 ## Что делает listen
 
 `RunFeed` (`src/app/run.cc`):

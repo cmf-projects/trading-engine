@@ -1,0 +1,41 @@
+# First start population_venue from backtest-engine, then:
+# CONFIG=options/estimator.example.toml ./build/listen
+# Paths below are resolved relative to the venue working directory.
+uds_path = "/tmp/cmf-population.sock"
+population_id = "iv-estimator-comparison"
+fut_dataset = "data-xeur/june/fut/20260309"
+opt_dataset = "data-xeur/june/opt/20260309"
+class_code = "XEUR"
+sec_code = "FCEU"
+tick_size = "0.0001"
+step_ns = 1000000000
+
+[run]
+task = "estimator" # No strategy decisions, orders, smile fits or hedge simulations.
+mode = "frozen"   # Does not fit strategy coefficients; estimator parameters below are fixed.
+dump_dir = "dump"
+workers = 1
+
+[estimator]
+enabled = true    # Also enables journals with run.task = "strategy".
+sample_seconds = 60
+forecast_seconds = 60 # A positive multiple of sample_seconds.
+max_quote_age_seconds = 120
+horizons_seconds = [300, 900, 1800] # Calendar seconds, same contract at target time.
+
+[[estimator.models]]
+id = "persistence"
+kind = "persistence"
+min_observations = 1
+
+[[estimator.models]]
+id = "ewma_30m"
+kind = "ewma"
+half_life_seconds = 1800
+min_observations = 15
+
+[[estimator.models]]
+id = "rolling_60m"
+kind = "rolling"
+window_seconds = 3600
+min_observations = 15

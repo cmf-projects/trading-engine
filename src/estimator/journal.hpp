@@ -1,0 +1,58 @@
+#pragma once
+
+#include "estimator/settings.hpp"
+
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+
+namespace te {
+
+struct EstimatorInstrument {
+    std::string option_id;
+    std::string symbol;
+    std::string underlying_id;
+    int expiry = 0;
+    double strike = 0;
+    char right = 'C';
+    std::uint64_t expiry_ns = 0;
+};
+
+struct EstimatorObservation {
+    EstimatorInstrument instrument;
+    std::optional<double> option_bid, option_ask, forward_mid, time_to_expiry;
+    std::optional<double> iv_bid, iv_mid, iv_ask;
+    // Oldest timestamp among both quote sides; never after the observation clock.
+    std::optional<std::uint64_t> option_quote_ns, underlying_quote_ns;
+    // Exclusive end of the common open session. Zero means no bound supplied.
+    std::uint64_t valid_until_ns = 0;
+    std::string status = "ok";
+};
+
+// Buffered journals of online IV forecasts. One OnSample call is the complete
+// instrument snapshot at its timestamp. Target matches never use a later sample.
+// The journal owns only bounded per-model state and outstanding horizons; historic
+// rows are written once. Call Finish even on feed errors to classify pending rows.
+class EstimatorJournal {
+public:
+    EstimatorJournal();
+    ~EstimatorJournal();
+    EstimatorJournal(const EstimatorJournal&) = delete;
+    EstimatorJournal& operator=(const EstimatorJournal&) = delete;
+
+    // Refuses existing journal files. The caller owns the session directory lock.
+    [[nodiscard]] std::expected<void, std::string> Begin(const std::string& directory,
+        const EstimatorSettings& settings, const std::string& provenance = {});
+    [[nodiscard]] std::expected<void, std::string> OnSample(std::uint64_t now_ns,
+        std::span<const EstimatorObservation> observations);
+    [[nodiscard]] std::expected<void, std::string> Finish(std::uint64_t now_ns);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace te

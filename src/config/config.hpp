@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config/smile_settings.hpp"
+#include "estimator/settings.hpp"
 #include "config/market_time.hpp"
 #include <cstdint>
 #include <iosfwd>
@@ -104,6 +105,9 @@ struct OptionEntrySettings {
 };
 
 struct Config : OptionEntrySettings {
+    // The task selects computation; strategy_mode selects the learning policy.
+    std::string run_task = "strategy";
+    EstimatorSettings estimator;
     std::uint32_t slot_id = 1;
     std::string strategy_name;
     std::string variant_name;

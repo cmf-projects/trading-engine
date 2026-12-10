@@ -22,7 +22,7 @@ namespace {
 namespace fs = std::filesystem;
 using Keys = std::set<std::string_view>;
 constexpr std::string_view slot_fields[] = {"md_lag_ns", "delta_ns", "impact_lambda",
-                                             "strategy", "hedge_cost", "smile"};
+                                             "strategy", "hedge_cost", "smile", "estimator"};
 
 const toml::table& Table(const toml::table& parent, std::string_view key, std::string_view path) {
     const auto* result = parent[key].as_table();
@@ -76,7 +76,8 @@ void ValidatePopulation(const toml::table& population) {
 
 void ValidateSettings(const toml::table& table, const std::string& path, const std::string& section = {}) {
     static const std::map<std::string, Keys> sections = {
-        {"", {"strategy", "hedge_cost", "smile", "md_lag_ns", "delta_ns", "impact_lambda"}},
+        {"", {"strategy", "hedge_cost", "smile", "estimator", "md_lag_ns", "delta_ns", "impact_lambda"}},
+        {"estimator", {"enabled", "sample_seconds", "forecast_seconds", "max_quote_age_seconds", "horizons_seconds", "models"}},
         {"strategy", {"entry_mode", "entry_allocation", "staged_entry", "exit_mode", "holding_seconds",
             "portfolio_management", "portfolio_rolling_exit", "portfolio_adaptive_exit", "portfolio_adaptive_entry",
             "portfolio_allow_replacement", "portfolio_liquidate_from_ns",
@@ -135,7 +136,7 @@ void PositiveDecimal(const std::string& text, const std::string& field) {
 }
 
 Config Expand(const toml::table& shared, const toml::table& parent, toml::table variant,
-              const std::string& mode, const std::string& dump_dir, const std::string& strategy_name,
+              const std::string& mode, const std::string& task, const std::string& dump_dir, const std::string& strategy_name,
               const std::string& variant_name, std::uint32_t id) {
     const auto path = "strategies." + strategy_name + ".variants." + variant_name;
     variant.erase("slot_id");
@@ -143,6 +144,7 @@ Config Expand(const toml::table& shared, const toml::table& parent, toml::table 
     toml::table effective = shared;
     Merge(effective, parent);
     Merge(effective, variant);
+    effective.insert_or_assign("run", toml::table{{"task", task}});
     auto& strategy = Subtable(effective, "strategy");
     strategy.insert("mode", mode);
     Subtable(strategy, "dump").insert("dir", dump_dir);
@@ -174,7 +176,7 @@ Config Expand(const toml::table& shared, const toml::table& parent, toml::table 
 }
 
 std::vector<fs::path> OwnedDumpPaths(const std::vector<Config>& slots) {
-    const auto root = fs::absolute(fs::path(slots.front().dump_dir) / slots.front().population_id);
+    const auto root = fs::absolute(fs::path(slots.front().dump_dir.empty() ? "dump" : slots.front().dump_dir) / slots.front().population_id);
     std::vector<fs::path> paths{root, root / dump_files::config, root / dump_files::index};
     for (const auto& slot : slots) {
         const auto dir = root / std::to_string(slot.slot_id);
@@ -231,7 +233,7 @@ toml::table EffectivePopulationTable(const PopulationConfig& population) {
     const auto& first = population.slots.front();
     auto shared = detail::ConfigTable(first);
     for (const auto key : slot_fields) shared.erase(key);
-    for (const auto key : {"slot_id", "strategy_name", "variant_name"}) shared.erase(key);
+    for (const auto key : {"slot_id", "strategy_name", "variant_name", "run"}) shared.erase(key);
     toml::table strategies;
     for (const auto& slot : population.slots) {
         auto effective = detail::ConfigTable(slot, true);
@@ -246,7 +248,7 @@ toml::table EffectivePopulationTable(const PopulationConfig& population) {
         Subtable(Subtable(strategies, slot.strategy_name), "variants").insert(slot.variant_name, std::move(variant));
     }
     return toml::table{{"population", std::move(shared)},
-                       {"run", toml::table{{"mode", first.strategy_mode}, {"dump_dir", first.dump_dir}}},
+                       {"run", toml::table{{"task", first.run_task}, {"mode", first.strategy_mode}, {"dump_dir", first.dump_dir.empty() ? "dump" : first.dump_dir}}},
                        {"strategies", std::move(strategies)}};
 }
 
@@ -254,16 +256,24 @@ toml::table EffectivePopulationTable(const PopulationConfig& population) {
 
 PopulationConfig LoadPopulationConfig(const std::string& path) {
     auto root = detail::ReadToml(path);
-    if (!root.contains("population") && !root.contains("strategies") && !root.contains("run")) {
-        return {{detail::ParseConfig(root)}, false};
+    if (!root.contains("population") && !root.contains("strategies")) {
+        PopulationConfig result{{detail::ParseConfig(root)}, false};
+        if (const auto* run = root["run"].as_table())
+            result.workers = (*run)["workers"].value_or(std::uint32_t{0});
+        return result;
     }
-    CheckKeys(root, {"population", "run", "strategies"}, "");
+    CheckKeys(root, {"population", "run", "strategies", "estimator"}, "");
     const auto& shared = Table(root, "population", "population");
     ValidatePopulation(shared);
     String(shared, "fut_dataset", "population");
     String(shared, "opt_dataset", "population");
     const auto& run = Table(root, "run", "run");
-    CheckKeys(run, {"mode", "dump_dir", "workers"}, "run.");
+    CheckKeys(run, {"task", "mode", "dump_dir", "workers"}, "run.");
+    const auto task = run.contains("task") ? String(run, "task", "run") : "strategy";
+    if (task != "strategy" && task != "estimator")
+        throw std::runtime_error("run.task must be strategy or estimator");
+    auto shared_settings = shared;
+    if (root.contains("estimator")) shared_settings.insert("estimator", Table(root, "estimator", "estimator"));
     PopulationConfig result{{}, true};
     if (const auto workers = run["workers"]; workers) {
         const auto count = workers.value<std::uint32_t>();
@@ -307,7 +317,7 @@ PopulationConfig LoadPopulationConfig(const std::string& path) {
                 context += " (slot_id=" + std::to_string(id) + ")";
                 if (!ids.insert(id).second) throw std::runtime_error("duplicate slot_id");
                 ValidateSettings(parent, group_path);
-                result.slots.push_back(Expand(shared, parent, table, mode, dump_dir, name, variant, id));
+                result.slots.push_back(Expand(shared_settings, parent, table, mode, task, dump_dir, name, variant, id));
             } catch (const std::exception& ex) {
                 throw std::runtime_error(context + ": " + ex.what());
             }
@@ -323,7 +333,9 @@ void WritePopulationConfig(std::ostream& out, const PopulationConfig& population
     if (population.slots.empty()) throw std::runtime_error("cannot write empty population");
     const auto& first = population.slots.front();
     if (!population.multi) {
-        WriteConfig(out, first);
+        auto single = detail::ConfigTable(first);
+        if (population.workers) single["run"].as_table()->insert_or_assign("workers", population.workers);
+        out << single << '\n';
         return;
     }
     auto output = EffectivePopulationTable(population);

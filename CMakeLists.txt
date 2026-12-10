@@ -60,6 +60,15 @@ target_include_directories(te_control PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_control PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_control PUBLIC cmf_wire Threads::Threads)
 
+add_library(te_estimator_settings src/estimator/settings.cc)
+target_include_directories(te_estimator_settings PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(te_estimator_settings PRIVATE -Wall -Wextra -Wpedantic)
+
+add_library(te_estimator src/estimator/journal.cc src/estimator/model.cc)
+target_include_directories(te_estimator PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(te_estimator PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(te_estimator PUBLIC te_estimator_settings)
+
 add_library(te_config
   src/config/market_time.cc
   src/config/smile_settings.cc
@@ -67,7 +76,7 @@ add_library(te_config
   src/config/population.cc)
 target_include_directories(te_config PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_config PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(te_config PUBLIC tomlplusplus::tomlplusplus)
+target_link_libraries(te_config PUBLIC tomlplusplus::tomlplusplus te_estimator_settings)
 
 add_library(te_book
   src/book/book.cc
@@ -141,11 +150,34 @@ target_link_libraries(te_consumer PUBLIC te_strategy te_book)
 # Feed session: validate/open population, drive ticks, place IOCs.
 add_library(te_app
   src/app/open.cc
+  src/app/estimator_feed.cc
   src/app/run.cc
   src/app/session_dump.cc)
 target_include_directories(te_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_app PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(te_app PUBLIC te_consumer te_control te_config te_log)
+target_link_libraries(te_app PUBLIC te_consumer te_control te_config te_log te_estimator)
+
+# Record the actual source content as well as the revision (including uncommitted work).
+execute_process(COMMAND git describe --always --dirty
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  OUTPUT_VARIABLE TE_GIT_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT TE_GIT_REVISION)
+  set(TE_GIT_REVISION "unknown")
+endif()
+file(GLOB_RECURSE TE_PROVENANCE_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc" "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp")
+list(APPEND TE_PROVENANCE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
+list(SORT TE_PROVENANCE_SOURCES)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${TE_PROVENANCE_SOURCES})
+set(TE_SOURCE_DIGESTS "")
+foreach(source IN LISTS TE_PROVENANCE_SOURCES)
+  file(SHA256 "${source}" digest)
+  file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${source}")
+  string(APPEND TE_SOURCE_DIGESTS "${relative}:${digest}\n")
+endforeach()
+string(SHA256 TE_SOURCE_HASH "${TE_SOURCE_DIGESTS}")
+target_compile_definitions(te_app PRIVATE
+  TE_SOURCE_REVISION="${TE_GIT_REVISION}/sha256:${TE_SOURCE_HASH}")
 
 add_executable(listen cmd/listen/main.cc)
 target_link_libraries(listen PRIVATE te_app)
@@ -169,6 +201,9 @@ function(te_bench target)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -O3 -DNDEBUG)
 endfunction()
 
+te_test(estimator_journal te_estimator)
+te_test(estimator_feed te_app)
+set_tests_properties(estimator_feed PROPERTIES TIMEOUT 20)
 te_test(control te_control)
 te_test(feed_exit te_app)
 te_test(multi_feed te_app)
@@ -210,6 +245,8 @@ te_bench(hedge_cost_bench te_strategy)
 te_bench(hedge_forecast_bench te_strategy)
 find_package(Python3 3.11 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  add_test(NAME estimator_report
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/estimator_report_test.py)
   add_test(NAME compare_hedge_replay
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_hedge_replay_test.py
             $<TARGET_FILE:hedge_forecast_bench> $<TARGET_FILE:feed_exit_test>)

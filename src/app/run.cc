@@ -2,6 +2,7 @@
 #include "strategy/gamma_scalping/option_spread.hpp"
 
 #include "app/open.hpp"
+#include "app/estimator_feed.hpp"
 #include "app/session_dump.hpp"
 #include "consumer/orders.hpp"
 #include "log/hot_log.hpp"
@@ -437,9 +438,12 @@ void CollectOrders(VolMisprice& strategy, const SlotBooks& slot, OrderState& ord
 }
 
 struct SlotRuntime {
-    explicit SlotRuntime(const Config& cfg) : tick_size(std::stod(cfg.tick_size)), dump(cfg, tick_size) {}
+    explicit SlotRuntime(const Config& cfg)
+        : tick_size(std::stod(cfg.tick_size)), dump(cfg, tick_size), estimator_only(cfg.run_task == "estimator") {}
     double tick_size;
     SessionDump dump;
+    EstimatorFeed estimator;
+    bool estimator_only = false;
     VolMisprice strategy;
     OrderState orders;
     InstrumentState instruments;
@@ -457,6 +461,8 @@ using Slots = std::map<std::uint32_t, SlotRuntime>;
 
 Status Decide(SlotRuntime& state, std::uint64_t now, int day, const WorkerTeam* forecast_workers) {
     auto& slot = *state.books;
+    if (auto status = state.estimator.OnTick(slot, now); !status) return status;
+    if (state.estimator_only) return {};
     auto& strategy = state.strategy;
     auto& orders = state.orders;
     const bool pnl_exit = strategy.entry.exit_mode == ExitMode::HoldVsClose;
@@ -650,6 +656,7 @@ Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& re
 }
 
 Status CheckEnd(const SlotRuntime& state, std::uint64_t now) {
+    if (state.estimator_only) return {};
     const auto& strategy = state.strategy;
     const auto& orders = state.orders;
     const auto pending = SummarizePendingOrders(orders.filled, orders.live);
@@ -821,8 +828,8 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         state.dump_open = status.has_value();
         if (status) {
             status = Attempt([&]() -> Status {
-                ConfigureStrategy(state.strategy, cfg);
-                return {};
+                if (!state.estimator_only) ConfigureStrategy(state.strategy, cfg);
+                return state.estimator.Begin(cfg);
             });
             state.configured = status.has_value();
         }
@@ -862,10 +869,13 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
             row.error = "at " + std::to_string(now) + ": " + session.error();
         }
         if (state.dump_open) {
-            auto output = Attempt([&] { return state.dump.Finish(state.configured ? &state.strategy : nullptr); });
+            auto journal = Attempt([&] { return state.estimator.Finish(now); });
+            if (!journal) AppendError(state.error, journal.error());
+            auto output = Attempt([&] { return state.dump.Finish(
+                state.configured && !state.estimator_only ? &state.strategy : nullptr); });
             if (!output) AppendError(state.error, output.error());
             row.metrics = state.dump.Metrics(id);
-            if (session && state.error.empty()) {
+            if (session && state.error.empty() && !state.estimator_only) {
                 auto save = Attempt([&]() -> Status {
                     state.strategy.dynamics.Save();
                     return {};
