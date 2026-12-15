@@ -1,0 +1,121 @@
+# Start population_venue in backtest-engine first, then:
+# CONFIG=options/estimator-rv.example.toml ./build/listen
+uds_path = "/tmp/cmf-population.sock"
+population_id = "rv-estimator-comparison"
+fut_dataset = "data-xeur/june/fut/20260309"
+opt_dataset = "data-xeur/june/opt/20260309"
+class_code = "XEUR"
+sec_code = "FCEU"
+tick_size = "0.0001"
+step_ns = 1000000000
+
+[run]
+task = "estimator"
+mode = "frozen"
+dump_dir = "dump"
+workers = 1
+
+[market_time]
+closed_dates = [20260403, 20260406] # Closures configured for the June XEUR history.
+
+[estimator]
+target = "rv"
+sample_seconds = 60
+forecast_seconds = 60
+max_quote_age_seconds = 120
+horizons_seconds = [300, 900, 1800]
+
+[[estimator.models]]
+id = "rolling_60m"
+kind = "rolling"
+window_seconds = 3600
+min_observations = 15
+
+[[estimator.models]]
+id = "ewma_30m"
+kind = "ewma"
+half_life_seconds = 1800
+min_observations = 15
+
+[[estimator.models]]
+id = "garch11"
+kind = "garch11"
+# Illustrative coefficients on raw squared one-minute log returns.
+garch_omega = 1.0e-9
+garch_alpha = 0.10
+garch_beta = 0.85
+min_observations = 15
+
+[[estimator.models]]
+id = "strategy_fast_slow"
+kind = "fast_slow"
+window_seconds = 3600
+half_life_seconds = 86400
+reversion_half_life_seconds = 14400
+min_observations = 60
+
+[[estimator.models]]
+id = "garch12"
+kind = "garch"
+garch_omega = 1.0e-9
+garch_alpha_lags = [0.10]
+garch_beta_lags = [0.65, 0.20]
+min_observations = 15
+
+[[estimator.models]]
+id = "garch21"
+kind = "garch"
+garch_omega = 1.0e-9
+garch_alpha_lags = [0.08, 0.02]
+garch_beta_lags = [0.85]
+min_observations = 15
+
+[[estimator.models]]
+id = "garch22"
+kind = "garch"
+garch_omega = 1.0e-9
+garch_alpha_lags = [0.08, 0.02]
+garch_beta_lags = [0.65, 0.20]
+min_observations = 15
+
+[[estimator.models]]
+id = "egarch11"
+kind = "egarch11"
+egarch_omega = -1.77
+egarch_alpha = 0.12
+egarch_gamma = -0.04
+egarch_beta = 0.90
+min_observations = 15
+
+[[estimator.models]]
+id = "har_intraday"
+kind = "har"
+har_windows_seconds = [300, 900, 3600]
+# Placeholder coefficients for the one-day smoke run, replaced by fit_rv for evaluation.
+har_coefficients = { 300 = [0.0, 0.5, 0.3, 0.2], 900 = [0.0, 0.3, 0.4, 0.3], 1800 = [0.0, 0.2, 0.3, 0.5] }
+
+[[estimator.models]]
+id = "heston_linear"
+kind = "heston"
+# Per one-minute step, rho = 0. Replace illustrative parameters using fit_rv.
+heston_theta = 2.0e-8
+heston_kappa = 0.05
+heston_relative_variance = 0.5
+min_observations = 15
+
+[[estimator.models]]
+id = "hull_white_linear"
+kind = "hull_white"
+# Per one-minute step, variance drift = rho = 0. Replace using fit_rv.
+hull_white_initial_variance = 2.0e-8
+hull_white_xi = 0.10
+min_observations = 15
+
+[[estimator.models]]
+id = "scott_linear"
+kind = "scott"
+# expOU, rho = 0. Stationary mean of V and variance of log(V). Replace using fit_rv.
+scott_theta = 2.0e-8
+scott_kappa = 0.05
+scott_log_variance_var = 0.5
+min_observations = 15

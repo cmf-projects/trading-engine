@@ -273,9 +273,8 @@ void VolMisprice::AdaptiveExitVariance::Observe(RvObservation observation, std::
 
 double VolMisprice::AdaptiveExitVariance::ForecastVarianceRate(double horizon_trading_seconds) const {
     const double fast_variance = std::max(0.0, squared_return_sum) / trading_seconds;
-    const double decay = std::log(2.0) * horizon_trading_seconds / kAdaptiveForwardHalfLife;
-    const double fast_weight = -std::expm1(-decay) / decay;
-    return std::lerp(slow_variance_per_second, fast_variance, fast_weight);
+    return AverageMeanRevertingVariance(fast_variance, slow_variance_per_second, horizon_trading_seconds,
+                                        kAdaptiveForwardHalfLife);
 }
 
 std::optional<double> VolMisprice::AdaptiveExitVariance::ForecastRv(
@@ -983,6 +982,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
     };
     SviNodes svi_nodes;
+    const auto minute = market.time_ns / (60 * kNanosecondsPerSecond);
+    const bool sample_iv = entry.adaptive_iv_forecast && portfolio_iv_review_minute_ != minute &&
+                           clock.CanTrade(node->expiry, true, market.time_ns);
+    if (sample_iv) portfolio_iv_review_minute_ = minute;
     auto* slice = use_svi ? &svi_expiries[node->expiry] : nullptr;
     const auto consider = [&](OptionRight side, const Book* book, double tick,
                               double strike_k, int date) -> std::optional<VolFilter> {
@@ -1004,6 +1007,9 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             return std::nullopt;
         }
         observed_iv_[book] = slot->level;
+        if (sample_iv && date == node->expiry && slot->bid_time && slot->ask_time && Pos(slot->level)) {
+            ObservePortfolioIv(book->component_id, slot->level, std::max(*slot->bid_time, *slot->ask_time));
+        }
         if (current) {
             if (slice) {
                 filter = *slot;

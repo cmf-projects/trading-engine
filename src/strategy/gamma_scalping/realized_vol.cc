@@ -262,6 +262,12 @@ double EwmaStep(double previous_variance, double log_return, double lambda) {
     return lambda * previous_variance + (1.0 - lambda) * log_return * log_return;
 }
 
+double AverageMeanRevertingVariance(double fast, double slow, double horizon_seconds, double half_life_seconds) {
+    const double decay = std::log(2.0) * horizon_seconds / half_life_seconds;
+    const double fast_weight = decay == 0 ? 1 : -std::expm1(-decay) / decay;
+    return std::lerp(slow, fast, fast_weight);
+}
+
 void EwmaVolatility::Configure(double half_life_seconds, double interval_seconds, int min_observations, GapPolicy gaps) {
     half_life_ = half_life_seconds;
     interval_ = interval_seconds;

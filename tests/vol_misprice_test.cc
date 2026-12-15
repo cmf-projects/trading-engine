@@ -3217,10 +3217,19 @@ void TestPortfolioAdaptiveExit() {
         with_commission.entry.option_entry_commission = accepted->adaptive_entry_gain;
         auto original_entry = with_commission;
         original_entry.entry.portfolio_adaptive_entry = false;
+        auto iv_entry = original_entry;
+        auto delta_entry = original_entry;
         CHECK(original_entry.OnTick(refresh(now + 1), {}).option_orders.size() == 1);
         CHECK(with_commission.OnTick(refresh(now + 1), {}).option_orders.empty());
         CHECK(with_commission.adaptive_entry_stats.checked == 1 && with_commission.adaptive_entry_stats.rejected == 1);
         CHECK(with_commission.portfolio_status == "below_adaptive_entry_gain");
+
+        iv_entry.entry.adaptive_iv_forecast = true;
+        delta_entry.entry.adaptive_delta_risk_sigma = 1;
+        CHECK(iv_entry.OnTick(refresh(now + 1), {}).option_orders.empty());
+        CHECK(delta_entry.OnTick(refresh(now + 1), {}).option_orders.empty());
+        CHECK(iv_entry.adaptive_entry_stats.checked == 1 && iv_entry.adaptive_entry_stats.rejected == 1);
+        CHECK(delta_entry.adaptive_entry_stats.checked == 1 && delta_entry.adaptive_entry_stats.rejected == 1);
     }
 
     auto fixed = strategy;
@@ -3356,6 +3365,71 @@ void TestAdaptivePortfolioOptionSession() {
     CHECK(gated.OnTick(refresh(after_option_close), {}).option_orders.empty());
 }
 
+void TestAdaptivePortfolioIvAndDeltaRisk() {
+    auto strategy = MakeStrategy();
+    strategy.expiry_date = 20260619;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.entry_allocation = te::EntryAllocation::Portfolio;
+    strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+    strategy.entry.portfolio_adaptive_exit = true;
+    strategy.entry.adaptive_exit_min_gain = .01;
+    strategy.entry.adaptive_exit_error_multiplier = 0;
+    strategy.entry.adaptive_iv_forecast = true;
+    strategy.entry.holding_seconds = 3600;
+
+    const auto second = te::kNanosecondsPerSecond;
+    const auto minute = 60 * second;
+    const auto start = strategy.clock.Expiry(20260615) + 12 * 3600 * second;
+    auto future = MakeBook(100, 100);
+    auto option = MakeBook(Premium(.3), Premium(.3));
+    option.component_id = "A";
+    const te::Leg legs[] = {
+        {&future, kTick, te::LegKind::Future, strategy.expiry_date, 0},
+        {&option, kTick, te::LegKind::Call, strategy.expiry_date, 100},
+    };
+    const auto chain = te::BuildChain(legs, true);
+    const auto refresh = [&](auto time) {
+        future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = time;
+        return te::Market{chain, time};
+    };
+    for (int i = 0; i <= 120; ++i) {
+        future.bids.front().price = future.asks.front().price = Grid(i % 2 == 0 ? 100 : 100.3);
+        (void)strategy.OnTick(refresh(start + i * minute), {});
+    }
+    const auto now = start + 121 * minute;
+    const te::Position held{.option = 1, .first_long_fill_ns = now - minute, .option_legs = {{"A", 1}}};
+
+    auto falling_iv = strategy;
+    auto rising_iv = strategy;
+    auto delta_only = strategy;
+    delta_only.entry.adaptive_iv_forecast = false;
+    delta_only.entry.adaptive_delta_risk_sigma = 1;
+    auto combined = strategy;
+    combined.entry.adaptive_delta_risk_sigma = 1;
+
+    option.bids.front().price = option.asks.front().price = Grid(Premium(.15));
+    (void)falling_iv.OnTick(refresh(now), held);
+    (void)combined.OnTick(refresh(now), held);
+    (void)delta_only.OnTick(refresh(now), held);
+    option.bids.front().price = option.asks.front().price = Grid(Premium(.45));
+    (void)rising_iv.OnTick(refresh(now), held);
+
+    CHECK(falling_iv.exit_decision && falling_iv.exit_decision->pnl && falling_iv.exit_decision->pnl->iv_pnl > 0);
+    CHECK(rising_iv.exit_decision && rising_iv.exit_decision->pnl && rising_iv.exit_decision->pnl->iv_pnl < 0);
+    CHECK(delta_only.exit_decision && delta_only.exit_decision->pnl &&
+          delta_only.exit_decision->pnl->iv_pnl == 0 && delta_only.exit_decision->delta_risk_cost > 0);
+    CHECK(combined.exit_decision && combined.exit_decision->pnl && combined.exit_decision->forecast_rv);
+    if (combined.exit_decision && combined.exit_decision->pnl && combined.exit_decision->forecast_rv) {
+        const auto& score = *combined.exit_decision;
+        const double years = combined.clock.TradingSeconds(now, score.remaining_seconds) /
+                             combined.clock.AnnualTradingSeconds();
+        CHECK(score.pnl->iv_pnl > 0 && std::abs(score.post_hedge_delta) > 0);
+        CHECK(Near(score.delta_risk_cost,
+                   std::abs(score.post_hedge_delta) * 100 * *score.forecast_rv * std::sqrt(years), 1e-9));
+        CHECK(Near(score.ConservativeGain(), score.pnl->advantage() - score.delta_risk_cost, 1e-9));
+    }
+}
+
 void TestPortfolioExitOnInvalidSmile() {
     auto strategy = MakeStrategy();
     strategy.strike = 0;
@@ -3475,6 +3549,7 @@ int main() {
     TestPortfolioRollingExit();
     TestPortfolioAdaptiveExit();
     TestAdaptivePortfolioOptionSession();
+    TestAdaptivePortfolioIvAndDeltaRisk();
     TestPortfolioExitOnInvalidSmile();
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();

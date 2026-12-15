@@ -64,7 +64,11 @@ add_library(te_estimator_settings src/estimator/settings.cc)
 target_include_directories(te_estimator_settings PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_estimator_settings PRIVATE -Wall -Wextra -Wpedantic)
 
-add_library(te_estimator src/estimator/journal.cc src/estimator/model.cc)
+add_library(te_estimator
+  src/estimator/journal.cc
+  src/estimator/model.cc
+  src/estimator/rv_journal.cc
+  src/estimator/rv_model.cc)
 target_include_directories(te_estimator PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_estimator PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_estimator PUBLIC te_estimator_settings)
@@ -127,6 +131,7 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JSON_C REQUIRED IMPORTED_TARGET json-c)
 target_link_libraries(te_strategy PRIVATE PkgConfig::JSON_C PUBLIC te_workers te_config te_book Eigen3::Eigen tomlplusplus::tomlplusplus)
+target_link_libraries(te_estimator PRIVATE te_strategy)
 
 add_library(te_portfolio
   src/strategy/gamma_scalping/portfolio.cc
@@ -166,7 +171,9 @@ if(NOT TE_GIT_REVISION)
 endif()
 file(GLOB_RECURSE TE_PROVENANCE_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc" "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp")
-list(APPEND TE_PROVENANCE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
+list(APPEND TE_PROVENANCE_SOURCES
+  "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmd/fit_rv/main.cc")
 list(SORT TE_PROVENANCE_SOURCES)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${TE_PROVENANCE_SOURCES})
 set(TE_SOURCE_DIGESTS "")
@@ -182,6 +189,10 @@ target_compile_definitions(te_app PRIVATE
 add_executable(listen cmd/listen/main.cc)
 target_link_libraries(listen PRIVATE te_app)
 target_compile_options(listen PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(fit_rv cmd/fit_rv/main.cc)
+target_link_libraries(fit_rv PRIVATE te_estimator te_config)
+target_compile_options(fit_rv PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_testing()
 
@@ -247,6 +258,10 @@ find_package(Python3 3.11 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME estimator_report
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/estimator_report_test.py)
+  add_test(NAME rv_fit
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/rv_fit_test.py $<TARGET_FILE:fit_rv>)
+  add_test(NAME rv_report
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/rv_report_test.py)
   add_test(NAME compare_hedge_replay
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_hedge_replay_test.py
             $<TARGET_FILE:hedge_forecast_bench> $<TARGET_FILE:feed_exit_test>)

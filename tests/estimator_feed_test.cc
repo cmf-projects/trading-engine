@@ -105,6 +105,48 @@ void Replay(const std::filesystem::path& root) {
     }
 }
 
+void RvGridUsesOnlyVisibleQuotes(const std::filesystem::path& root) {
+    auto cfg = Config(root, "rv-feed");
+    cfg.estimator.target = "rv";
+    cfg.estimator.models = {{.id = "rolling", .kind = "rolling", .min_observations = 1}};
+    cfg.estimator.max_quote_age_seconds = 60;
+    te::MarketTime clock;
+    clock.Configure(cfg.market_time);
+    const auto start = clock.Expiry(20260615) - 3600 * kSecond;
+    const auto result = te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
+        [&](SpscBus& bus, const auto& receive, const auto&) {
+            Require(receive() == BusMsgType::Open, "RV Open");
+            Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(MakeBusOpenOk(cfg.population_id, 1))), "RV OpenAck");
+            for (const auto& [seconds, price] : {std::pair{0, 100}, {90, 110}, {120, 121}, {180, 121}}) {
+                BusTick tick{};
+                tick.pop_ts_ns = start + seconds * kSecond;
+                BusSlotTick slot{};
+                slot.slot_id = 1;
+                const BusPrice mid{price, 0};
+                slot.books = {
+                    {kFuture, BusBookPatchKind::Keyframe, {{mid, 5}}, {{mid, 5}}},
+                    {kCall, BusBookPatchKind::Keyframe, {{{1, 0}, 5}}, {{{1, 0}, 5}}},
+                };
+                slot.n_books = static_cast<std::uint32_t>(slot.books.size());
+                tick.slots.push_back(std::move(slot));
+                Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "RV Tick");
+                Require(receive() == BusMsgType::Advance, "RV run emitted orders or failed");
+            }
+            Require(bus.TrySend(BusMsgType::End, {}), "RV End");
+            Require(receive() == BusMsgType::Close, "RV Close");
+        });
+    Require(result.ok && result.orders == 0, "RV replay failed: " + result.error);
+    const auto directory = root / cfg.population_id / "1" / "estimator";
+    const auto observed = Read(directory / "observations.tsv");
+    const auto grid = std::to_string(start + 60 * kSecond);
+    Require(observed.find(grid + "\t" + kFuture + "\t100\t60000\t") != std::string::npos,
+            "first crossed grid point used a future quote or lost the visible book");
+    Require(observed.find(kCall) == std::string::npos, "RV journal observed option prices");
+    const auto scores = Read(directory / "scores.tsv");
+    Require(scores.find("\tscored\t") != std::string::npos &&
+            scores.find("\tunfinished_horizon\t") != std::string::npos, "RV score statuses");
+}
+
 void EmptyDumpDirectory(const std::filesystem::path& root) {
     auto cfg = Config(root, "iv-default-dump");
     cfg.dump_dir.clear();
@@ -158,6 +200,7 @@ int main() {
     try {
         std::filesystem::create_directories(root);
         Replay(root);
+        RvGridUsesOnlyVisibleQuotes(root);
         EmptyDumpDirectory(root);
         OutputFailure(root);
         std::filesystem::remove_all(root);

@@ -1,4 +1,5 @@
 #include "estimator/journal.hpp"
+#include "estimator/journal_io.hpp"
 #include "estimator/model.hpp"
 
 #include <algorithm>
@@ -11,7 +12,6 @@
 #include <locale>
 #include <map>
 #include <set>
-#include <sstream>
 #include <utility>
 
 namespace te {
@@ -20,31 +20,10 @@ namespace {
 constexpr std::uint64_t kSecond = 1'000'000'000;
 using Status = std::expected<void, std::string>;
 
-bool SafeText(const std::string& value) {
-    return value.find_first_of("\t\r\n") == std::string::npos && value.find('\0') == std::string::npos;
-}
-
-
-std::string Json(const std::string& value) {
-    std::ostringstream out;
-    out << '"';
-    for (const unsigned char c : value) {
-        if (c == '"' || c == '\\') out << '\\' << c;
-        else if (c < 0x20) out << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<unsigned>(c);
-        else out << c;
-    }
-    out << '"';
-    return out.str();
-}
-
-void Number(std::ostream& out, std::optional<double> value) {
-    if (value && std::isfinite(*value)) out << *value;
-}
-
-std::optional<double> Age(std::uint64_t now, std::optional<std::uint64_t> stamp) {
-    if (!stamp || *stamp > now) return {};
-    return static_cast<double>(now - *stamp) / 1'000'000.0;
-}
+using journal_io::Age;
+using journal_io::Json;
+using journal_io::Number;
+using journal_io::SafeText;
 
 bool Nonnegative(std::optional<double> value) {
     return value && std::isfinite(*value) && *value >= 0;
@@ -207,7 +186,7 @@ struct EstimatorJournal::Impl {
                     if (now > std::numeric_limits<std::uint64_t>::max() - delta)
                         return Fail("estimator forecast timestamp overflow");
                     const auto target = now + delta;
-                    auto prediction = model.Forecast();
+                    auto prediction = model.Forecast(horizon);
                     std::string status = prediction ? "ok" : "warmup";
                     if (origin.observation.status != "ok") status = "invalid_observation";
                     else if (state.instrument.expiry_ns && target >= state.instrument.expiry_ns) status = "expired_before_target";
@@ -237,6 +216,7 @@ EstimatorJournal::~EstimatorJournal() = default;
 Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSettings& settings, const std::string& provenance) {
     auto& out = *impl_;
     if (out.begun) return out.Fail("estimator journal already begun");
+    if (settings.target != "iv") return out.Fail("IV journal requires estimator target iv");
     if (auto status = ValidateEstimatorSettings(settings); !status) return status;
     out.directory = directory;
     out.settings = settings;
@@ -262,9 +242,13 @@ Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSett
         out.scores << "forecast_id\ttarget_observation_id\tactual_iv\terror_iv\tabs_error_iv"
                       "\tbaseline_predicted_iv\tbaseline_abs_error_iv\tscore_status\n";
         std::ofstream manifest(out.directory / "manifest.json");
+        const bool has_mean_reversion = std::ranges::any_of(settings.models, [](const auto& model) {
+            return model.kind == "mean_reversion";
+        });
         manifest << "{\n  \"schema_version\": 1,\n  \"target\": \"same_option_future_iv\",\n"
-                    "  \"forecast_shape\": \"flat_iv_level\",\n"
-                    "  \"iv_units\": \"fraction\",\n  \"timestamp_units\": \"unix_nanoseconds\",\n"
+                 << "  \"forecast_shape\": "
+                 << Json(has_mean_reversion ? "horizon_dependent_iv_level" : "flat_iv_level") << ",\n"
+                 << "  \"iv_units\": \"fraction\",\n  \"timestamp_units\": \"unix_nanoseconds\",\n"
                     "  \"horizon_clock\": \"calendar_seconds\",\n"
                     "  \"target_matching\": \"latest observation at or before target; sample and both quote ages bounded\",\n"
                     "  \"invalid_observation_policy\": \"reset model warmup; do not reuse previous valid quote\",\n"
@@ -281,7 +265,10 @@ Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSett
             manifest << "\n    {\"id\": " << Json(model.id) << ", \"kind\": " << Json(model.kind)
                      << ", \"model_revision\": 1, \"window_seconds\": " << model.window_seconds
                      << ", \"half_life_seconds\": " << model.half_life_seconds
-                     << ", \"min_observations\": " << model.min_observations << '}';
+                     << ", \"min_observations\": " << model.min_observations;
+            if (model.kind == "mean_reversion")
+                manifest << ", \"reversion_half_life_seconds\": " << model.reversion_half_life_seconds;
+            manifest << '}';
         }
         manifest << "\n  ],\n  \"provenance\": " << Json(provenance) << "\n}\n";
         manifest.close();

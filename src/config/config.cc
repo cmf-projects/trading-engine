@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <charconv>
+#include <type_traits>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -174,12 +176,44 @@ void EstimatorKeys(const toml::table& table, std::initializer_list<std::string_v
     }
 }
 
+template <typename T, typename Node>
+std::vector<T> EstimatorArray(const Node& node, std::string_view key) {
+    const auto failure = [&] { return std::runtime_error("estimator." + std::string(key) + " must be an array of valid numbers"); };
+    const auto* array = node.as_array();
+    if (!array) throw failure();
+    std::vector<T> result;
+    for (const auto& item : *array) {
+        const auto value = item.template value<T>();
+        if constexpr (std::is_integral_v<T>) {
+            if (!item.is_integer() || !value) throw failure();
+        } else {
+            if (!item.is_number() || !value || !std::isfinite(*value)) throw failure();
+        }
+        result.push_back(*value);
+    }
+    return result;
+}
+
+template <typename T>
+toml::array EstimatorArray(const std::vector<T>& values) {
+    toml::array array;
+    for (const auto value : values) array.push_back(value);
+    return array;
+}
+
 void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
     if (!root.contains("estimator")) return;
     const auto* table = root["estimator"].as_table();
     if (!table) throw std::runtime_error("estimator must be a table");
     EstimatorKeys(*table, {"enabled", "sample_seconds", "forecast_seconds", "max_quote_age_seconds",
-                           "horizons_seconds", "models"}, "estimator");
+                           "horizons_seconds", "models", "target"}, "estimator");
+    settings.target = OptionalString(*table, "target", settings.target);
+    if (settings.target == "rv") {
+        settings.models = {
+            {.id = "rolling_60m", .kind = "rolling", .min_observations = 15},
+            {.id = "ewma_30m", .kind = "ewma", .min_observations = 15},
+        };
+    }
     if (const auto enabled = (*table)["enabled"]; enabled) {
         if (!enabled.is_boolean()) throw std::runtime_error("estimator.enabled must be boolean");
         settings.enabled = enabled.as_boolean()->get();
@@ -196,17 +230,8 @@ void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
     settings.sample_seconds = integer(*table, "sample_seconds", settings.sample_seconds);
     settings.forecast_seconds = integer(*table, "forecast_seconds", settings.forecast_seconds);
     settings.max_quote_age_seconds = integer(*table, "max_quote_age_seconds", settings.max_quote_age_seconds);
-    if (table->contains("horizons_seconds")) {
-        const auto* horizons = (*table)["horizons_seconds"].as_array();
-        if (!horizons) throw std::runtime_error("estimator.horizons_seconds must be an array");
-        settings.horizons_seconds.clear();
-        for (const auto& item : *horizons) {
-            const auto value = item.value<int>();
-            if (!item.is_integer() || !value)
-                throw std::runtime_error("estimator.horizons_seconds entries must be integers within range");
-            settings.horizons_seconds.push_back(*value);
-        }
-    }
+    if (table->contains("horizons_seconds"))
+        settings.horizons_seconds = EstimatorArray<int>((*table)["horizons_seconds"], "horizons_seconds");
     if (table->contains("models")) {
         const auto* models = (*table)["models"].as_array();
         if (!models) throw std::runtime_error("estimator.models must be an array of tables");
@@ -214,29 +239,124 @@ void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
         for (const auto& item : *models) {
             const auto* model = item.as_table();
             if (!model) throw std::runtime_error("estimator.models entries must be tables");
-            EstimatorKeys(*model, {"id", "kind", "window_seconds", "half_life_seconds", "min_observations"}, "estimator.models");
+            EstimatorKeys(*model, {"id", "kind", "window_seconds", "half_life_seconds",
+                                   "min_observations", "reversion_half_life_seconds",
+                                   "garch_omega", "garch_alpha", "garch_beta", "garch_alpha_lags", "garch_beta_lags",
+                                   "egarch_omega", "egarch_alpha", "egarch_gamma", "egarch_beta",
+                                   "heston_theta", "heston_kappa", "heston_relative_variance",
+                                   "hull_white_initial_variance", "hull_white_xi",
+                                   "scott_theta", "scott_kappa", "scott_log_variance_var",
+                                   "har_windows_seconds", "har_coefficients", "training"}, "estimator.models");
+            const auto number = [&](const char* key, double fallback) {
+                if (!model->contains(key)) return fallback;
+                const auto node = (*model)[key];
+                const auto value = node.value<double>();
+                if (!node.is_number() || !value || !std::isfinite(*value))
+                    throw std::runtime_error(std::string("estimator.models.") + key + " must be a finite number");
+                return *value;
+            };
             EstimatorModelSettings value;
             value.id = RequiredString(*model, "id");
             value.kind = RequiredString(*model, "kind");
             value.window_seconds = integer(*model, "window_seconds", value.window_seconds);
             value.half_life_seconds = integer(*model, "half_life_seconds", value.half_life_seconds);
             value.min_observations = integer(*model, "min_observations", value.min_observations);
+            value.reversion_half_life_seconds = integer(
+                *model, "reversion_half_life_seconds", value.reversion_half_life_seconds);
+            value.garch_omega = number("garch_omega", value.garch_omega);
+            value.garch_alpha = number("garch_alpha", value.garch_alpha);
+            value.garch_beta = number("garch_beta", value.garch_beta);
+            if (model->contains("garch_alpha_lags"))
+                value.garch_alpha_lags = EstimatorArray<double>((*model)["garch_alpha_lags"], "models.garch_alpha_lags");
+            if (model->contains("garch_beta_lags"))
+                value.garch_beta_lags = EstimatorArray<double>((*model)["garch_beta_lags"], "models.garch_beta_lags");
+            value.egarch_omega = number("egarch_omega", value.egarch_omega);
+            value.egarch_alpha = number("egarch_alpha", value.egarch_alpha);
+            value.egarch_gamma = number("egarch_gamma", value.egarch_gamma);
+            value.egarch_beta = number("egarch_beta", value.egarch_beta);
+            value.heston_theta = number("heston_theta", value.heston_theta);
+            value.heston_kappa = number("heston_kappa", value.heston_kappa);
+            value.heston_relative_variance = number("heston_relative_variance", value.heston_relative_variance);
+            value.hull_white_initial_variance = number("hull_white_initial_variance", value.hull_white_initial_variance);
+            value.hull_white_xi = number("hull_white_xi", value.hull_white_xi);
+            value.scott_theta = number("scott_theta", value.scott_theta);
+            value.scott_kappa = number("scott_kappa", value.scott_kappa);
+            value.scott_log_variance_var = number("scott_log_variance_var", value.scott_log_variance_var);
+            if (model->contains("har_windows_seconds"))
+                value.har_windows_seconds = EstimatorArray<int>((*model)["har_windows_seconds"], "models.har_windows_seconds");
+            if (model->contains("har_coefficients")) {
+                const auto* coefficients = (*model)["har_coefficients"].as_table();
+                if (!coefficients) throw std::runtime_error("estimator.models.har_coefficients must be a table");
+                for (const auto& [key, weights] : *coefficients) {
+                    int horizon = 0;
+                    const auto name = key.str();
+                    const auto [end, code] = std::from_chars(name.data(), name.data() + name.size(), horizon);
+                    if (code != std::errc{} || end != name.data() + name.size() || std::to_string(horizon) != name)
+                        throw std::runtime_error("estimator.models.har_coefficients keys must be integer horizons in seconds");
+                    value.har_coefficients.emplace(horizon, EstimatorArray<double>(weights, "models.har_coefficients"));
+                }
+            }
+            if (model->contains("training")) {
+                const auto* period = (*model)["training"].as_table();
+                if (!period) throw std::runtime_error("estimator.models.training must be a table");
+                EstimatorKeys(*period, {"future_id", "sample_seconds", "from_ns", "until_ns"}, "estimator.models.training");
+                value.training = RvTrainingPeriod{RequiredString(*period, "future_id"), integer(*period, "sample_seconds", 0),
+                    OptionalU64(*period, "from_ns", 0), OptionalU64(*period, "until_ns", 0)};
+            }
             settings.models.push_back(std::move(value));
         }
     }
 }
 
 toml::table EstimatorTable(const EstimatorSettings& settings) {
-    toml::array horizons, models;
-    for (const int horizon : settings.horizons_seconds) horizons.push_back(horizon);
+    toml::array models;
     for (const auto& model : settings.models) {
-        models.push_back(toml::table{{"id", model.id}, {"kind", model.kind},
+        toml::table entry{{"id", model.id}, {"kind", model.kind},
             {"window_seconds", model.window_seconds}, {"half_life_seconds", model.half_life_seconds},
-            {"min_observations", model.min_observations}});
+            {"min_observations", model.min_observations},
+            {"reversion_half_life_seconds", model.reversion_half_life_seconds}};
+        if (model.kind == "garch11") {
+            entry.insert("garch_omega", model.garch_omega);
+            entry.insert("garch_alpha", model.garch_alpha);
+            entry.insert("garch_beta", model.garch_beta);
+        } else if (model.kind == "garch") {
+            entry.insert("garch_omega", model.garch_omega);
+            entry.insert("garch_alpha_lags", EstimatorArray(model.garch_alpha_lags));
+            entry.insert("garch_beta_lags", EstimatorArray(model.garch_beta_lags));
+        } else if (model.kind == "egarch11") {
+            entry.insert("egarch_omega", model.egarch_omega);
+            entry.insert("egarch_alpha", model.egarch_alpha);
+            entry.insert("egarch_gamma", model.egarch_gamma);
+            entry.insert("egarch_beta", model.egarch_beta);
+        } else if (model.kind == "heston") {
+            entry.insert("heston_theta", model.heston_theta);
+            entry.insert("heston_kappa", model.heston_kappa);
+            entry.insert("heston_relative_variance", model.heston_relative_variance);
+        } else if (model.kind == "hull_white") {
+            entry.insert("hull_white_initial_variance", model.hull_white_initial_variance);
+            entry.insert("hull_white_xi", model.hull_white_xi);
+        } else if (model.kind == "scott") {
+            entry.insert("scott_theta", model.scott_theta);
+            entry.insert("scott_kappa", model.scott_kappa);
+            entry.insert("scott_log_variance_var", model.scott_log_variance_var);
+        } else if (model.kind == "har") {
+            entry.insert("har_windows_seconds", EstimatorArray(model.har_windows_seconds));
+            toml::table coefficients;
+            for (const auto& [horizon, weights] : model.har_coefficients)
+                coefficients.insert(std::to_string(horizon), EstimatorArray(weights));
+            entry.insert("har_coefficients", std::move(coefficients));
+        }
+        if (model.training) {
+            const auto& period = *model.training;
+            entry.insert("training", toml::table{{"future_id", period.future_id}, {"sample_seconds", period.sample_seconds},
+                {"from_ns", static_cast<std::int64_t>(period.from_ns)}, {"until_ns", static_cast<std::int64_t>(period.until_ns)}});
+        }
+        models.push_back(std::move(entry));
     }
-    return toml::table{{"enabled", settings.enabled}, {"sample_seconds", settings.sample_seconds},
+    return toml::table{{"enabled", settings.enabled}, {"target", settings.target},
+        {"sample_seconds", settings.sample_seconds},
         {"forecast_seconds", settings.forecast_seconds}, {"max_quote_age_seconds", settings.max_quote_age_seconds},
-        {"horizons_seconds", std::move(horizons)}, {"models", std::move(models)}};
+        {"horizons_seconds", EstimatorArray(settings.horizons_seconds)}, {"models", std::move(models)}};
 }
 
 void ReadRun(const toml::table& root, Config& cfg) {
@@ -491,6 +611,21 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             }
             cfg.portfolio_adaptive_entry = enabled->get();
         }
+        if (const auto iv = (*strategy)["adaptive_iv_forecast"]; iv) {
+            const auto* enabled = iv.as_boolean();
+            if (!enabled || (enabled->get() && !cfg.adaptive_exit_min_gain)) {
+                throw std::runtime_error("toml: adaptive_iv_forecast must be a boolean and requires adaptive_exit_min_gain when enabled");
+            }
+            cfg.adaptive_iv_forecast = enabled->get();
+        }
+        if (const auto risk = (*strategy)["adaptive_delta_risk_sigma"]; risk) {
+            const auto multiplier = risk.value<double>();
+            if (!risk.is_number() || !multiplier || !std::isfinite(*multiplier) || *multiplier < 0 ||
+                (*multiplier > 0 && !cfg.adaptive_exit_min_gain)) {
+                throw std::runtime_error("toml: adaptive_delta_risk_sigma must be finite and nonnegative and requires adaptive_exit_min_gain when positive");
+            }
+            cfg.adaptive_delta_risk_sigma = *multiplier;
+        }
         number("edge_in", cfg.edge_in);
         number("edge_out", cfg.edge_out);
         number("hedge_band", cfg.hedge_band);
@@ -733,6 +868,10 @@ toml::table detail::ConfigTable(const Config& cfg, bool include_strategy) {
             }
             if (cfg.adaptive_exit_hedge_step_seconds) {
                 strategy.insert("adaptive_exit_hedge_step_seconds", *cfg.adaptive_exit_hedge_step_seconds);
+            }
+            if (cfg.adaptive_iv_forecast) strategy.insert("adaptive_iv_forecast", true);
+            if (cfg.adaptive_delta_risk_sigma > 0) {
+                strategy.insert("adaptive_delta_risk_sigma", cfg.adaptive_delta_risk_sigma);
             }
             if (cfg.portfolio_min_entry_qty != 1) {
                 strategy.insert("portfolio_min_entry_qty", cfg.portfolio_min_entry_qty);

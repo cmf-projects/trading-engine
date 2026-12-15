@@ -77,6 +77,13 @@ struct OptionEntrySettings {
     std::optional<double> adaptive_exit_min_gain;
     double adaptive_exit_error_multiplier = 1;
     std::optional<int> adaptive_exit_hedge_step_seconds;
+    bool adaptive_iv_forecast = false;
+    double adaptive_delta_risk_sigma = 0;
+
+    [[nodiscard]] bool UsesAdaptiveEntryForecast() const {
+        return portfolio_adaptive_entry || adaptive_iv_forecast || adaptive_delta_risk_sigma > 0;
+    }
+
     double option_multiplier = 1;
     std::map<std::string, double> option_multipliers; // component_id overrides
     std::map<std::string, double> option_fx_overrides;

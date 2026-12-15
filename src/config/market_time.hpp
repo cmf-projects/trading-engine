@@ -44,6 +44,8 @@ public:
     [[nodiscard]] std::uint64_t LastTrade(int date, bool option = true) const;
     // The contract cutoff is independent of recurring session hours.
     [[nodiscard]] bool BeforeLastTrade(int date, bool option, std::uint64_t now, std::uint64_t delay = 0) const;
+    // Exclusive end of the session containing now, capped by the contract cutoff.
+    [[nodiscard]] std::optional<std::uint64_t> SessionEnd(int date, bool option, std::uint64_t now) const;
     [[nodiscard]] bool CanTrade(int date, bool option, std::uint64_t now, std::uint64_t delay = 0) const;
     [[nodiscard]] bool CanLiquidate(int option_expiry, int future_expiry, std::uint64_t now,
                                     std::uint64_t match_delay) const;

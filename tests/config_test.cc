@@ -335,10 +335,19 @@ void TestPortfolioConfig() {
     const auto adaptive = load(adaptive_portfolio);
     const auto margin = load(adaptive_portfolio + "adaptive_exit_min_gain=50\nadaptive_exit_error_multiplier=0.5\n"
                                                   "adaptive_exit_hedge_step_seconds=1800\n"
-                                                  "portfolio_adaptive_entry=true\n");
+                                                  "portfolio_adaptive_entry=true\nadaptive_iv_forecast=true\n"
+                                                  "adaptive_delta_risk_sigma=1.25\n");
     CHECK(margin.adaptive_exit_min_gain == 50 && margin.adaptive_exit_error_multiplier == .5);
     CHECK(margin.adaptive_exit_hedge_step_seconds == 1800);
     CHECK(margin.portfolio_adaptive_entry && !adaptive.portfolio_adaptive_entry);
+    CHECK(margin.adaptive_iv_forecast && margin.adaptive_delta_risk_sigma == 1.25);
+    CHECK(!adaptive.adaptive_iv_forecast && adaptive.adaptive_delta_risk_sigma == 0);
+    ExpectThrow(adaptive_portfolio + "adaptive_iv_forecast=true\n", "adaptive_iv_forecast");
+    ExpectThrow(adaptive_portfolio + "adaptive_delta_risk_sigma=1\n", "adaptive_delta_risk_sigma");
+    for (const std::string invalid : {"-1", "inf", "nan", "'1'"}) {
+        ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=50\nadaptive_delta_risk_sigma=" + invalid,
+                    "adaptive_delta_risk_sigma");
+    }
     ExpectThrow(adaptive_portfolio + "portfolio_adaptive_entry=true\n", "portfolio_adaptive_entry");
     ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=50\nportfolio_adaptive_entry=1\n",
                 "portfolio_adaptive_entry");
@@ -383,6 +392,8 @@ void TestPortfolioConfig() {
         CHECK(roundtrip.adaptive_exit_min_gain == original->adaptive_exit_min_gain);
         CHECK(roundtrip.adaptive_exit_error_multiplier == original->adaptive_exit_error_multiplier);
         CHECK(roundtrip.adaptive_exit_hedge_step_seconds == original->adaptive_exit_hedge_step_seconds);
+        CHECK(roundtrip.adaptive_iv_forecast == original->adaptive_iv_forecast);
+        CHECK(roundtrip.adaptive_delta_risk_sigma == original->adaptive_delta_risk_sigma);
         CHECK(roundtrip.portfolio_allow_replacement == original->portfolio_allow_replacement);
         CHECK(roundtrip.portfolio_liquidate_from_ns == original->portfolio_liquidate_from_ns);
         CHECK(roundtrip.portfolio_min_entry_qty == original->portfolio_min_entry_qty);
@@ -567,13 +578,15 @@ void TestAdaptiveExitPopulationVariant() {
         "[strategies.gamma.variants.fixed]\nslot_id=1\n"
         "[strategies.gamma.variants.adaptive]\nslot_id=2\nstrategy.portfolio_adaptive_exit=true\n"
         "strategy.adaptive_exit_min_gain=50\nstrategy.adaptive_exit_error_multiplier=2\n"
-        "strategy.portfolio_adaptive_entry=true\n");
+        "strategy.portfolio_adaptive_entry=true\nstrategy.adaptive_iv_forecast=true\n"
+        "strategy.adaptive_delta_risk_sigma=1\n");
     CHECK(population.slots.size() == 2);
     CHECK(!population.slots.at(0).portfolio_adaptive_exit);
     CHECK(population.slots.at(1).portfolio_adaptive_exit);
     CHECK(population.slots.at(1).adaptive_exit_min_gain == 50);
     CHECK(population.slots.at(1).adaptive_exit_error_multiplier == 2);
     CHECK(population.slots.at(1).portfolio_adaptive_entry && !population.slots.at(0).portfolio_adaptive_entry);
+    CHECK(population.slots.at(1).adaptive_iv_forecast && population.slots.at(1).adaptive_delta_risk_sigma == 1);
 }
 
 void TestPopulationInheritance() {
@@ -710,6 +723,12 @@ id='slow'
 kind='ewma'
 half_life_seconds=45
 min_observations=3
+[[estimator.models]]
+id='revert'
+kind='mean_reversion'
+half_life_seconds=360
+reversion_half_life_seconds=90
+min_observations=3
 )toml");
     const auto population = te::LoadPopulationConfig(path);
     const auto& cfg = population.slots.front();
@@ -718,12 +737,16 @@ min_observations=3
     CHECK(cfg.strategy_mode == "frozen" && cfg.dump_dir == "iv-dump");
     CHECK(cfg.estimator.sample_seconds == 5 && cfg.estimator.forecast_seconds == 10);
     CHECK(cfg.estimator.horizons_seconds == std::vector<int>({30, 60}));
-    CHECK(cfg.estimator.models.size() == 2 && cfg.estimator.models[1].half_life_seconds == 45);
+    CHECK(cfg.estimator.models.size() == 3 && cfg.estimator.models[1].half_life_seconds == 45);
+    CHECK(cfg.estimator.models[2].kind == "mean_reversion");
+    CHECK(cfg.estimator.models[2].half_life_seconds == 360);
+    CHECK(cfg.estimator.models[2].reversion_half_life_seconds == 90);
     std::ostringstream saved;
     te::WritePopulationConfig(saved, population);
     const auto restored = te::LoadPopulationConfig(WriteTemp(saved.str()));
     CHECK(restored.workers == 2 && restored.slots.front().run_task == "estimator");
     CHECK(restored.slots.front().estimator.models[1].min_observations == 3);
+    CHECK(restored.slots.front().estimator.models[2].reversion_half_life_seconds == 90);
     ExpectThrow(single + "[run]\ntask='typo'", "run.task");
     ExpectThrow(single + "[run]\ntask='estimator'\nunknown=1", "unknown field run.unknown");
     ExpectThrow(single + "[estimator]\nsample_seconds=0", "sampling/forecast");
@@ -737,10 +760,70 @@ min_observations=3
     ExpectThrow(single + "[[estimator.models]]\nid='x'\nkind='ewma'\nhalf_life_second=2", "half_life_second");
     ExpectThrow(single + "[[estimator.models]]\nid='x'\nkind='ewma'\n[[estimator.models]]\nid='x'\nkind='rolling'", "unique");
 
+    ExpectThrow(single + "[[estimator.models]]\nid='x'\nkind='mean_reversion'\nreversion_half_life_seconds=0",
+                "reversion_half_life_seconds");
+
     const auto dotted = te::LoadConfig(WriteTemp(single +
         "[[estimator.models]]\nid='ewma.v1'\nkind='ewma'\n"));
     CHECK(dotted.estimator.models.front().id == "ewma.v1");
     CHECK(te::ValidateEstimatorSettings(dotted.estimator));
+    const auto rv = te::LoadConfig(WriteTemp(single + "[estimator]\ntarget='rv'\n"));
+    CHECK(rv.estimator.target == "rv" && rv.estimator.models.front().kind == "rolling");
+    const auto fixed = single + R"toml(
+[estimator]
+target='rv'
+[[estimator.models]]
+id='garch'
+kind='garch11'
+garch_omega=2e-9
+garch_alpha=0.13
+garch_beta=0.77
+)toml";
+    const auto garch = te::LoadConfig(WriteTemp(fixed));
+    std::ostringstream garch_saved;
+    te::WriteConfig(garch_saved, garch);
+    const auto result = te::LoadConfig(WriteTemp(garch_saved.str()));
+    CHECK(result.estimator.target == "rv" && result.estimator.models.front().garch_omega == 2e-9);
+    CHECK(result.estimator.models.front().garch_alpha == 0.13 && result.estimator.models.front().garch_beta == 0.77);
+    const auto heston = single + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='h'\nkind='heston'\n";
+    const auto parameters = heston + "heston_theta=2e-8\nheston_kappa=0.1\n";
+    ExpectThrow(parameters, "Heston");
+    ExpectThrow(parameters + "heston_relative_variance=1.1", "Heston");
+    ExpectThrow(heston + "heston_theta=0\nheston_kappa=0.1\nheston_relative_variance=0.5", "Heston");
+    ExpectThrow(heston + "heston_theta=1e-8\nheston_kappa=0\nheston_relative_variance=0.5", "Heston");
+    ExpectThrow(single + "[[estimator.models]]\nid='h'\nkind='heston'", "kind");
+    std::ostringstream saved_heston;
+    te::WriteConfig(saved_heston, te::LoadConfig(WriteTemp(parameters + "heston_relative_variance=0.7")));
+    const auto restored_heston = te::LoadConfig(WriteTemp(saved_heston.str())).estimator.models.front();
+    CHECK(restored_heston.heston_theta == 2e-8 && restored_heston.heston_kappa == 0.1);
+    CHECK(restored_heston.heston_relative_variance == 0.7);
+    const auto hw = single + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='hw'\nkind='hull_white'\n";
+    const auto initial = hw + "hull_white_initial_variance=1.5e-8\n";
+    ExpectThrow(initial, "Hull-White");
+    ExpectThrow(initial + "hull_white_xi=-0.1", "Hull-White");
+    ExpectThrow(initial + "hull_white_xi=1.01", "Hull-White");
+    ExpectThrow(hw + "hull_white_initial_variance=0\nhull_white_xi=0.1", "Hull-White");
+    ExpectThrow(single + "[[estimator.models]]\nid='hw'\nkind='hull_white'", "kind");
+    std::ostringstream saved_hw;
+    te::WriteConfig(saved_hw, te::LoadConfig(WriteTemp(initial + "hull_white_xi=0.125")));
+    const auto restored_hw = te::LoadConfig(WriteTemp(saved_hw.str())).estimator.models.front();
+    CHECK(restored_hw.hull_white_initial_variance == 1.5e-8 && restored_hw.hull_white_xi == 0.125);
+    const auto scott = single + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='s'\nkind='scott'\n";
+    const auto exp_ou = scott + "scott_theta=1.5e-8\nscott_kappa=0.1\n";
+    ExpectThrow(exp_ou, "Scott");
+    ExpectThrow(exp_ou + "scott_log_variance_var=-0.1", "Scott");
+    ExpectThrow(exp_ou + "scott_log_variance_var=2.01", "Scott");
+    ExpectThrow(scott + "scott_theta=0\nscott_kappa=0.1\nscott_log_variance_var=1", "Scott");
+    ExpectThrow(scott + "scott_theta=1e-8\nscott_kappa=0\nscott_log_variance_var=1", "Scott");
+    ExpectThrow(single + "[[estimator.models]]\nid='s'\nkind='scott'", "kind");
+    std::ostringstream saved_scott;
+    te::WriteConfig(saved_scott, te::LoadConfig(WriteTemp(exp_ou + "scott_log_variance_var=1.25")));
+    const auto restored_scott = te::LoadConfig(WriteTemp(saved_scott.str())).estimator.models.front();
+    CHECK(restored_scott.scott_theta == 1.5e-8 && restored_scott.scott_kappa == 0.1);
+    CHECK(restored_scott.scott_log_variance_var == 1.25);
+    ExpectThrow(single + "[estimator]\ntarget='rv'\nhorizons_seconds=[59]", "multiples");
+    ExpectThrow(single + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='last'\nkind='persistence'", "kind");
+    ExpectThrow(single + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='g'\nkind='garch11'", "omega");
     const auto empty_dump = te::LoadConfig(WriteTemp(single + "[strategy.dump]\ndir=''\n"));
     CHECK(empty_dump.dump_dir.empty());
     std::ostringstream normalized;

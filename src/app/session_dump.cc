@@ -362,14 +362,14 @@ void SessionDump::NotePortfolioDecision(std::uint32_t slot_id, std::uint64_t now
             << "time_ns\tdeadline_ns\tbuy\tsell\tbuy_qty\tsell_qty\task\tbid\tholding_seconds"
                "\toption_pnl\texecution_cost\thedge_before\thedge_after\timprovement\tbuffer"
                "\tresult\treplacement_ns";
-        if (cfg_.portfolio_adaptive_entry) out << "\tadaptive_entry_gain\tadaptive_entry_seconds";
+        if (cfg_.UsesAdaptiveEntryForecast()) out << "\tadaptive_entry_gain\tadaptive_entry_seconds";
         out << '\n';
     }
     const auto deadline = strategy.portfolio_deadline_ns.value_or(0);
     if (strategy.portfolio_decisions.empty() || strategy.portfolio_status == "replacement_no_buy") {
         out << now << '\t' << deadline << "\t-\t-\t0\t0\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan\tnan\t"
             << strategy.portfolio_status << '\t' << strategy.portfolio_replacement_ns;
-        if (cfg_.portfolio_adaptive_entry) out << "\tnan\tnan";
+        if (cfg_.UsesAdaptiveEntryForecast()) out << "\tnan\tnan";
         out << '\n';
     }
     for (const auto& row : strategy.portfolio_decisions) {
@@ -378,7 +378,7 @@ void SessionDump::NotePortfolioDecision(std::uint32_t slot_id, std::uint64_t now
             << row.ask << '\t' << row.bid << '\t' << row.holding_seconds << '\t' << row.option_pnl << '\t'
             << row.execution_cost << '\t' << row.hedge_before << '\t' << row.hedge_after << '\t'
             << row.improvement << '\t' << row.buffer << '\t' << row.result << '\t' << row.replacement_ns;
-        if (cfg_.portfolio_adaptive_entry) out << '\t' << row.adaptive_entry_gain << '\t' << row.adaptive_entry_seconds;
+        if (cfg_.UsesAdaptiveEntryForecast()) out << '\t' << row.adaptive_entry_gain << '\t' << row.adaptive_entry_seconds;
         out << '\n';
     }
 }
@@ -427,7 +427,8 @@ void SessionDump::NoteExit(const SlotBooks& books, const Market& market, const P
                "\tfirst_fill_ns\tdeadline_ns\tremaining_seconds\tforecast_rv\tpnl_currency\texit_pnl_buffer\treason"
                "\tgamma_pnl\ttheta_cost\toption_exit_now\tfutures_unwind_now\thedge_adjustment\thedge_rebalance"
                "\toption_exit_at_end\tfutures_unwind_at_end\tclose_now\thold\thold_advantage"
-               "\tforecast_error_cost\tmin_hold_gain\tconservative_hold_gain\tliquidation_pnl\n";
+               "\tforecast_error_cost\tmin_hold_gain\tconservative_hold_gain\tliquidation_pnl"
+               "\tforecast_iv_pnl\tpost_hedge_delta\tdelta_risk_cost\n";
     }
     out << market.time_ns << '\t' << d.instrument << '\t' << strategy.expiry_date << '\t' << strategy.strike
         << '\t' << (strategy.right == OptionRight::Call ? 'C' : 'P')
@@ -471,9 +472,10 @@ void SessionDump::NoteExit(const SlotBooks& books, const Market& market, const P
         }
     }
     const auto minimum = strategy.entry.adaptive_exit_min_gain;
-    const double conservative_gain = d.forecast_error_cost ? d.GainAfterError() : NAN;
+    const double conservative_gain = d.forecast_error_cost ? d.ConservativeGain() : NAN;
     out << '\t' << d.forecast_error_cost.value_or(NAN) << '\t' << minimum.value_or(NAN)
-        << '\t' << conservative_gain << '\t' << liquidation_pnl << '\n';
+        << '\t' << conservative_gain << '\t' << liquidation_pnl << '\t' << (d.pnl ? d.pnl->iv_pnl : NAN)
+        << '\t' << d.post_hedge_delta << '\t' << (d.pnl ? d.delta_risk_cost : NAN) << '\n';
 }
 
 void SessionDump::NoteGamma(std::uint32_t slot_id, std::uint64_t now, std::span<const GammaQuote> rows,
@@ -909,7 +911,7 @@ std::expected<void, std::string> SessionDump::WriteSummary(std::uint32_t slot_id
     if (cfg_.entry_allocation == EntryAllocation::Portfolio) {
         out << "portfolio_management " << PortfolioManagementName(cfg_.portfolio_management) << "\n";
         out << "portfolio_status " << (strategy ? strategy->portfolio_status : "uninitialized") << "\n";
-        if (strategy && cfg_.portfolio_adaptive_entry) {
+        if (strategy && cfg_.UsesAdaptiveEntryForecast()) {
             const auto& stats = strategy->adaptive_entry_stats;
             out << "adaptive_entry_checked " << stats.checked << "\n"
                 << "adaptive_entry_rejected " << stats.rejected << "\n"

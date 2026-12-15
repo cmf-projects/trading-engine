@@ -112,13 +112,14 @@ struct OptionExitPnL {
     double gamma_pnl, theta_cost;
     double option_exit_now, futures_unwind_now;
     double hedge_adjustment, hedge_rebalance, option_exit_at_end, futures_unwind_at_end;
+    double iv_pnl = 0;
 
     [[nodiscard]] double close_now() const { return -option_exit_now - futures_unwind_now; }
     [[nodiscard]] double hold() const {
-        return gamma_pnl - theta_cost - hedge_adjustment - hedge_rebalance - option_exit_at_end - futures_unwind_at_end;
+        return gamma_pnl - theta_cost + iv_pnl - hedge_adjustment - hedge_rebalance - option_exit_at_end - futures_unwind_at_end;
     }
     [[nodiscard]] double advantage() const {
-        return gamma_pnl - theta_cost - hedge_adjustment - hedge_rebalance
+        return gamma_pnl - theta_cost + iv_pnl - hedge_adjustment - hedge_rebalance
              + (option_exit_now - option_exit_at_end) + (futures_unwind_now - futures_unwind_at_end);
     }
     [[nodiscard]] bool should_close(double buffer) const { return advantage() < -buffer; }

@@ -147,6 +147,10 @@ private:
 
 [[nodiscard]] double EwmaStep(double previous_variance, double log_return, double lambda);
 
+// Average variance as the fast estimate decays toward the slow estimate.
+[[nodiscard]] double AverageMeanRevertingVariance(double fast, double slow, double horizon_seconds,
+                                                   double half_life_seconds);
+
 enum class GapPolicy { Hold, Reinitialize };
 
 class EwmaVolatility {

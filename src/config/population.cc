@@ -77,7 +77,7 @@ void ValidatePopulation(const toml::table& population) {
 void ValidateSettings(const toml::table& table, const std::string& path, const std::string& section = {}) {
     static const std::map<std::string, Keys> sections = {
         {"", {"strategy", "hedge_cost", "smile", "estimator", "md_lag_ns", "delta_ns", "impact_lambda"}},
-        {"estimator", {"enabled", "sample_seconds", "forecast_seconds", "max_quote_age_seconds", "horizons_seconds", "models"}},
+        {"estimator", {"enabled", "target", "sample_seconds", "forecast_seconds", "max_quote_age_seconds", "horizons_seconds", "models"}},
         {"strategy", {"entry_mode", "entry_allocation", "staged_entry", "exit_mode", "holding_seconds",
             "portfolio_management", "portfolio_rolling_exit", "portfolio_adaptive_exit", "portfolio_adaptive_entry",
             "portfolio_allow_replacement", "portfolio_liquidate_from_ns",
@@ -85,6 +85,7 @@ void ValidateSettings(const toml::table& table, const std::string& path, const s
             "entry_require_hedge_resolution",
             "entry_pnl_buffer", "entry_min_rv_iv_gap", "exit_pnl_buffer",
             "adaptive_exit_min_gain", "adaptive_exit_error_multiplier", "adaptive_exit_hedge_step_seconds",
+            "adaptive_iv_forecast", "adaptive_delta_risk_sigma",
             "q", "kalman_r_floor",
             "edge_in", "edge_out", "qty", "position_limit",
             "allow_reduce_on_invalid_smile", "hedge_band", "hedge_spread_mode", "hedge_spread_window_days",

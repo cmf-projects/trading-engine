@@ -1,5 +1,7 @@
 #include "estimator/journal.hpp"
 #include "estimator/model.hpp"
+#include "estimator/rv_journal.hpp"
+#include "estimator/rv_model.hpp"
 
 #include <array>
 #include <chrono>
@@ -118,6 +120,363 @@ void ModelsAndKnownScores() {
     CHECK(ById(scores, "9").at("score_status") == "unfinished_horizon");
     CHECK(Read(directory, "observations.tsv").size() == 3);
     CHECK(Read(directory, "instruments.tsv").size() == 1);
+}
+
+void HorizonDependentMeanReversion() {
+    Directory directory("mean-reversion");
+    auto settings = Settings();
+    settings.horizons_seconds = {60, 120};
+    settings.models.push_back({.id = "mr", .kind = "mean_reversion", .half_life_seconds = 60,
+                               .min_observations = 2, .reversion_half_life_seconds = 60});
+    te::EstimatorJournal journal;
+    CHECK(journal.Begin(directory.path.string(), settings));
+    Sample(journal, 0, Observation(0, .2));
+    Sample(journal, 60*S, Observation(60*S, .4));
+    Sample(journal, 120*S, Observation(120*S, .6));
+    Sample(journal, 180*S, Observation(180*S, .9));
+    Sample(journal, 240*S, Observation(240*S, .8));
+    auto invalid = Observation(300*S, .7);
+    invalid.status = "stale_quote";
+    Sample(journal, 300*S, invalid);
+    Sample(journal, 360*S, Observation(360*S, .1));
+    Sample(journal, 420*S, Observation(420*S, .3));
+    Sample(journal, 480*S, Observation(480*S, .5));
+    CHECK(journal.Finish(480*S));
+
+    const auto forecasts = Read(directory, "forecasts.tsv");
+    const auto scores = Read(directory, "scores.tsv");
+    // At t=120 the lagged EWMA is .3 and the current IV is .6.
+    CHECK(ById(forecasts, "7").at("status") == "warmup");
+    CHECK(Near(ById(forecasts, "9").at("predicted_iv"), .6));
+    CHECK(Near(ById(forecasts, "10").at("predicted_iv"), .6));
+    CHECK(ById(forecasts, "11").at("horizon_seconds") == "60");
+    CHECK(ById(forecasts, "12").at("horizon_seconds") == "120");
+    CHECK(Near(ById(forecasts, "11").at("predicted_iv"), .45));
+    CHECK(Near(ById(forecasts, "12").at("predicted_iv"), .375));
+    CHECK(Near(ById(scores, "11").at("actual_iv"), .9));
+    CHECK(Near(ById(scores, "12").at("actual_iv"), .8));
+    CHECK(Near(ById(scores, "12").at("baseline_predicted_iv"), .6));
+
+    // A bad observation discards old IV history and restarts warmup.
+    CHECK(ById(forecasts, "23").at("status") == "invalid_observation");
+    CHECK(ById(forecasts, "31").at("status") == "warmup");
+    CHECK(Near(ById(forecasts, "35").at("predicted_iv"), .35));
+    CHECK(Near(ById(forecasts, "36").at("predicted_iv"), .275));
+}
+
+void IntegratedVarianceTargets() {
+    Directory directory("rv");
+    auto settings = Settings();
+    settings.target = "rv";
+    settings.horizons_seconds = {60, 120};
+    settings.models = {{.id = "rolling", .kind = "rolling", .window_seconds = 120, .min_observations = 1},
+                       {.id = "ewma", .kind = "ewma", .half_life_seconds = 60, .min_observations = 1},
+                       {.id = "garch", .kind = "garch11", .min_observations = 1,
+                        .garch_omega = .00001, .garch_alpha = .2, .garch_beta = .5},
+                       {.id = "heston", .kind = "heston", .min_observations = 1,
+                        .heston_theta = .0001, .heston_kappa = .1, .heston_relative_variance = .5},
+                       {.id = "hw", .kind = "hull_white", .min_observations = 1,
+                        .hull_white_initial_variance = .0001, .hull_white_xi = .1},
+                       {.id = "scott", .kind = "scott", .min_observations = 1,
+                        .scott_theta = .0001, .scott_kappa = .1, .scott_log_variance_var = .5},
+                       {.id = "fast_slow", .kind = "fast_slow", .window_seconds = 120,
+                        .half_life_seconds = 60, .min_observations = 1, .reversion_half_life_seconds = 60}};
+    te::RvJournal journal;
+    CHECK(journal.Begin(directory.path.string(), settings));
+    const auto sample = [&](int time, double log_price, std::string status = "ok") {
+        const te::RvObservation row{.future_id = "future", .expiry = 20300101, .last_trade_ns = 1200*S,
+            .valid_until_ns = 480*S, .mid = 100 * std::exp(log_price), .quote_ns = time*S, .status = std::move(status)};
+        CHECK(journal.OnSample(time*S, std::span(&row, 1)));
+    };
+    sample(0, 0);
+    sample(60, .01);
+    sample(120, .03);
+    sample(180, .06);
+    sample(240, .095, "stale_quote");
+    sample(300, .2);
+    sample(360, .21);
+    sample(420, .22);
+    CHECK(journal.Finish());
+
+    const auto forecasts = Read(directory, "forecasts.tsv");
+    const auto scores = Read(directory, "scores.tsv");
+    const auto at = [&](int origin, int horizon, const std::string& model) -> const Row& {
+        for (const auto& row : forecasts) {
+            if (row.at("origin_ts_ns") == std::to_string(origin*S) &&
+                row.at("horizon_seconds") == std::to_string(horizon) && row.at("estimator_id") == model)
+                return row;
+        }
+        throw std::runtime_error("missing RV forecast");
+    };
+    const auto score = [&](int origin, int horizon, const std::string& model) -> const Row& {
+        return ById(scores, at(origin, horizon, model).at("forecast_id"));
+    };
+
+    CHECK(at(0, 60, "rolling").at("status") == "warmup");
+    CHECK(Near(at(60, 120, "rolling").at("predicted_variance"), .0002));
+    CHECK(Near(at(60, 120, "ewma").at("predicted_variance"), .0002));
+    const double first = .00001 + .2 * .0001 + .5 * (.00001 / .3);
+    CHECK(Near(at(60, 60, "garch").at("predicted_variance"), first));
+    CHECK(Near(at(60, 120, "garch").at("predicted_variance"), first + .00001 + .7 * first));
+    CHECK(Near(score(60, 60, "garch").at("actual_variance"), .0004));
+    for (const auto& model : settings.models) {
+        CHECK(Near(score(60, 120, model.id).at("actual_variance"), .0013));
+        CHECK(score(120, 120, model.id).at("score_status") == "gap_in_target");
+        CHECK(at(300, 60, model.id).at("status") == "warmup");
+        CHECK(at(420, 60, model.id).at("status") == "session_closed_before_target");
+    }
+    CHECK(Near(score(360, 60, "rolling").at("actual_variance"), .0001));
+    CHECK(Near(at(360, 60, "garch").at("predicted_variance"), first));
+    CHECK(Near(at(360, 60, "heston").at("predicted_variance"), .0001));
+    CHECK(Near(at(360, 60, "hw").at("predicted_variance"), .0001));
+    CHECK(Near(at(360, 60, "scott").at("predicted_variance"), .0001));
+    const double fast = .0005, slow = .0003375;
+    CHECK(Near(at(360, 60, "fast_slow").at("predicted_variance"), slow + (fast - slow) * .5 / std::log(2.)));
+}
+
+void GarchEgarchAndHarModels() {
+    const te::EstimatorModelSettings garch{.id = "garch22", .kind = "garch", .min_observations = 1,
+        .garch_omega = .00002, .garch_alpha_lags = {.12, .08}, .garch_beta_lags = {.50, .10}};
+    te::RvEstimator garch_model(garch, 60);
+    CHECK(!garch_model.Forecast(1));
+    garch_model.Observe(.04);
+    const double steady = .0001;
+    const double first = .00002 + .12 * .0016 + .08 * steady + .60 * steady;
+    const double second = .00002 + .62 * first + .08 * .0016 + .10 * steady;
+    const double third = .00002 + .62 * second + .18 * first;
+    CHECK(std::abs(garch_model.Forecast(3).value_or(-1) - (first + second + third)) < 1e-14);
+    garch_model.OnGap();
+    garch_model.Observe(-.04);
+    CHECK(std::abs(garch_model.Forecast(1).value_or(-1) - first) < 1e-14);
+
+    const te::EstimatorModelSettings egarch{.id = "egarch", .kind = "egarch11", .min_observations = 1,
+        .egarch_omega = .3 * std::log(steady), .egarch_alpha = 0, .egarch_gamma = -.2, .egarch_beta = .7};
+    te::RvEstimator down(egarch, 60), up(egarch, 60);
+    down.Observe(-.02);
+    up.Observe(.02);
+    const double expected = steady * (std::exp(.4) + std::exp(.7 * .4 + .02) +
+        std::exp(.7 * .7 * .4 + .02 * (1 + .7 * .7)));
+    CHECK(std::abs(down.Forecast(3).value_or(-1) - expected) < 1e-14);
+    CHECK(down.Forecast(3) > up.Forecast(3));
+
+    const te::EstimatorModelSettings har{.id = "har", .kind = "har", .min_observations = 1,
+        .har_windows_seconds = {60, 120, 180},
+        .har_coefficients = {{60, {0, 1, 0, 0}}, {120, {1e-5, 0, .5, .5}}}};
+    te::RvEstimator har_model(har, 60);
+    har_model.Observe(.01);
+    har_model.Observe(.02);
+    CHECK(!har_model.Forecast(1));
+    har_model.Observe(.03);
+    const double predicted = 2 * (1e-5 + .5 * (.0004 + .0009) / 2 + .5 * (.0001 + .0004 + .0009) / 3);
+    CHECK(std::abs(har_model.Forecast(1).value_or(-1) - .0009) < 1e-14);
+    CHECK(std::abs(har_model.Forecast(2).value_or(-1) - predicted) < 1e-14);
+    har_model.OnGap();
+    CHECK(!har_model.Forecast(2));
+}
+
+void HestonProjection() {
+    constexpr double theta = 1e-4, kappa = .25, d = .7;
+    te::EstimatorModelSettings settings{.id = "h", .kind = "heston", .min_observations = 2,
+        .heston_theta = theta, .heston_kappa = kappa, .heston_relative_variance = d};
+    te::RvEstimator model(settings, 60);
+    model.Observe(.02);
+    CHECK(!model.Forecast(1));
+    model.Observe(-.005);
+
+    // Independent batch projection: invert the covariance matrix of two
+    // consecutive squared returns, then project the future integral on both.
+    const double a = std::exp(-kappa), b = (1 - a) / kappa;
+    const double diagonal = 2 + 6 * d * (kappa - 1 + a) / (kappa * kappa);
+    const double off_diagonal = d * b * b;
+    const double det = diagonal * diagonal - off_diagonal * off_diagonal;
+    const double first = (diagonal * (.0004 - theta) - off_diagonal * (.000025 - theta)) / det;
+    const double second = (diagonal * (.000025 - theta) - off_diagonal * (.0004 - theta)) / det;
+    for (int steps : {1, 5, 15, 30}) {
+        const double integral = (1 - std::exp(-kappa * steps)) / kappa;
+        const double expected = steps * theta + d * b * integral * (a * first + second);
+        CHECK(std::abs(model.Forecast(steps).value_or(-1) - expected) < 1e-16);
+    }
+    const auto original = model.Forecast(5);
+    model.OnGap();
+    model.Observe(-.02);
+    CHECK(!model.Forecast(5));
+    model.Observe(.005);
+    CHECK(model.Forecast(5) == original);
+
+    settings.heston_relative_variance = 0;
+    te::RvEstimator constant(settings, 60);
+    constant.Observe(0);
+    constant.Observe(.5);
+    CHECK(std::abs(constant.Forecast(30).value_or(-1) - 30 * theta) < 1e-16);
+
+    settings.heston_relative_variance = 1;
+    for (double speed : {1e-10, 1.0}) {
+        settings.heston_kappa = speed;
+        te::RvEstimator quiet(settings, 60);
+        for (int i = 0; i < 10000; ++i) quiet.Observe(0);
+        const double forecast = quiet.Forecast(30).value_or(-1);
+        CHECK(forecast > 0 && forecast < 30 * theta);
+    }
+}
+
+void HullWhiteProjection() {
+    constexpr double v0 = 1e-4, xi = .5, q = xi * xi;
+    te::EstimatorModelSettings settings{.id = "hw", .kind = "hull_white", .min_observations = 2,
+        .hull_white_initial_variance = v0, .hull_white_xi = xi};
+    te::RvEstimator model(settings, 60);
+    model.Observe(.02);
+    CHECK(!model.Forecast(1));
+    model.Observe(-.005);
+
+    // Batch projection on (r1², r2²). Unlike Heston, E[V²] grows between steps.
+    const double growth = std::exp(q);
+    const double a = (growth - 1) / q, b = 2 * (growth - 1 - q) / (q * q);
+    const double d1 = 3 * b - 1, d2 = 3 * b * growth - 1, off = a - 1;
+    const double det = d1 * d2 - off * off;
+    const double first = (d2 * (.0004 - v0) - off * (.000025 - v0)) / det;
+    const double second = (d1 * (.000025 - v0) - off * (.0004 - v0)) / det;
+    const double projected = v0 + (a - 1) * first + (growth * a - 1) * second;
+    for (int steps : {1, 5, 15, 30})
+        CHECK(std::abs(model.Forecast(steps).value_or(-1) - steps * projected) < 1e-16);
+
+    const auto original = model.Forecast(30);
+    model.OnGap();
+    model.Observe(-.02);
+    CHECK(!model.Forecast(30));
+    model.Observe(.005);
+    CHECK(model.Forecast(30) == original);
+
+    settings.hull_white_xi = 0;
+    te::RvEstimator constant(settings, 60);
+    constant.Observe(.5);
+    constant.Observe(0);
+    CHECK(constant.Forecast(30) == 30 * v0);
+
+    // A direct second moment would overflow at xi = 1 on this history.
+    for (double speed : {1e-8, .01, 1.0}) {
+        settings.hull_white_xi = speed;
+        te::RvEstimator long_run(settings, 60);
+        for (int i = 0; i < 10000; ++i) long_run.Observe(i % 2 ? .02 : 0);
+        const double prediction = long_run.Forecast(30).value_or(-1);
+        CHECK(prediction > 0 && prediction <= 30 * .0004);
+    }
+}
+
+void ScottProjection() {
+    constexpr double theta = 1e-4, kappa = .23, q = 2;
+    te::EstimatorModelSettings settings{.id = "scott", .kind = "scott", .min_observations = 3,
+        .scott_theta = theta, .scott_kappa = kappa, .scott_log_variance_var = q};
+    te::RvEstimator model(settings, 60);
+    model.Observe(.02);
+    model.Observe(-.005);
+    CHECK(!model.Forecast(1));
+    model.Observe(.015);
+
+    // Independent batch projection. Integrate the exact expOU kernel with
+    // Simpson's rule on each half of the triangular lag distribution.
+    const auto covariance = [&](int lag) {
+        constexpr int n = 1000;
+        double sum = 0;
+        for (int i = -n; i <= n; ++i) {
+            const double x = static_cast<double>(i) / n;
+            const double kernel = std::expm1(q * std::exp(-kappa * std::abs(lag + x)));
+            sum += (i % 2 ? 4 : 2) * (1 - std::abs(x)) * kernel;
+        }
+        return sum / (3 * n);
+    };
+    // Invert the symmetric Toeplitz covariance of three observed squares.
+    const double a = 2 + 3 * covariance(0), b = covariance(1), c = covariance(2);
+    const double det = a * (a*a - c*c) - 2 * b*b * (a - c);
+    const double x = .0004 - theta, y = .000025 - theta, z = .000225 - theta;
+    const double first = ((a*a - b*b)*x + b*(c - a)*y + (b*b - a*c)*z) / det;
+    const double second = (b*(c - a)*(x + z) + (a*a - c*c)*y) / det;
+    const double third = ((b*b - a*c)*x + b*(c - a)*y + (a*a - b*b)*z) / det;
+    double expected = 0;
+    for (int h = 1; h <= 30; ++h) {
+        expected += theta + first * covariance(h + 2) + second * covariance(h + 1) + third * covariance(h);
+        CHECK(std::abs(model.Forecast(h).value_or(-1) - expected) < 1e-14);
+    }
+    const auto original = model.Forecast(30);
+    model.OnGap();
+    model.Observe(-.02);
+    model.Observe(.005);
+    CHECK(!model.Forecast(1));
+    model.Observe(-.015);
+    CHECK(model.Forecast(30) == original);
+
+    settings.scott_log_variance_var = 0;
+    te::RvEstimator constant(settings, 60);
+    for (double r : {.02, .1, 0.0}) constant.Observe(r);
+    CHECK(constant.Forecast(30) == 30 * theta);
+
+    settings.scott_log_variance_var = q;
+    for (double rate : {1e-10, .005, 1.0}) {
+        settings.scott_kappa = rate;
+        te::RvEstimator long_run(settings, 60);
+        for (int i = 0; i < 10000; ++i) long_run.Observe(i % 2 ? .02 : 0);
+        const double prediction = long_run.Forecast(30).value_or(-1);
+        CHECK(prediction > 0 && prediction <= 30 * .0004);
+    }
+}
+
+void RvShockAndRecovery() {
+    const std::vector<te::EstimatorModelSettings> models{
+        {.id = "rolling", .kind = "rolling", .window_seconds = 3600},
+        {.id = "ewma", .kind = "ewma", .half_life_seconds = 1800},
+        {.id = "fast_slow", .kind = "fast_slow", .window_seconds = 3600, .half_life_seconds = 86400},
+        {.id = "garch11", .kind = "garch11", .garch_omega = 5e-8, .garch_alpha = .1, .garch_beta = .85},
+        {.id = "garch22", .kind = "garch", .garch_omega = 5e-8,
+         .garch_alpha_lags = {.08, .02}, .garch_beta_lags = {.65, .2}},
+        {.id = "egarch", .kind = "egarch11", .egarch_omega = .1 * std::log(1e-6),
+         .egarch_alpha = .12, .egarch_gamma = -.04, .egarch_beta = .9},
+        {.id = "har", .kind = "har", .har_windows_seconds = {300, 900, 3600},
+         .har_coefficients = {{300, {0, .5, .3, .2}}}},
+        {.id = "heston", .kind = "heston", .heston_theta = 1e-6, .heston_kappa = .05,
+         .heston_relative_variance = .5},
+        {.id = "hw", .kind = "hull_white", .hull_white_initial_variance = 1e-6, .hull_white_xi = .1},
+        {.id = "scott", .kind = "scott", .scott_theta = 1e-6, .scott_kappa = .05, .scott_log_variance_var = .5},
+    };
+    for (const auto& settings : models) {
+        te::RvEstimator model(settings, 60);
+        const auto regime = [&](int count, double magnitude) {
+            for (int i = 0; i < count; ++i) model.Observe(i % 2 ? magnitude : -magnitude);
+            return model.Forecast(5).value_or(-1);
+        };
+        const double quiet = regime(120, .001);
+        const double shock = regime(1, .006);
+        const double recovered = regime(180, .001);
+        const double sustained = regime(120, .004);
+        const double after = regime(180, .001);
+        CHECK(quiet > 0 && shock > quiet && std::isfinite(shock));
+        CHECK(recovered > 0 && recovered < shock);
+        CHECK(sustained > recovered && std::isfinite(sustained));
+        CHECK(after > 0 && after < sustained);
+    }
+}
+
+void TrainedRvForecastsRespectCutoffAndContract() {
+    Directory directory("rv-fit-scope");
+    auto settings = Settings();
+    settings.target = "rv";
+    settings.models = {{.id = "fit", .kind = "garch11", .min_observations = 1, .garch_omega = 1e-5,
+        .training = te::RvTrainingPeriod{"future", 60, 0, 120*S}}};
+    te::RvJournal journal;
+    CHECK(journal.Begin(directory.path.string(), settings));
+    for (const auto now : {0*S, 60*S, 120*S, 180*S}) {
+        const te::RvObservation row{.future_id = "future", .expiry = 20300101, .last_trade_ns = 1200*S,
+            .valid_until_ns = 1200*S, .mid = 100, .quote_ns = now};
+        auto other = row;
+        other.future_id = "other";
+        const std::array rows{row, other};
+        CHECK(journal.OnSample(now, rows));
+    }
+    CHECK(journal.Finish());
+    const auto forecasts = Read(directory, "forecasts.tsv");
+    for (const auto& row : forecasts) {
+        const std::string expected = row.at("future_id") == "other" ? "outside_training_scope" :
+            std::stoull(row.at("origin_ts_ns")) < 120*S ? "pre_training_cutoff" : "ok";
+        CHECK(row.at("status") == expected);
+    }
 }
 
 void CrossedTargetUsesPastOnly() {
@@ -285,13 +644,22 @@ void BadInputsAndIo() {
     CHECK(model.Observe(60*S, .2));
     CHECK(!model.Observe(30*S, .8));
     CHECK(!model.Observe(120*S, std::numeric_limits<double>::infinity()));
-    CHECK(model.Forecast() && std::abs(*model.Forecast() - .2) < 1e-12);
+    const auto forecast = model.Forecast(60);
+    CHECK(forecast && std::abs(*forecast - .2) < 1e-12);
 }
 
 }  // namespace
 
 int main() {
     ModelsAndKnownScores();
+    HorizonDependentMeanReversion();
+    IntegratedVarianceTargets();
+    GarchEgarchAndHarModels();
+    HestonProjection();
+    HullWhiteProjection();
+    ScottProjection();
+    RvShockAndRecovery();
+    TrainedRvForecastsRespectCutoffAndContract();
     CrossedTargetUsesPastOnly();
     StaleAndInvalidTargets();
     ExpirySessionAndUnfinished();

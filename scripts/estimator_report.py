@@ -36,12 +36,12 @@ REQUIRED = {
 }
 
 
-def read_rows(directory, name):
+def read_rows(directory, name, required=REQUIRED):
     path = directory / f"{name}.tsv"
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream, delimiter="\t")
         fields = reader.fieldnames or []
-        missing = REQUIRED[name] - set(fields)
+        missing = required[name] - set(fields)
         if missing:
             raise ValueError(f"{path}: missing columns: {', '.join(sorted(missing))}")
         if len(fields) != len(set(fields)):

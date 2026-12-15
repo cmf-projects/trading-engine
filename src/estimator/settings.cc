@@ -1,6 +1,9 @@
 #include "estimator/settings.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <ranges>
 #include <set>
 
 namespace te {
@@ -22,19 +25,93 @@ std::expected<void, std::string> ValidateEstimatorSettings(const EstimatorSettin
         return std::unexpected("estimator forecast_seconds must be a multiple of sample_seconds");
     if (settings.horizons_seconds.empty() || settings.models.empty())
         return std::unexpected("estimator requires horizons and models");
+    const bool rv = settings.target == "rv";
+    if (!rv && settings.target != "iv")
+        return std::unexpected("estimator target must be iv or rv");
     std::set<int> horizons;
     for (const int horizon : settings.horizons_seconds) {
         if (horizon <= 0 || !horizons.insert(horizon).second)
             return std::unexpected("estimator horizons must be positive and unique");
+        if (rv && horizon % settings.sample_seconds != 0)
+            return std::unexpected("RV estimator horizons must be multiples of sample_seconds");
     }
     std::set<std::string> names;
     for (const auto& model : settings.models) {
         if (!Identifier(model.id) || !names.insert(model.id).second)
             return std::unexpected("estimator model IDs must be unique nonempty ASCII identifiers");
-        if (model.kind != "persistence" && model.kind != "ewma" && model.kind != "rolling")
-            return std::unexpected("unknown estimator model kind: " + model.kind);
+        const bool common = model.kind == "ewma" || model.kind == "rolling";
+        const bool target_model = rv ? UsesRvQuasiLikelihood(model.kind) || model.kind == "har" || model.kind == "fast_slow"
+                                     : model.kind == "persistence" || model.kind == "mean_reversion";
+        if (!common && !target_model)
+            return std::unexpected("unknown estimator model kind for target " + settings.target + ": " + model.kind);
         if (model.min_observations <= 0 || model.window_seconds <= 0 || model.half_life_seconds <= 0)
             return std::unexpected("estimator model parameters must be positive");
+        if (model.reversion_half_life_seconds <= 0)
+            return std::unexpected("estimator model reversion_half_life_seconds must be positive");
+        if (rv && (model.kind == "rolling" || model.kind == "fast_slow") &&
+            (model.window_seconds % settings.sample_seconds != 0 ||
+             model.window_seconds / settings.sample_seconds < model.min_observations))
+            return std::unexpected("RV model window must be a multiple of sample_seconds and fit min_observations");
+        if (model.training) {
+            const auto& period = *model.training;
+            if (!rv || period.future_id.empty() || period.sample_seconds != settings.sample_seconds ||
+                period.from_ns >= period.until_ns)
+                return std::unexpected("invalid estimator training scope or sample_seconds mismatch");
+        }
+        if (model.kind == "garch11" || model.kind == "garch") {
+            const auto valid_lags = [](const std::vector<double>& lags) {
+                return !lags.empty() && lags.size() <= 2 && std::ranges::all_of(lags, [](double value) {
+                    return std::isfinite(value) && value >= 0;
+                });
+            };
+            const auto sum = [](const auto& lags) { return std::accumulate(lags.begin(), lags.end(), 0.0); };
+            const bool scalar = model.kind == "garch11";
+            const bool valid = scalar ? model.garch_alpha >= 0 && model.garch_beta >= 0
+                                      : valid_lags(model.garch_alpha_lags) && valid_lags(model.garch_beta_lags);
+            const double persistence = scalar ? model.garch_alpha + model.garch_beta
+                                              : sum(model.garch_alpha_lags) + sum(model.garch_beta_lags);
+            if (!valid || !(model.garch_omega > 0) || !(persistence < 1) ||
+                !std::isfinite(model.garch_omega / (1 - persistence)))
+                return std::unexpected("GARCH requires finite omega > 0, one or two nonnegative lags per term, and total lag weight < 1");
+        }
+        if (model.kind == "egarch11") {
+            const double log_variance = model.egarch_omega / (1 - model.egarch_beta);
+            const double variance = std::exp(log_variance);
+            if (!(std::abs(model.egarch_beta) < 1) || !std::isfinite(model.egarch_alpha) ||
+                !std::isfinite(model.egarch_gamma) || !(variance > 0) || !std::isfinite(variance))
+                return std::unexpected("EGARCH requires finite coefficients, |beta| < 1, and a positive finite initial variance");
+        }
+        if (model.kind == "heston") {
+            if (!(model.heston_theta > 0 && std::isfinite(model.heston_theta) &&
+                  model.heston_kappa > 0 && model.heston_kappa <= 1 &&
+                  model.heston_relative_variance >= 0 && model.heston_relative_variance <= 1))
+                return std::unexpected("Heston requires finite theta > 0, 0 < kappa <= 1 and relative_variance in [0,1]");
+        }
+        if (model.kind == "hull_white" &&
+            !(model.hull_white_initial_variance > 0 && std::isfinite(model.hull_white_initial_variance) &&
+              model.hull_white_xi >= 0 && model.hull_white_xi <= 1))
+            return std::unexpected("Hull-White requires finite hull_white_initial_variance > 0 and hull_white_xi in [0,1]");
+        if (model.kind == "scott" &&
+            !(model.scott_theta > 0 && std::isfinite(model.scott_theta) &&
+              model.scott_kappa > 0 && model.scott_kappa <= 1 &&
+              model.scott_log_variance_var >= 0 && model.scott_log_variance_var <= 2))
+            return std::unexpected("Scott requires finite theta > 0, 0 < kappa <= 1 and scott_log_variance_var in [0,2]");
+        if (model.kind == "har") {
+            const auto& windows = model.har_windows_seconds;
+            if (windows.size() != 3 || !(windows[0] < windows[1] && windows[1] < windows[2]) ||
+                !std::ranges::all_of(windows, [&](int width) { return width > 0 && width % settings.sample_seconds == 0; }))
+                return std::unexpected("HAR requires three increasing windows in multiples of sample_seconds");
+            for (const int horizon : settings.horizons_seconds) {
+                if (!model.har_coefficients.contains(horizon))
+                    return std::unexpected("HAR requires coefficients for every configured horizon");
+            }
+            for (const auto& [horizon, weights] : model.har_coefficients) {
+                if (horizon <= 0 || horizon % settings.sample_seconds != 0 ||
+                    weights.size() != windows.size() + 1 ||
+                    !std::ranges::all_of(weights, [](double weight) { return std::isfinite(weight); }))
+                    return std::unexpected("HAR requires a finite intercept and three finite coefficients per horizon");
+            }
+        }
     }
     return {};
 }

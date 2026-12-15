@@ -119,14 +119,21 @@ bool MarketTime::BeforeLastTrade(int date, bool option, std::uint64_t now, std::
     return date == 0 || (now < cutoff && delay < cutoff - now);
 }
 
-bool MarketTime::CanTrade(int date, bool option, std::uint64_t now, std::uint64_t delay) const {
-    if (!BeforeLastTrade(date, option, now, delay)) return false;
-    if (option ? option_continuous_ : continuous_) return true;
+std::optional<std::uint64_t> MarketTime::SessionEnd(int date, bool option, std::uint64_t now) const {
+    const auto cutoff = date ? LastTrade(date, option) : std::numeric_limits<std::uint64_t>::max();
+    if (now >= cutoff) return {};
+    if (option ? option_continuous_ : continuous_) return cutoff;
     const auto day = Day(now);
     const auto time = Time(now);
-    if (!IsTradingDay(day) || time < ToSystem(day, option ? OptionOpen() : settings_.open_minute)) return false;
+    if (!IsTradingDay(day) || time < ToSystem(day, option ? OptionOpen() : settings_.open_minute)) return {};
     const auto left = duration_cast<nanoseconds>(ToSystem(day, option ? OptionClose() : settings_.close_minute) - time);
-    return left.count() > 0 && delay < static_cast<std::uint64_t>(left.count());
+    if (left.count() <= 0) return {};
+    return now + std::min(cutoff - now, static_cast<std::uint64_t>(left.count()));
+}
+
+bool MarketTime::CanTrade(int date, bool option, std::uint64_t now, std::uint64_t delay) const {
+    const auto end = SessionEnd(date, option, now);
+    return end && delay < *end - now;
 }
 
 bool MarketTime::CanLiquidate(int option_expiry, int future_expiry, std::uint64_t now,

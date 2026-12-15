@@ -45,21 +45,9 @@ Quote Prices(const Book* book, double tick) {
     return result;
 }
 
-// CanTrade's delay is measured within the session containing now. Unlike a
-// lookup at now + delay, it is monotonic even across overnight closures.
 std::uint64_t CommonClose(const MarketTime& clock, int option_expiry, int future_expiry, std::uint64_t now) {
-    if (!clock.CanTrade(option_expiry, true, now) || !clock.CanTrade(future_expiry, false, now)) return now;
-    const auto deadline = std::min(clock.LastTrade(option_expiry), clock.LastTrade(future_expiry, false));
-    if (deadline <= now) return now;
-    std::uint64_t low = 0, high = deadline - now;
-    while (high - low > 1) {
-        const auto middle = low + (high - low) / 2;
-        if (clock.CanTrade(option_expiry, true, now, middle) && clock.CanTrade(future_expiry, false, now, middle))
-            low = middle;
-        else
-            high = middle;
-    }
-    return now + high;
+    return std::min(clock.SessionEnd(option_expiry, true, now).value_or(now),
+                    clock.SessionEnd(future_expiry, false, now).value_or(now));
 }
 
 EstimatorObservation Observe(const Leg& leg, const ExpiryNode* expiry, const MarketTime& clock,
@@ -106,7 +94,10 @@ EstimatorObservation Observe(const Leg& leg, const ExpiryNode* expiry, const Mar
 Status EstimatorFeed::Begin(const Config& cfg) {
     config_ = cfg;
     const bool enabled = cfg.estimator.enabled || cfg.run_task == "estimator";
-    if (enabled) clock_.Configure(cfg.market_time);
+    if (enabled) {
+        clock_.Configure(cfg.market_time);
+        tick_size_ = std::stod(cfg.tick_size);
+    }
     const auto directory = std::filesystem::path(cfg.dump_dir.empty() ? "dump" : cfg.dump_dir) / cfg.population_id /
         std::to_string(cfg.slot_id) / "estimator";
     std::error_code error;
@@ -117,7 +108,7 @@ Status EstimatorFeed::Begin(const Config& cfg) {
     // Match the session dump's repeat-run convention while holding its lock.
     // Remove only our known outputs; do not recursively remove user files.
     for (const auto name : {"manifest.json", "instruments.tsv", "observations.tsv", "forecasts.tsv", "scores.tsv",
-                            "metrics_by_option.tsv"}) {
+                            "metrics_by_option.tsv", "metrics_by_future.tsv"}) {
         const auto file = directory / name;
         error.clear();
         if (std::filesystem::is_directory(file, error))
@@ -128,11 +119,15 @@ Status EstimatorFeed::Begin(const Config& cfg) {
     }
     if (!enabled) return {};
     std::ostringstream provenance;
-    provenance << "source_revision=" << TE_SOURCE_REVISION << "\nraw_iv_model=Black76\ndiscount=1\n";
+    provenance << "source_revision=" << TE_SOURCE_REVISION << '\n';
+    if (cfg.estimator.target == "rv") provenance << "raw_rv_price=two_sided_futures_mid\n";
+    else provenance << "raw_iv_model=Black76\ndiscount=1\n";
     WriteConfig(provenance, cfg);
     auto settings = cfg.estimator;
     settings.enabled = true;
-    auto status = journal_.Begin(directory.string(), settings, provenance.str());
+    if (settings.target == "rv") rv_journal_.emplace();
+    auto status = rv_journal_ ? rv_journal_->Begin(directory.string(), settings, provenance.str())
+                              : journal_.Begin(directory.string(), settings, provenance.str());
     begun_ = status.has_value();
     return status;
 }
@@ -142,6 +137,7 @@ Status EstimatorFeed::OnTick(const SlotBooks& books, std::uint64_t now) {
     if (last_tick_ns_ && now < *last_tick_ns_)
         return std::unexpected("estimator feed clock moved backwards");
     last_tick_ns_ = now;
+    if (rv_journal_) return OnRvTick(books, now);
     if (next_sample_ns_ && now < *next_sample_ns_) return {};
     const auto interval = static_cast<std::uint64_t>(config_.estimator.sample_seconds) * kNanosecondsPerSecond;
     const auto remainder = interval - now % interval;
@@ -149,9 +145,8 @@ Status EstimatorFeed::OnTick(const SlotBooks& books, std::uint64_t now) {
         ? now + remainder : std::numeric_limits<std::uint64_t>::max();
     std::vector<Leg> legs;
     legs.reserve(books.books.size());
-    const double tick_size = std::stod(config_.tick_size);
     for (const auto& book : books.books) {
-        if (const auto desc = DescribeEncoded(book.component_id, tick_size))
+        if (const auto desc = DescribeEncoded(book.component_id, tick_size_))
             legs.push_back({&book, desc->tick, desc->kind, desc->expiry, desc->strike});
     }
     const auto chain = BuildChain(legs, true);
@@ -173,7 +168,7 @@ Status EstimatorFeed::OnTick(const SlotBooks& books, std::uint64_t now) {
         const auto pinned = underlying_by_option_.find(leg.book->component_id);
         if (pinned != underlying_by_option_.end()) {
             binding.future = books.Find(pinned->second);
-            const auto description = DescribeEncoded(pinned->second, tick_size);
+            const auto description = DescribeEncoded(pinned->second, tick_size_);
             binding.future_tick = description ? description->tick : 0;
             binding.future_expiry = description ? description->expiry : 0;
         } else if (binding.future) {
@@ -193,9 +188,54 @@ Status EstimatorFeed::OnTick(const SlotBooks& books, std::uint64_t now) {
     return journal_.OnSample(now, observations);
 }
 
+Status EstimatorFeed::SampleRv(std::uint64_t now, std::uint64_t interval) {
+    rv_sample_ = visible_futures_;
+    for (auto& row : rv_sample_) {
+        row.valid_until_ns = clock_.SessionEnd(row.expiry, false, now).value_or(0);
+        if (row.valid_until_ns && row.quote_ns && *row.quote_ns <= now &&
+            !clock_.CanTrade(row.expiry, false, *row.quote_ns, now - *row.quote_ns))
+            row.status = "previous_session_quote";
+    }
+    if (auto status = rv_journal_->OnSample(now, rv_sample_); !status) return status;
+    if (now > std::numeric_limits<std::uint64_t>::max() - interval)
+        return std::unexpected("RV sample timestamp overflow");
+    next_sample_ns_ = now + interval;
+    return {};
+}
+
+Status EstimatorFeed::OnRvTick(const SlotBooks& books, std::uint64_t now) {
+    const auto interval = config_.estimator.sample_seconds * kNanosecondsPerSecond;
+    if (!next_sample_ns_) next_sample_ns_ = now;
+    // Books already contains the arriving tick. Earlier grid points can only use
+    // the snapshot saved from the preceding tick, including its missing sides.
+    while (*next_sample_ns_ < now) {
+        if (auto status = SampleRv(*next_sample_ns_, interval); !status) return status;
+    }
+    visible_futures_.clear();
+    for (const auto& book : books.books) {
+        auto [it, inserted] = future_contracts_.try_emplace(book.component_id);
+        if (inserted) {
+            const auto desc = DescribeEncoded(book.component_id, tick_size_);
+            if (desc && desc->kind == LegKind::Future) {
+                const auto cutoff = clock_.LastTrade(desc->expiry, false);
+                if (cutoff) it->second = FutureContract{desc->expiry, desc->tick, cutoff};
+            }
+        }
+        if (!it->second || now >= it->second->last_trade_ns) continue;
+        const auto& contract = *it->second;
+        const auto quote = Prices(&book, contract.tick);
+        const auto mid = quote.valid(true) ? std::optional(std::midpoint(*quote.bid, *quote.ask)) : std::nullopt;
+        visible_futures_.push_back({.future_id = book.component_id, .expiry = contract.expiry,
+            .last_trade_ns = contract.last_trade_ns, .mid = mid, .quote_ns = QuoteTime(&book),
+            .status = FutureTimestamp(&book, now) ? "future_quote" : "ok"});
+    }
+    if (*next_sample_ns_ == now) return SampleRv(now, interval);
+    return {};
+}
+
 Status EstimatorFeed::Finish(std::uint64_t now) {
     if (!begun_) return {};
-    return journal_.Finish(now);
+    return rv_journal_ ? rv_journal_->Finish() : journal_.Finish(now);
 }
 
 } // namespace te

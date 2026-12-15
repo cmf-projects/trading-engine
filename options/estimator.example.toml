@@ -39,3 +39,10 @@ id = "rolling_60m"
 kind = "rolling"
 window_seconds = 3600
 min_observations = 15
+
+[[estimator.models]]
+id = "mean_reversion_60m_30m"
+kind = "mean_reversion"
+half_life_seconds = 3600           # EWMA anchor fitted to prior observations.
+reversion_half_life_seconds = 1800 # Time for half the distance to the anchor to decay.
+min_observations = 15              # Prior valid observations, excluding the current IV.

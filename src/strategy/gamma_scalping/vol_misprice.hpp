@@ -94,8 +94,10 @@ public:
         std::optional<double> forecast_rv;
         std::optional<double> forecast_error_cost;
         std::optional<double> opening_gain_before_futures;
-        [[nodiscard]] double GainAfterError() const {
-            return pnl ? pnl->advantage() - forecast_error_cost.value_or(0) : NAN;
+        double delta_risk_cost = 0;
+        double post_hedge_delta = NAN;
+        [[nodiscard]] double ConservativeGain() const {
+            return pnl ? pnl->advantage() - forecast_error_cost.value_or(0) - delta_risk_cost : NAN;
         }
     };
     std::optional<ExitDecision> exit_decision;
@@ -196,13 +198,14 @@ private:
     void ManagePortfolio(Target&, const Market&, const Position&, const ExpiryNode*,
                          HedgeForecastMarket, const RawSviSmile*, bool restricted);
     struct PortfolioExitExposure {
-        double gamma = 0, annual_theta = 0, option_liquidation = 0;
+        double gamma = 0, annual_theta = 0, option_liquidation = 0, iv_reversion_pnl = 0;
     };
     ExitDecision SelectAdaptivePortfolioHorizon(const PortfolioExitExposure&, std::span<const HedgeContract>,
                                                  const std::vector<HedgeLegQuantity>&, int futures,
                                                  HedgeForecastMarket, std::uint64_t deadline,
                                                  std::optional<double> opening_cost = {}) const;
     void ResetPortfolio();
+    void ObservePortfolioIv(const std::string& component, double iv, std::uint64_t quote_ns);
     struct AdaptiveReview {
         std::uint64_t minute;
         int option;
@@ -216,8 +219,12 @@ private:
     struct PortfolioQuoteState {
         std::optional<std::uint64_t> bought_ask, sold_bid;
         double last_iv = NAN;
+        std::optional<std::uint64_t> iv_sample_minute;
+        double iv_reference = 0;
+        int iv_samples = 0;
     };
     std::unordered_map<std::string, PortfolioQuoteState> portfolio_quotes_;
+    std::optional<std::uint64_t> portfolio_iv_review_minute_;
     std::string_view portfolio_close_reason_;
     struct Replacement {
         std::string sold;
