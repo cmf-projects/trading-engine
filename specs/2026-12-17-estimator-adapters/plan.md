@@ -11,3 +11,7 @@
 На шаге 3 расширить ForecastError по [D004](decisions.md#d004-причины-отказа-rv). При сборке шага 2 использовать исходный контракт.
 
 **EST-07 принят.** В `src/estimator/model.{cc,hpp}` добавлены MakeIvEstimator и проверка прогрева. Тест `tests/estimator_iv_adapter_test.cc` зарегистрирован в CMake. Независимое ревью завершено, [прошли 3/3 проверки](validation.md#est-07). Следующий шаг — сверить адаптер RV с исходными моделями и проверить fit_rv.
+
+**Повторная проверка EST-08.** По [D005](decisions.md#d005-непредставимый-коэффициент-ewma) уточнить отказ в `rv_model.cc`, добавить регрессию и повторить ревью, CTest и проверку санитайзерами.
+
+**EST-08 принят.** База `580027a` после слияния [PR #28](https://github.com/cmf-projects/trading-engine/pull/28). В `src/estimator/rv_model.{cc,hpp}` добавлены MakeRvEstimator и проверка готовности. В `contract.hpp` добавлены ошибки по D004. В CMake зарегистрирован `tests/estimator_rv_adapter_test.cc`. Замечание по D005 закрыто повторным ревью. [Пройдены 4/4 проверки](validation.md#est-08). Следующий шаг — подготовка наблюдений и полный прогон CTest.

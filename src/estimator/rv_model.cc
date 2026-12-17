@@ -1,10 +1,14 @@
 #include "estimator/rv_model.hpp"
 
+#include "estimator/adapter.hpp"
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+#include <utility>
 
 namespace te {
 namespace {
@@ -321,6 +325,14 @@ void RvEstimator::Observe(double log_return) {
     }, model_);
 }
 
+bool RvEstimator::Ready() const {
+    if (observed_ < min_observations_) return false;
+    if (const auto* ewma = std::get_if<Ewma>(&model_)) return ewma->variance.ready();
+    if (const auto* fs = std::get_if<FastSlow>(&model_)) return fs->current_return && fs->slow.ready();
+    if (const auto* har = std::get_if<Har>(&model_)) return har->windows.Features().has_value();
+    return true;
+}
+
 std::optional<double> RvEstimator::Forecast(int steps) const {
     if (steps <= 0 || observed_ < min_observations_) return {};
     return std::visit([&](const auto& model) -> std::optional<double> {
@@ -329,4 +341,99 @@ std::optional<double> RvEstimator::Forecast(int steps) const {
     }, model_);
 }
 
+namespace estimator {
+namespace {
+
+class RvModel {
+public:
+    using Observation = RvObservation;
+
+    RvModel(EstimatorModelSettings settings, int sample_seconds, std::string future_id)
+        : settings_(std::move(settings)), sample_seconds_(sample_seconds), future_id_(std::move(future_id)),
+          model_(settings_, sample_seconds_),
+          invalid_decay_((settings_.kind == "ewma" || settings_.kind == "fast_slow") &&
+                         EwmaLambda(sample_seconds_, settings_.half_life_seconds) == 0) {}
+
+    FeatureRequirements Requirements() const { return {.log_return = true}; }
+    bool Ready() const { return model_.Ready(); }
+    std::optional<Timestamp> LastObservation() const {
+        if (!last_) return {};
+        return last_->time;
+    }
+
+    bool Observe(const Observation& obs) {
+        if (!obs.log_return || !std::isfinite(*obs.log_return) || obs.future_quote > obs.time) return false;
+        if (last_) {
+            if (obs.time <= last_->time) return false;
+            const auto elapsed = obs.time.ns - last_->time.ns;
+            const auto step = static_cast<std::uint64_t>(Step().count());
+            // Only an explicit gap permits skipping samples on the same grid.
+            if (elapsed % step != 0 || (!gap_until_ && elapsed != step) || gap_until_ > obs.time) return false;
+        }
+        model_.Observe(*obs.log_return);
+        last_ = obs;
+        gap_until_.reset();
+        return true;
+    }
+
+    void OnGap(const GapEvent& gap) {
+        model_.OnGap();
+        if (settings_.kind == "fast_slow") gap_until_ = gap.to;
+        else last_.reset();
+    }
+
+    void Reset() {
+        model_ = RvEstimator(settings_, sample_seconds_);
+        last_.reset();
+        gap_until_.reset();
+    }
+
+    std::expected<RvPrediction, ForecastError> Forecast(const ForecastRequest& req) const {
+        if (req.origin != last_->time) return std::unexpected(ForecastError::UnsupportedOrigin);
+        const auto steps = req.horizon / Step();
+        if (req.horizon % Step() != Duration::zero() || steps > std::numeric_limits<int>::max())
+            return std::unexpected(ForecastError::UnsupportedHorizon);
+        if (const auto& period = settings_.training) {
+            if (period->future_id != future_id_ || period->sample_seconds != sample_seconds_)
+                return std::unexpected(ForecastError::OutsideTrainingScope);
+            if (req.origin.ns < period->until_ns) return std::unexpected(ForecastError::PreTrainingCutoff);
+        }
+        if (settings_.kind == "har") {
+            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(req.horizon).count();
+            if (seconds > std::numeric_limits<int>::max() || !settings_.har_coefficients.contains(static_cast<int>(seconds)))
+                return std::unexpected(ForecastError::MissingCoefficients);
+        }
+        if (gap_until_) return std::unexpected(ForecastError::MissingData);
+        // A zero lambda disables every EWMA update, so warmup cannot finish.
+        if (invalid_decay_) return std::unexpected(ForecastError::NumericalError);
+        const auto value = model_.Forecast(static_cast<int>(steps));
+        if (!value && !Ready()) return std::unexpected(ForecastError::Warmup);
+        if (!value || !std::isfinite(*value) || *value < 0) return std::unexpected(ForecastError::NumericalError);
+        return RvPrediction{*value};
+    }
+
+private:
+    Duration Step() const { return std::chrono::seconds{sample_seconds_}; }
+
+    EstimatorModelSettings settings_;
+    int sample_seconds_;
+    std::string future_id_;
+    RvEstimator model_;
+    bool invalid_decay_;
+    std::optional<Observation> last_;
+    std::optional<Timestamp> gap_until_;
+};
+
+}  // namespace
+
+std::unique_ptr<IEstimator<RvObservation, RvPrediction>>
+MakeRvEstimator(EstimatorModelSettings settings, int sample_seconds, std::string future_id,
+                std::function<Timestamp()> clock) {
+    if (sample_seconds <= 0 || future_id.empty() || !clock)
+        throw std::invalid_argument("RV estimator requires a positive sample interval, future ID and clock");
+    return std::make_unique<EstimatorAdapter<RvModel, std::function<Timestamp()>>>(
+        RvModel(std::move(settings), sample_seconds, std::move(future_id)), std::move(clock));
+}
+
+}  // namespace estimator
 }  // namespace te

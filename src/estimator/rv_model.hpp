@@ -1,11 +1,15 @@
 #pragma once
 
+#include "estimator/contract.hpp"
 #include "estimator/settings.hpp"
 #include "strategy/gamma_scalping/realized_vol.hpp"
 
 #include <array>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -31,6 +35,8 @@ public:
 
     void OnGap();
     void Observe(double log_return);
+    // History only. Scope, training cutoff and horizon are checked at prediction time.
+    [[nodiscard]] bool Ready() const;
     [[nodiscard]] std::optional<double> Forecast(int steps) const;
 
 private:
@@ -129,4 +135,12 @@ private:
     int observed_ = 0;
 };
 
+namespace estimator {
+
+// One instance per future. Model parameters and grid must pass ValidateEstimatorSettings.
+[[nodiscard]] std::unique_ptr<IEstimator<RvObservation, RvPrediction>>
+MakeRvEstimator(EstimatorModelSettings settings, int sample_seconds, std::string future_id,
+                std::function<Timestamp()> clock);
+
+}  // namespace estimator
 }  // namespace te

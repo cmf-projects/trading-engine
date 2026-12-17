@@ -53,7 +53,8 @@ struct GapEvent {
 };
 
 enum class ForecastError {
-    Warmup, MissingData, Stale, UnsupportedHorizon, UnsupportedOrigin, NumericalError
+    Warmup, MissingData, Stale, UnsupportedHorizon, UnsupportedOrigin, NumericalError,
+    OutsideTrainingScope, PreTrainingCutoff, MissingCoefficients
 };
 
 template<class Prediction>
