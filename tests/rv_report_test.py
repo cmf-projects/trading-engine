@@ -41,8 +41,10 @@ class RvReportTest(unittest.TestCase):
                 with (directory / "metrics_by_future.tsv").open() as stream:
                     return list(csv.DictReader(stream, delimiter="\t"))
 
+            # The zero forecast is scored, but excludes its origin from QLIKE for both models.
             rolling, garch = report(0.0)
             self.assertEqual((rolling["n_scored"], garch["n_scored"]), ("3", "2"))
+            self.assertEqual((float(rolling["valid_fraction"]), float(garch["valid_fraction"])), (1, 2 / 3))
             self.assertEqual((rolling["n_common"], garch["n_common"]), ("2", "2"))
             self.assertEqual((rolling["n_common_qlike"], garch["n_common_qlike"]), ("1", "1"))
             self.assertAlmostEqual(float(rolling["mae_variance"]), .1)
@@ -53,13 +55,15 @@ class RvReportTest(unittest.TestCase):
             clipped = report(0.0, "--from-ns", "60000000000", "--until-ns", "180000000000")
             self.assertTrue(all(row["n_forecasts"] == row["n_common"] == "1" for row in clipped))
 
-            # TestRollingZeroWindow residue, converted to a one-step rolling forecast.
-            predicted = float.fromhex("0x1.8p-69") / 3
-            rolling, garch = report(predicted)
-            for row in (rolling, garch):
+            # A real small return from TestRollingZeroWindow still qualifies for QLIKE.
+            predicted = (2 ** -36) ** 2 / 3
+            small = report(predicted)
+            for row, baseline in zip(small, (rolling, garch), strict=True):
+                for field in ("n_forecasts", "n_issued", "n_scored", "valid_fraction"):
+                    self.assertEqual(row[field], baseline[field])
                 self.assertEqual((row["n_common"], row["n_common_qlike"]), ("2", "2"))
-            # The positive residue admits the first origin for both models.
             # The second origin has zero actual variance, so only its log term remains.
+            rolling, garch = small
             expected = (math.log(predicted) + .1 / predicted + math.log(.1)) / 2
             self.assertTrue(math.isclose(float(rolling["qlike"]), expected))
             self.assertAlmostEqual(float(garch["qlike"]), (math.log(.2) + .1 / .2 + math.log(.4)) / 2)

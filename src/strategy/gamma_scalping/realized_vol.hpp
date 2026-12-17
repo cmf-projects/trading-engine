@@ -130,17 +130,17 @@ public:
 
 private:
     [[nodiscard]] std::size_t Oldest() const noexcept;
-    void Recompute() const;
+    void PopOldest();
 
     std::vector<double> squares_;
     std::vector<double> times_;
+    std::vector<double> suffix_sums_;
     std::size_t next_ = 0;
     std::size_t size_ = 0;
+    std::size_t front_size_ = 0;
+    double back_sum_ = 0;
     int expected_ = 0;
     double window_seconds_ = 0;
-    int since_recompute_ = 0;
-    mutable double sum_ = 0;
-    bool time_based_ = false;
 };
 
 [[nodiscard]] double EwmaLambda(double interval_seconds, double half_life_seconds);
