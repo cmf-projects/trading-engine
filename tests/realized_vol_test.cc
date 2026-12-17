@@ -93,23 +93,70 @@ void TestRolling() {
 
 void TestRollingZeroWindow() {
     te::RollingVariance rolling;
-    rolling.ConfigureCount(3);
-    // The last nonzero return leaves one push before the periodic recomputation.
-    const double returns[] = {0.01, 0.002, 0.0, 0.0, 0.0};
-    for (double value : returns) {
-        rolling.Push(0, value);
-    }
-    CHECK(rolling.count() == 3);
-    CHECK(rolling.DirectSum() == 0.0);
-    // EST-02 characterizes the current residue. EST-06 should require exact zero.
-    CHECK(rolling.sum_squares() == 0x1.8p-69);
-
-    // A real variance smaller than that residue must still survive.
     constexpr double tiny = 0x1p-36;
-    rolling.Push(0, tiny);
-    rolling.Push(0, 0.0);
-    CHECK(rolling.DirectSum() == tiny * tiny);
+    for (bool timed : {false, true}) {
+        if (timed) {
+            rolling.ConfigureTime(2.5, 1, 7);
+        } else {
+            rolling.ConfigureCount(3);
+        }
+        double time = 0;
+        for (double value : {0.01, 0.002, 0.0, 0.0, 0.0}) {
+            rolling.Push(time++, value);
+        }
+        CHECK(rolling.count() == 3);
+        CHECK(rolling.is_valid());
+        CHECK(rolling.DirectSum() == 0.0);
+        CHECK(rolling.sum_squares() == 0.0);
+        rolling.Push(time++, tiny);
+        rolling.Push(time++, 0.0);
+        CHECK(rolling.sum_squares() == tiny * tiny);
+        CHECK(rolling.sum_squares() == rolling.DirectSum());
+
+        // The small square is lost in 1 + r² but must survive eviction of 1.
+        // Repeat across ring wraps and different positions in the two parts.
+        for (double small : {tiny, -tiny, 0x1p-537}) {
+            for (double value : {1.0, small, 0.0, 0.0}) {
+                rolling.Push(time++, value);
+            }
+            CHECK(rolling.DirectSum() == small * small);
+            CHECK(rolling.sum_squares() == rolling.DirectSum());
+            rolling.Push(time++, 0.0);
+            CHECK(rolling.sum_squares() == 0.0);
+        }
+    }
+}
+
+void TestRollingExpiryAndReset() {
+    te::RollingVariance rolling;
+    rolling.ConfigureTime(3, 1, 4);
+    for (int i = 0; i < 5; ++i) {
+        rolling.Push(i, 1.0);
+    }
+    rolling.Push(5, 0x1p-36);
+    CHECK(rolling.count() == 4);
+    // Expire three entries across both parts, keeping the exact time boundary.
+    rolling.Push(8, 0.0);
+    CHECK(rolling.count() == 2);
+    CHECK(rolling.coverage() == 2.0 / 3.0);
+    CHECK(!rolling.is_valid());
+    CHECK(rolling.sum_squares() == 0x1p-72);
     CHECK(rolling.sum_squares() == rolling.DirectSum());
+    rolling.Push(12, 0.0);
+    CHECK(rolling.count() == 1);
+    CHECK(rolling.sum_squares() == 0.0);
+
+    rolling.Push(13, 1.0);
+    rolling.Push(16, 2.0);
+    CHECK(rolling.sum_squares() == 5.0);
+    rolling.ConfigureCount(1);
+    CHECK(rolling.count() == 0);
+    CHECK(rolling.sum_squares() == 0.0);
+    rolling.Push(17, 1.0);
+    rolling.Push(18, 0x1p-36);
+    CHECK(rolling.count() == 1);
+    CHECK(rolling.is_valid());
+    CHECK(rolling.sum_squares() == 0x1p-72);
 }
 
 void TestEwma() {
@@ -295,6 +342,7 @@ int main() {
     TestAnnualized();
     TestRolling();
     TestRollingZeroWindow();
+    TestRollingExpiryAndReset();
     TestEwma();
     TestHar();
     TestHorizon();

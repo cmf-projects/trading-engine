@@ -163,25 +163,42 @@ std::size_t RollingVariance::Oldest() const noexcept {
     return (next_ + squares_.size() - size_) % squares_.size();
 }
 
-void RollingVariance::Recompute() const { sum_ = DirectSum(); }
+void RollingVariance::PopOldest() {
+    // Removing by subtraction can leave a residue or erase a smaller live square.
+    // Transfer the back to the front only when the front is empty. Each square
+    // enters this reverse pass at most once.
+    if (front_size_ == 0) {
+        std::size_t index = next_;
+        double sum = 0;
+        for (std::size_t i = 0; i < size_; ++i) {
+            index = index == 0 ? squares_.size() - 1 : index - 1;
+            sum += squares_[index];
+            suffix_sums_[i] = sum;
+        }
+        front_size_ = size_;
+        back_sum_ = 0;
+    }
+    --front_size_;
+    --size_;
+}
 
 void RollingVariance::ConfigureCount(int count) {
     squares_.assign(count > 0 ? static_cast<std::size_t>(count) : 0, 0.0);
-    times_.assign(squares_.size(), 0.0);
+    times_.clear();
+    suffix_sums_.resize(squares_.size());
     next_ = 0;
     size_ = 0;
+    front_size_ = 0;
+    back_sum_ = 0;
     expected_ = count > 0 ? count : 0;
     window_seconds_ = 0;
-    since_recompute_ = 0;
-    sum_ = 0;
-    time_based_ = false;
 }
 
 void RollingVariance::ConfigureTime(double window_seconds, double interval_seconds, int capacity) {
     ConfigureCount(capacity);
     window_seconds_ = window_seconds;
-    time_based_ = window_seconds > 0.0 && interval_seconds > 0.0;
-    if (time_based_) {
+    if (window_seconds > 0.0 && interval_seconds > 0.0) {
+        times_.resize(squares_.size());
         expected_ = std::max(1, static_cast<int>(std::llround(window_seconds / interval_seconds)));
     }
 }
@@ -190,40 +207,24 @@ void RollingVariance::Push(double timestamp, double log_return) {
     if (squares_.empty() || !Finite(timestamp, log_return)) {
         return;
     }
-    const double square = log_return * log_return;
-    if (!time_based_) {
-        if (size_ == squares_.size()) {
-            sum_ -= squares_[next_];
-        } else {
-            ++size_;
-        }
-    } else if (size_ == squares_.size()) {
-        sum_ -= squares_[Oldest()];
-        --size_;
+    if (size_ == squares_.size()) {
+        PopOldest();
     }
-    squares_[next_] = square;
-    times_[next_] = timestamp;
-    next_ = (next_ + 1) % squares_.size();
-    sum_ += square;
-    if (time_based_) {
-        ++size_;
+    if (!times_.empty()) {
         while (size_ > 0 && timestamp - times_[Oldest()] > window_seconds_) {
-            sum_ -= squares_[Oldest()];
-            --size_;
+            PopOldest();
         }
+        times_[next_] = timestamp;
     }
-    ++since_recompute_;
-    if (since_recompute_ >= static_cast<int>(squares_.size())) {
-        Recompute();
-        since_recompute_ = 0;
-    }
+    const double square = log_return * log_return;
+    squares_[next_] = square;
+    back_sum_ += square;
+    next_ = (next_ + 1) % squares_.size();
+    ++size_;
 }
 
 double RollingVariance::sum_squares() const {
-    if (sum_ < 0.0) {
-        Recompute();
-    }
-    return sum_ < 0.0 ? 0.0 : sum_;
+    return front_size_ == 0 ? back_sum_ : suffix_sums_[front_size_ - 1] + back_sum_;
 }
 
 double RollingVariance::DirectSum() const {
