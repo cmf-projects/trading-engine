@@ -4,7 +4,6 @@
 #include "estimator/journal_io.hpp"
 #include "estimator/rv_model.hpp"
 
-#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -23,7 +22,6 @@ using journal_io::Age;
 using journal_io::Json;
 using journal_io::Number;
 using journal_io::SafeText;
-using Clock = std::chrono::steady_clock;
 
 template <typename T>
 void JsonArray(std::ostream& output, const std::vector<T>& values) {
@@ -36,20 +34,14 @@ void JsonArray(std::ostream& output, const std::vector<T>& values) {
     output << ']';
 }
 
-struct Pending {
-    std::uint64_t forecast_id;
-    long double origin_variance;
-    double predicted;
-};
-
 struct Future {
     int expiry;
     std::uint64_t last_trade_ns;
-    std::vector<RvEstimator> models;
+    std::vector<std::unique_ptr<estimator::RvView>> models;
     std::optional<double> previous_mid;
     std::uint64_t previous_close = 0;
-    long double variance = 0;
-    std::map<std::uint64_t, std::vector<Pending>> pending;
+    estimator::SourceTimes times;
+    estimator::RvTargets targets;
 };
 
 }  // namespace
@@ -59,7 +51,10 @@ struct RvJournal::Impl {
     std::filesystem::path directory;
     std::ofstream instruments, observations, forecasts, scores;
     std::map<std::string, Future> futures;
-    std::optional<std::uint64_t> anchor_ns, last_ns;
+    journal_io::Bindings<estimator::RvView> bound;
+    estimator::Evaluator evaluator;
+    estimator::Timestamp clock{};
+    std::optional<std::uint64_t> last_ns;
     std::uint64_t observation_id = 0, forecast_id = 0;
     bool begun = false, finished = false;
     std::string failure;
@@ -86,88 +81,60 @@ struct RvJournal::Impl {
         return "ok";
     }
 
-    void WriteScore(std::uint64_t forecast, std::string_view status,
-                    std::optional<double> actual = {}, std::optional<double> error = {}) {
-        scores << forecast << '\t' << status << '\t';
-        Number(scores, actual);
-        scores << '\t';
-        Number(scores, error);
-        scores << '\n';
+    auto Writer() {
+        return [this](std::uint64_t forecast, std::string_view status, std::optional<estimator::Fact> fact = {},
+                      std::optional<double> error = {}) {
+            scores << forecast << '\t' << status << '\t';
+            if (fact) scores << fact->value;
+            scores << '\t';
+            Number(scores, error);
+            scores << '\t';
+            if (fact) scores << fact->observation_id;
+            journal_io::WriteFactTime(scores, fact);
+        };
     }
 
-    void Settle(Future& future, std::uint64_t now) {
-        auto pending = future.pending.find(now);
-        if (pending == future.pending.end()) return;
-        for (const auto& forecast : pending->second) {
-            const double actual = static_cast<double>(future.variance - forecast.origin_variance);
-            WriteScore(forecast.forecast_id, "scored", actual, forecast.predicted - actual);
-        }
-        future.pending.erase(pending);
-    }
-
-    Status Predict(Future& future, const RvObservation& row, std::uint64_t now, std::string_view origin_status) {
+    Status Predict(Future& future, const RvObservation& row, std::uint64_t now, bool valid, bool has_return) {
+        const auto* external = bound.empty() ? nullptr : &bound.at(row.future_id);
+        const auto times = external ? external->times() : future.times;
         for (const int horizon : settings.horizons_seconds) {
-            const auto delta = horizon * kNanosecondsPerSecond;
-            if (now > std::numeric_limits<std::uint64_t>::max() - delta)
+            if (now > std::numeric_limits<std::uint64_t>::max() - horizon * kNanosecondsPerSecond)
                 return Fail("RV forecast timestamp overflow");
-            const auto target = now + delta;
-            for (std::size_t i = 0; i < future.models.size(); ++i) {
-                const auto& model = settings.models[i];
-                std::optional<double> predicted;
-                std::optional<Clock::duration> elapsed;
-                std::string_view status;
-                if (model.training && model.training->future_id != row.future_id) status = "outside_training_scope";
-                else if (model.training && now < model.training->until_ns) status = "pre_training_cutoff";
-                else if (target >= row.last_trade_ns) status = "expired_before_target";
-                else if (target >= row.valid_until_ns) status = "session_closed_before_target";
-                else if (origin_status != "ok") status = "invalid_observation";
-                else {
-                    const auto start = Clock::now();
-                    predicted = future.models[i].Forecast(horizon / settings.sample_seconds);
-                    elapsed = Clock::now() - start;
-                    if (!predicted) status = "warmup";
-                    else if (!std::isfinite(*predicted) || *predicted < 0) {
-                        predicted.reset();
-                        status = "numerical_error";
-                    } else status = "ok";
-                }
-
+            for (std::size_t i = 0; i < settings.models.size(); ++i) {
+                const auto& model = external ? external->model : *future.models[i];
+                const auto evaluation = evaluator.Request(model, horizon, row, settings.models[i], valid, has_return);
+                const auto predicted = evaluation.Issued();
                 const auto id = ++forecast_id;
-                forecasts << id << '\t' << row.future_id << '\t' << model.id << "\t1\t" << now
-                          << '\t' << target << '\t' << horizon << '\t' << observation_id << '\t';
+                forecasts << id << '\t' << row.future_id << '\t' << settings.models[i].id << "\t1\t" << now
+                          << '\t' << evaluation.target << '\t' << horizon << '\t' << observation_id << '\t';
                 Number(forecasts, predicted);
-                forecasts << '\t' << status << '\t';
-                if (elapsed) forecasts << std::chrono::duration_cast<std::chrono::nanoseconds>(*elapsed).count();
-                forecasts << '\n';
-
-                if (predicted) future.pending[target].push_back({id, future.variance, *predicted});
-                else WriteScore(id, status == "warmup" ? "model_not_ready" : status);
+                forecasts << '\t' << evaluation.status << '\t';
+                if (evaluation.compute_time) forecasts << evaluation.compute_time->count();
+                journal_io::WriteEvaluation(forecasts, evaluation, times);
+                if (predicted) future.targets.Track(evaluation.target, id, *predicted);
+                else Writer()(id, evaluation.ScoreStatus());
             }
         }
         return {};
-    }
-
-    void InvalidatePending(Future& future, std::string_view status) {
-        for (const auto& [target, forecasts] : future.pending) {
-            for (const auto& forecast : forecasts) WriteScore(forecast.forecast_id, status);
-        }
-        future.pending.clear();
     }
 
     Status Ingest(Future& future, const RvObservation& row, std::uint64_t now, bool issue) {
         const std::string status = ObservationStatus(row, now);
         const auto mid = status == "ok" ? row.mid : std::nullopt;
         std::optional<double> ret;
-        if (mid && future.previous_mid && now < future.previous_close) ret = LogReturn(*future.previous_mid, *mid);
-        // Rebase the cumulative sum when there are no live targets that reference it.
-        if (future.pending.empty()) future.variance = 0;
+        if (mid && future.previous_mid && now < future.previous_close)
+            ret = bound.empty() ? LogReturn(*future.previous_mid, *mid) : row.prepared_log_return;
         if (ret) {
-            future.variance += static_cast<long double>(*ret) * *ret;
-            for (auto& model : future.models) model.Observe(*ret);
+            if (!std::isfinite(*ret)) return Fail("invalid RV return: " + row.future_id);
+            future.times = {clock, {}, journal_io::Stamp(row.quote_ns)};
+            for (auto& model : future.models) {
+                if (!model->Observe({clock, ret, estimator::Timestamp{*row.quote_ns}}))
+                    return Fail("RV estimator rejected observation: " + row.future_id);
+            }
         } else if (future.previous_mid) {
-            future.variance = 0;
-            InvalidatePending(future, "gap_in_target");
-            for (auto& model : future.models) model.OnGap();
+            const auto reason = status == "stale_quote" ? estimator::GapReason::StaleQuote
+                                                        : estimator::GapReason::MissingData;
+            for (auto& model : future.models) model->OnGap({reason, {*last_ns}, clock});
         }
         future.previous_mid = mid;
         future.previous_close = row.valid_until_ns;
@@ -180,8 +147,9 @@ struct RvJournal::Impl {
         Number(observations, ret);
         observations << '\n';
 
-        Settle(future, now);
-        if (issue && row.valid_until_ns > now && row.last_trade_ns > now) return Predict(future, row, now, status);
+        future.targets.Advance(now, observation_id, ret, Writer());
+        if (issue && row.valid_until_ns > now && row.last_trade_ns > now)
+            return Predict(future, row, now, status == "ok", ret.has_value());
         return {};
     }
 
@@ -300,8 +268,8 @@ Status RvJournal::Begin(const std::string& directory, const EstimatorSettings& s
         out.instruments << "future_id\texpiry\tlast_trade_ns\n";
         out.observations << "observation_id\tts_ns\tfuture_id\tmid\tquote_age_ms\tvalid_until_ns\tstatus\tlog_return\n";
         out.forecasts << "forecast_id\tfuture_id\testimator_id\tmodel_revision\torigin_ts_ns\ttarget_ts_ns"
-                         "\thorizon_seconds\torigin_observation_id\tpredicted_variance\tstatus\tforecast_compute_ns\n";
-        out.scores << "forecast_id\tscore_status\tactual_variance\terror_variance\n";
+                         "\thorizon_seconds\torigin_observation_id\tpredicted_variance\tstatus\tforecast_compute_ns" << journal_io::kEvaluationColumns;
+        out.scores << "forecast_id\tscore_status\tactual_variance\terror_variance\ttarget_observation_id\tfact_ts_ns\tfact_available_ts_ns\n";
         if (auto status = out.Check(); !status) return status;
         if (auto status = out.WriteManifest(provenance); !status) return out.Fail(status.error());
         out.begun = true;
@@ -311,14 +279,23 @@ Status RvJournal::Begin(const std::string& directory, const EstimatorSettings& s
     }
 }
 
+Status RvJournal::Bind(const std::string& id, const estimator::RvView& model,
+                       estimator::ReadSourceTimes times) {
+    auto& out = *impl_;
+    if (!out.begun || out.finished || out.last_ns || out.settings.models.size() != 1 ||
+        !out.bound.Bind(id, model, std::move(times)))
+        return out.Fail("invalid RV journal binding: " + id);
+    return {};
+}
+
 Status RvJournal::OnSample(std::uint64_t now, std::span<const RvObservation> observations) {
     auto& out = *impl_;
     if (!out.begun || out.finished) return out.Fail("RV journal is not open");
     if (auto status = out.Check(); !status) return status;
     if (out.last_ns && (now <= *out.last_ns || now - *out.last_ns != out.settings.sample_seconds * kNanosecondsPerSecond))
         return out.Fail("RV samples must advance by exactly sample_seconds");
-    if (!out.anchor_ns) out.anchor_ns = now;
-    const bool issue = (now - *out.anchor_ns) % (out.settings.forecast_seconds * kNanosecondsPerSecond) == 0;
+    out.clock = {now};
+    const bool issue = out.evaluator.Due(now, out.settings.forecast_seconds);
 
     std::map<std::string, const RvObservation*> observed;
     for (const auto& row : observations) {
@@ -330,10 +307,17 @@ Status RvJournal::OnSample(std::uint64_t now, std::span<const RvObservation> obs
     }
     for (const auto& [id, row] : observed) {
         auto [it, inserted] = out.futures.try_emplace(id, Future{.expiry = row->expiry,
-            .last_trade_ns = row->last_trade_ns, .models = {}, .previous_mid = {}, .pending = {}});
+            .last_trade_ns = row->last_trade_ns, .models = {}, .previous_mid = {},
+            .times = {}, .targets = {}});
         auto& future = it->second;
         if (inserted) {
-            for (const auto& model : out.settings.models) future.models.emplace_back(model, out.settings.sample_seconds);
+            if (out.bound.empty()) {
+                for (const auto& model : out.settings.models)
+                    future.models.push_back(estimator::MakeRvEstimator(model, out.settings.sample_seconds, id,
+                        [&out] { return out.clock; }));
+            } else if (!out.bound.contains(id)) {
+                return out.Fail("unbound RV instrument: " + id);
+            }
             out.instruments << id << '\t' << future.expiry << '\t' << future.last_trade_ns << '\n';
         } else if (future.expiry != row->expiry || future.last_trade_ns != row->last_trade_ns) {
             return out.Fail("RV instrument metadata changed: " + id);
@@ -343,7 +327,7 @@ Status RvJournal::OnSample(std::uint64_t now, std::span<const RvObservation> obs
         const auto found = observed.find(id);
         if (found != observed.end()) {
             if (auto status = out.Ingest(future, *found->second, now, issue); !status) return status;
-        } else if (future.previous_mid || !future.pending.empty()) {
+        } else if (future.previous_mid || !future.targets.Empty()) {
             const RvObservation missing{.future_id = id, .expiry = future.expiry, .last_trade_ns = future.last_trade_ns,
                 .mid = {}, .quote_ns = {}, .status = "missing_instrument"};
             if (auto status = out.Ingest(future, missing, now, false); !status) return status;
@@ -357,7 +341,7 @@ Status RvJournal::Finish() {
     auto& out = *impl_;
     if (!out.begun) return out.Fail("RV journal was not begun");
     if (out.finished) return out.Check();
-    for (auto& [id, future] : out.futures) out.InvalidatePending(future, "unfinished_horizon");
+    for (auto& [id, future] : out.futures) future.targets.Close("unfinished_horizon", out.Writer());
     for (auto* stream : {&out.instruments, &out.observations, &out.forecasts, &out.scores}) stream->close();
     out.finished = true;
     return out.Check();

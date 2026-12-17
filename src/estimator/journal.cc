@@ -4,14 +4,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <locale>
 #include <map>
-#include <set>
 #include <utility>
 
 namespace te {
@@ -38,12 +36,12 @@ struct Seen {
 struct InstrumentState {
     EstimatorInstrument instrument;
     Seen latest;
-    std::vector<IvEstimator> models;
+    std::vector<std::unique_ptr<estimator::IvView>> models;
     bool metadata_written = false;
 };
 
 struct Pending {
-    std::uint64_t id, target;
+    std::uint64_t id, target, origin_id;
     std::string option_id;
     double predicted, baseline;
 };
@@ -57,7 +55,10 @@ struct EstimatorJournal::Impl {
     std::ofstream instruments, observations, forecasts, scores;
     std::map<std::string, InstrumentState> states;
     std::map<std::uint64_t, std::vector<Pending>> pending;
-    std::optional<std::uint64_t> last_sample, last_forecast;
+    journal_io::Bindings<estimator::IvView> bound;
+    estimator::Evaluator evaluator;
+    std::optional<std::uint64_t> last_sample;
+    estimator::Timestamp clock{};
     std::uint64_t observation_id = 0, forecast_id = 0;
     bool begun = false, finished = false;
     std::string failure;
@@ -99,42 +100,36 @@ struct EstimatorJournal::Impl {
         Number(observations, Age(seen.time, row.underlying_quote_ns));
         observations << '\t' << row.valid_until_ns << '\t' << row.status << '\n';
     }
-    void WriteScore(std::uint64_t id, const Seen* actual, std::optional<double> predicted,
-                    std::optional<double> baseline, const std::string& status) {
+    void WriteScore(std::uint64_t id, std::string_view status, std::optional<double> baseline,
+                    const Seen* candidate = nullptr, std::optional<estimator::Fact> fact = {},
+                    std::optional<double> predicted = {}, std::uint64_t origin_id = 0) {
         scores << id << '\t';
-        if (actual) scores << actual->id;
+        if (candidate) scores << candidate->id;
         scores << '\t';
-        const auto value = actual && status == "scored" ? actual->observation.iv_mid : std::nullopt;
-        Number(scores, value);
+        if (fact) scores << fact->value;
         scores << '\t';
-        if (value && predicted) scores << *predicted - *value;
+        if (fact) scores << fact->Error(*predicted);
         scores << '\t';
-        if (value && predicted) scores << std::abs(*predicted - *value);
+        if (fact) scores << std::abs(fact->Error(*predicted));
         scores << '\t';
         Number(scores, baseline);
         scores << '\t';
-        if (value && baseline) scores << std::abs(*baseline - *value);
-        scores << '\t' << status << '\n';
+        if (fact) scores << std::abs(fact->Error(*baseline));
+        scores << '\t' << status << '\t';
+        if (fact) scores << (fact->observation_id == origin_id);
+        journal_io::WriteFactTime(scores, fact);
     }
     void Settle(std::uint64_t now, bool inclusive) {
         auto end = inclusive ? pending.upper_bound(now) : pending.lower_bound(now);
         for (auto it = pending.begin(); it != end; ++it) {
             for (const auto& forecast : it->second) {
-                const auto& state = states.at(forecast.option_id);
-                const auto& latest = state.latest;
-                const auto max_age = static_cast<std::uint64_t>(settings.max_quote_age_seconds) * kSecond;
-                std::string status = "missing_target_quote";
-                if (state.instrument.expiry_ns && forecast.target >= state.instrument.expiry_ns) {
-                    status = "expired_before_target";
-                } else if (latest.observation.valid_until_ns && forecast.target >= latest.observation.valid_until_ns) {
-                    status = "session_closed";
-                } else if (latest.id && latest.time <= forecast.target && forecast.target - latest.time <= max_age &&
-                           latest.observation.status == "ok" &&
-                           ObservationStatus(latest.observation, forecast.target) == "ok") {
-                    status = "scored";
-                }
-                WriteScore(forecast.id, latest.id && latest.time <= forecast.target ? &latest : nullptr,
-                           forecast.predicted, forecast.baseline, status);
+                const auto& latest = states.at(forecast.option_id).latest;
+                const auto match = estimator::Evaluator::MatchIv(latest.observation, latest.id, latest.time,
+                    forecast.target, now, settings.max_quote_age_seconds);
+                const auto* candidate = latest.id && latest.time <= forecast.target ? &latest : nullptr;
+                if (match) WriteScore(forecast.id, "scored", forecast.baseline, candidate, *match,
+                                      forecast.predicted, forecast.origin_id);
+                else WriteScore(forecast.id, match.error(), forecast.baseline, candidate);
             }
         }
         pending.erase(pending.begin(), end);
@@ -153,7 +148,12 @@ struct EstimatorJournal::Impl {
         auto& state = it->second;
         if (inserted) {
             state.instrument = instrument;
-            for (const auto& config : settings.models) state.models.emplace_back(config);
+            if (bound.empty()) {
+                for (const auto& config : settings.models)
+                    state.models.push_back(estimator::MakeIvEstimator(config, [this] { return clock; }));
+            } else if (!bound.contains(instrument.option_id)) {
+                return Fail("unbound IV instrument: " + instrument.option_id);
+            }
         } else if (state.instrument.symbol != instrument.symbol ||
                    (!state.instrument.underlying_id.empty() && !instrument.underlying_id.empty() &&
                     state.instrument.underlying_id != instrument.underlying_id) ||
@@ -168,10 +168,16 @@ struct EstimatorJournal::Impl {
         state.latest = Seen{.observation = std::move(row), .id = ++observation_id, .time = now};
         WriteObservation(state.latest);
         for (auto& model : state.models) {
-            if (state.latest.observation.status == "ok") {
-                if (!model.Observe(now, *state.latest.observation.iv_mid))
+            const auto& sample = state.latest.observation;
+            if (sample.status == "ok") {
+                if (!model->Observe({clock, sample.iv_mid, estimator::Timestamp{*sample.option_quote_ns},
+                                     estimator::Timestamp{*sample.underlying_quote_ns}}))
                     return Fail("estimator rejected observation: " + state.instrument.option_id);
-            } else model.Reset();
+            } else {
+                const auto reason = sample.status == "stale_quote" ? estimator::GapReason::StaleQuote
+                                                                    : estimator::GapReason::MissingData;
+                model->OnGap({reason, {last_sample.value_or(now)}, clock});
+            }
         }
         return {};
     }
@@ -180,28 +186,29 @@ struct EstimatorJournal::Impl {
             const auto& origin = state.latest;
             if (origin.time != now || origin.observation.status == "missing_instrument" ||
                 (state.instrument.expiry_ns && now >= state.instrument.expiry_ns)) continue;
-            for (const auto& model : state.models) {
+            const auto& row = origin.observation;
+            const auto* external = bound.empty() ? nullptr : &bound.at(id);
+            const auto times = external ? external->times() : estimator::SourceTimes{
+                clock, journal_io::Stamp(row.option_quote_ns), journal_io::Stamp(row.underlying_quote_ns)};
+            for (std::size_t i = 0; i < settings.models.size(); ++i) {
+                const auto& model = external ? external->model : *state.models[i];
                 for (const int horizon : settings.horizons_seconds) {
                     const auto delta = static_cast<std::uint64_t>(horizon) * kSecond;
                     if (now > std::numeric_limits<std::uint64_t>::max() - delta)
                         return Fail("estimator forecast timestamp overflow");
-                    const auto target = now + delta;
-                    auto prediction = model.Forecast(horizon);
-                    std::string status = prediction ? "ok" : "warmup";
-                    if (origin.observation.status != "ok") status = "invalid_observation";
-                    else if (state.instrument.expiry_ns && target >= state.instrument.expiry_ns) status = "expired_before_target";
-                    if (status != "ok") prediction.reset();
+                    const auto evaluation = evaluator.Request(model, horizon, row);
+                    const auto prediction = evaluation.Issued();
                     const auto next_id = ++forecast_id;
-                    forecasts << next_id << '\t' << id << '\t' << model.settings().id << "\t1\t" << now << '\t'
-                              << target << '\t' << horizon << '\t' << origin.id << '\t';
+                    forecasts << next_id << '\t' << id << '\t' << settings.models[i].id << "\t1\t" << now << '\t'
+                              << evaluation.target << '\t' << horizon << '\t' << origin.id << '\t';
                     Number(forecasts, prediction);
-                    forecasts << '\t' << status << '\n';
-                    const auto baseline = origin.observation.status == "ok" ? origin.observation.iv_mid : std::nullopt;
+                    forecasts << '\t' << evaluation.status;
+                    journal_io::WriteEvaluation(forecasts, evaluation, times);
+                    const auto baseline = row.status == "ok" ? row.iv_mid : std::nullopt;
                     if (prediction) {
-                        pending[target].push_back(Pending{next_id, target, id, *prediction, *baseline});
+                        pending[evaluation.target].push_back({next_id, evaluation.target, origin.id, id, *prediction, *baseline});
                     } else {
-                        WriteScore(next_id, nullptr, {}, baseline,
-                                   status == "warmup" ? "model_not_ready" : status);
+                        WriteScore(next_id, evaluation.ScoreStatus(), baseline);
                     }
                 }
             }
@@ -238,9 +245,9 @@ Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSett
         out.observations << "observation_id\tts_ns\toption_id\tunderlying_id\toption_bid\toption_ask\tforward_mid\ttime_to_expiry"
                             "\tiv_bid\tiv_mid\tiv_ask\toption_quote_age_ms\tunderlying_quote_age_ms\tvalid_until_ns\tstatus\n";
         out.forecasts << "forecast_id\toption_id\testimator_id\tmodel_revision\torigin_ts_ns\ttarget_ts_ns"
-                         "\thorizon_seconds\torigin_observation_id\tpredicted_iv\tstatus\n";
+                         "\thorizon_seconds\torigin_observation_id\tpredicted_iv\tstatus" << journal_io::kEvaluationColumns;
         out.scores << "forecast_id\ttarget_observation_id\tactual_iv\terror_iv\tabs_error_iv"
-                      "\tbaseline_predicted_iv\tbaseline_abs_error_iv\tscore_status\n";
+                      "\tbaseline_predicted_iv\tbaseline_abs_error_iv\tscore_status\treused_origin\tfact_ts_ns\tfact_available_ts_ns\n";
         std::ofstream manifest(out.directory / "manifest.json");
         const bool has_mean_reversion = std::ranges::any_of(settings.models, [](const auto& model) {
             return model.kind == "mean_reversion";
@@ -263,7 +270,7 @@ Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSett
             if (i) manifest << ',';
             const auto& model = settings.models[i];
             manifest << "\n    {\"id\": " << Json(model.id) << ", \"kind\": " << Json(model.kind)
-                     << ", \"model_revision\": 1, \"window_seconds\": " << model.window_seconds
+                     << ", \"model_revision\": 1, \"gap_state\": \"reset\", \"window_seconds\": " << model.window_seconds
                      << ", \"half_life_seconds\": " << model.half_life_seconds
                      << ", \"min_observations\": " << model.min_observations;
             if (model.kind == "mean_reversion")
@@ -278,6 +285,15 @@ Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSett
     } catch (const std::filesystem::filesystem_error& error) {
         return out.Fail("estimator journal: " + std::string(error.what()));
     }
+}
+
+Status EstimatorJournal::Bind(const std::string& id, const estimator::IvView& model,
+                              estimator::ReadSourceTimes times) {
+    auto& out = *impl_;
+    if (!out.begun || out.finished || out.last_sample || out.settings.models.size() != 1 ||
+        !out.bound.Bind(id, model, std::move(times)))
+        return out.Fail("invalid IV journal binding: " + id);
+    return {};
 }
 
 Status EstimatorJournal::OnSample(std::uint64_t now_ns, std::span<const EstimatorObservation> observations) {
@@ -297,6 +313,7 @@ Status EstimatorJournal::OnSample(std::uint64_t now_ns, std::span<const Estimato
     }
     // Crossed targets must be scored before ingesting the later snapshot.
     out.Settle(now_ns, false);
+    out.clock = {now_ns};
     for (const auto& [id, state] : out.states) {
         if (!ordered.contains(id) && state.latest.observation.status != "missing_instrument") {
             EstimatorObservation missing;
@@ -309,9 +326,8 @@ Status EstimatorJournal::OnSample(std::uint64_t now_ns, std::span<const Estimato
         if (auto status = out.Ingest(now_ns, std::move(row)); !status) return status;
     }
     out.Settle(now_ns, true);
-    if (!out.last_forecast || now_ns - *out.last_forecast >= static_cast<std::uint64_t>(out.settings.forecast_seconds) * kSecond) {
+    if (out.evaluator.Due(now_ns, out.settings.forecast_seconds)) {
         if (auto status = out.Predict(now_ns); !status) return status;
-        out.last_forecast = now_ns;
     }
     out.last_sample = now_ns;
     return out.Check();
@@ -325,7 +341,7 @@ Status EstimatorJournal::Finish(std::uint64_t now_ns) {
     out.Settle(now_ns, true);
     for (const auto& [target, forecasts] : out.pending) {
         for (const auto& forecast : forecasts)
-            out.WriteScore(forecast.id, nullptr, forecast.predicted, forecast.baseline, "unfinished_horizon");
+            out.WriteScore(forecast.id, "unfinished_horizon", forecast.baseline);
     }
     out.pending.clear();
     for (auto& [id, state] : out.states) out.WriteInstrument(state);

@@ -65,6 +65,7 @@ target_include_directories(te_estimator_settings PUBLIC ${CMAKE_CURRENT_SOURCE_D
 target_compile_options(te_estimator_settings PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(te_estimator
+  src/estimator/evaluator.cc
   src/estimator/journal.cc
   src/estimator/model.cc
   src/estimator/rv_journal.cc
