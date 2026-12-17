@@ -100,6 +100,8 @@ double VarianceScale(const Segments& segments) {
 
 void FitHarModel(EstimatorModelSettings& model, const Segments& segments, const te::EstimatorSettings& settings,
                  double units) {
+    // All horizons share one training period, so only this fit's weights can be saved.
+    model.har_coefficients.clear();
     for (const auto horizon : settings.horizons_seconds) {
         const auto steps = static_cast<std::size_t>(horizon / settings.sample_seconds);
         std::vector<double> design, target;

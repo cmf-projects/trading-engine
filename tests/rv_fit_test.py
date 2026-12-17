@@ -63,21 +63,23 @@ scott_log_variance_var = 0.5
         rng = random.Random(312)
         returns = [rng.gauss(0, 0.001 * (1 + 0.4 * math.sin(index / 9))) for index in range(160)]
 
-        def fit(start, stop, *, outside=0.01, other=0.01):
+        def fit(start, stop, *, outside=0.01, other=0.01, check=True):
             with observations.open("w") as stream:
                 stream.write("future_id\tts_ns\tstatus\tlog_return\n")
                 for index in range(200):
                     value = returns[index] if start <= index < stop else outside
                     stream.write(f"future\t{index * step}\tok\t{value}\n")
                     stream.write(f"other\t{index * step}\tok\t{other}\n")
+            source = config.read_bytes()
             result = subprocess.run([executable, config, observations, "future", str(start * step), str(stop * step)],
-                                    check=True, text=True, capture_output=True)
-            return result.stdout
+                                    check=check, text=True, capture_output=True)
+            assert config.read_bytes() == source, "fit_rv modified the input configuration"
+            return result
 
         def fit_isolated(start, stop):
-            output = fit(start, stop)
-            assert output == fit(start, stop, outside=99), "returns outside training affected the fit"
-            assert output == fit(start, stop, other=99), "another contract affected the fit"
+            output = fit(start, stop).stdout
+            assert output == fit(start, stop, outside=99).stdout, "returns outside training affected the fit"
+            assert output == fit(start, stop, other=99).stdout, "another contract affected the fit"
             return output
 
         fitted = fit_isolated(0, 160)
@@ -104,7 +106,6 @@ scott_log_variance_var = 0.5
             assert count == 1
             config.write_text(updated)
 
-        # EST-01 characterizes the current metadata mismatch for EST-05.
         # Move the cutoff earlier so that retaining 120s could leak future data.
         request_horizons(fitted, [60])
         partial = fit_isolated(20, 120)
@@ -113,18 +114,26 @@ scott_log_variance_var = 0.5
         refit = settings["models"][1]
         assert refit["training"] == {"future_id": "future", "from_ns": 20 * step, "until_ns": 120 * step,
                                      "sample_seconds": 60}
+        assert set(refit["har_coefficients"]) == {"60"}
         assert refit["har_coefficients"]["60"] != har["har_coefficients"]["60"]
-        assert refit["har_coefficients"]["120"] == har["har_coefficients"]["120"]
 
-        # LoadConfig accepts 120s again. A real refit on the advertised period
-        # reproduces 60s but yields different 120s coefficients.
+        # The partial output is valid only for the horizon it trained.
+        config.write_text(partial)
+        assert tomllib.loads(fit(20, 120).stdout)["estimator"]["models"][1] == refit
         request_horizons(partial, [60, 120])
-        restored = tomllib.loads(fit(20, 120))["estimator"]
+        rejected = fit(20, 120, check=False)
+        assert rejected.returncode == 1 and not rejected.stdout
+        assert "HAR requires coefficients for every configured horizon" in rejected.stderr
+
+        # Refit both horizons from the original full configuration on the same interval.
+        config.write_text(fitted)
+        restored = tomllib.loads(fit(20, 120).stdout)["estimator"]
         assert restored["horizons_seconds"] == [60, 120]
         full = restored["models"][1]
         assert full["training"] == refit["training"]
+        assert set(full["har_coefficients"]) == {"60", "120"}
         assert full["har_coefficients"]["60"] == refit["har_coefficients"]["60"]
-        assert full["har_coefficients"]["120"] != refit["har_coefficients"]["120"]
+        assert full["har_coefficients"]["120"] != har["har_coefficients"]["120"]
         for result in (har, refit, full):
             print("HAR", result["training"], result["har_coefficients"])
 
