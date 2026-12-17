@@ -282,7 +282,8 @@ Status RvJournal::Begin(const std::string& directory, const EstimatorSettings& s
 Status RvJournal::Bind(const std::string& id, const estimator::RvView& model,
                        estimator::ReadSourceTimes times) {
     auto& out = *impl_;
-    if (!out.begun || out.finished || out.last_ns || out.settings.models.size() != 1 ||
+    if (!out.begun || out.finished || out.settings.models.size() != 1 ||
+        (out.bound.empty() && !out.futures.empty()) ||
         !out.bound.Bind(id, model, std::move(times)))
         return out.Fail("invalid RV journal binding: " + id);
     return {};

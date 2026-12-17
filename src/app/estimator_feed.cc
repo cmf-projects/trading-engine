@@ -1,5 +1,7 @@
 #include "app/estimator_feed.hpp"
 
+#include "estimator/model.hpp"
+#include "estimator/rv_model.hpp"
 #include "strategy/gamma_scalping/black76.hpp"
 #include "strategy/gamma_scalping/realized_vol.hpp"
 
@@ -101,6 +103,8 @@ EstimatorObservation Observe(const Leg& leg, const ExpiryNode* expiry, const Mar
 } // namespace
 
 Status EstimatorFeed::Begin(const Config& cfg) {
+    if (cfg.run_task == "estimator" && cfg.estimator.models.size() != 1)
+        return std::unexpected("research slot requires one selected estimator model");
     const bool enabled = cfg.estimator.enabled || cfg.run_task == "estimator";
     if (enabled) inputs_.emplace(cfg);
     const auto directory = std::filesystem::path(cfg.dump_dir.empty() ? "dump" : cfg.dump_dir) / cfg.population_id /
@@ -143,11 +147,31 @@ Status EstimatorFeed::OnTick(const SlotBooks& books, std::uint64_t now) {
 }
 
 EstimatorInputs::EstimatorInputs(const Config& cfg)
-    : settings_(cfg.estimator), weekdays_only_(cfg.market_time.weekdays_only), tick_size_(std::stod(cfg.tick_size)) {
+    : settings_(cfg.estimator), research_(cfg.run_task == "estimator"),
+      weekdays_only_(cfg.market_time.weekdays_only), tick_size_(std::stod(cfg.tick_size)) {
     if (settings_.sample_seconds <= 0 || settings_.max_quote_age_seconds < 0)
         throw std::invalid_argument("invalid estimator sample interval or quote age");
     clock_.Configure(cfg.market_time);
     if (cfg.market_time.timezone != "UTC") zone_ = std::chrono::locate_zone(cfg.market_time.timezone);
+}
+
+template<class Model, class Journal>
+Status EstimatorInputs::Attach(const std::string& id, Group<Model>& group, Journal& journal) {
+    if (group.owned) return {};
+    // Forecast after completing this sample, before advancing to the next grid
+    // point. The arriving tick may be later than several RV sample times.
+    const auto clock = [this] { return estimator::Timestamp{previous_sample_ns_.value()}; };
+    if constexpr (std::same_as<Model, Iv>) {
+        group.owned = estimator::MakeIvEstimator(settings_.models.front(), clock);
+        group.requested = group.owned->Requirements().iv_mid;
+    } else {
+        group.owned = estimator::MakeRvEstimator(settings_.models.front(), settings_.sample_seconds, id, clock);
+        group.requested = group.owned->Requirements().log_return;
+    }
+    const auto& times = group.models[group.owned.get()];
+    return journal.Bind(id, *group.owned, [&times] {
+        return estimator::SourceTimes{times.observation, times.option_quote, times.future_quote};
+    });
 }
 
 const ObservationTimes& EstimatorInputs::Bind(const std::string& id, Iv& model) {
@@ -257,12 +281,15 @@ Status EstimatorInputs::Tick(const SlotBooks& books, std::uint64_t now, bool hal
         observations.push_back(Observe(leg, &binding, clock_, now, max_age, close,
             journal || (!halted_ && group->second.requested), computations_));
     }
-    if (journal) {
-        std::ranges::sort(observations, {}, [](const auto& observation) { return observation.instrument.option_id; });
-        return journal->OnSample(now, observations);
-    }
+    if (journal && !research_) return journal->OnSample(now, observations);
     std::unordered_map<std::string, const EstimatorObservation*> samples;
-    for (const auto& row : observations) samples.emplace(row.instrument.option_id, &row);
+    for (const auto& row : observations) {
+        const auto& id = row.instrument.option_id;
+        if (journal) {
+            if (auto status = Attach(id, iv_[id], *journal); !status) return status;
+        }
+        samples.emplace(id, &row);
+    }
     for (auto& [id, group] : iv_) {
         const auto* row = samples[id];
         const bool stale = row && (Stale(row->option_quote_ns, now, max_age) ||
@@ -284,6 +311,7 @@ Status EstimatorInputs::Tick(const SlotBooks& books, std::uint64_t now, bool hal
     }
     previous_sample_ns_ = now;
     halt_since_sample_ = false;
+    if (journal) return journal->OnSample(now, observations);
     return {};
 }
 
@@ -295,13 +323,16 @@ Status EstimatorInputs::SampleRv(std::uint64_t now, std::uint64_t interval, RvJo
             !clock_.CanTrade(row.expiry, false, *row.quote_ns, now - *row.quote_ns))
             row.status = "previous_session_quote";
     }
-    if (journal) {
-        if (auto status = journal->OnSample(now, rv_sample_); !status) return status;
-    } else {
-        std::unordered_map<std::string, const RvObservation*> samples;
-        for (const auto& row : rv_sample_) samples.emplace(row.future_id, &row);
+    if (!journal || research_) {
+        std::unordered_map<std::string, RvObservation*> samples;
+        for (auto& row : rv_sample_) {
+            if (journal) {
+                if (auto status = Attach(row.future_id, rv_[row.future_id], *journal); !status) return status;
+            }
+            samples.emplace(row.future_id, &row);
+        }
         for (auto& [id, group] : rv_) {
-            const auto* row = samples[id];
+            auto* row = samples[id];
             const bool stale = row && Stale(row->quote_ns, now, settings_.max_quote_age_seconds * kNanosecondsPerSecond);
             const bool valid = !halted_ && row && row->status == "ok" && row->valid_until_ns > now &&
                 row->quote_ns && *row->quote_ns <= now && row->mid && !stale;
@@ -310,6 +341,7 @@ Status EstimatorInputs::SampleRv(std::uint64_t now, std::uint64_t interval, RvJo
             if (valid && group.previous_mid && !gap && group.requested) {
                 ++computations_.log_return;
                 ret = LogReturn(*group.previous_mid, *row->mid);
+                row->prepared_log_return = ret;
             }
             group.previous_mid = valid ? row->mid : std::nullopt;
             for (auto& [model, times] : group.models) {
@@ -326,6 +358,9 @@ Status EstimatorInputs::SampleRv(std::uint64_t now, std::uint64_t interval, RvJo
         }
         previous_sample_ns_ = now;
         halt_since_sample_ = false;
+    }
+    if (journal) {
+        if (auto status = journal->OnSample(now, rv_sample_); !status) return status;
     }
     if (now > std::numeric_limits<std::uint64_t>::max() - interval)
         return std::unexpected("RV sample timestamp overflow");
