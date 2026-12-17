@@ -44,6 +44,11 @@ struct EstimatorModelSettings {
     std::vector<int> har_windows_seconds{};
     std::map<int, std::vector<double>> har_coefficients{};
     std::optional<RvTrainingPeriod> training{};
+
+    // Each adapter currently implements exactly one policy.
+    [[nodiscard]] std::string_view GapPolicyName() const {
+        return kind == "fast_slow" ? "hold" : "reset";
+    }
 };
 
 struct EstimatorSettings {
@@ -58,6 +63,8 @@ struct EstimatorSettings {
         {.id = "rolling_60m", .kind = "rolling"},
     };
     std::string target = "iv";
+    // The catalog stays intact for fit_rv. A selected slot holds only this model.
+    std::optional<std::string> model_id{};
 };
 
 [[nodiscard]] constexpr bool UsesRvQuasiLikelihood(std::string_view kind) {

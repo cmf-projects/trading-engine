@@ -1,0 +1,54 @@
+# Start population_venue in backtest-engine first, then run
+# CONFIG=options/estimator-multi.example.toml ./build/listen
+#
+# To migrate a comparison, move the feed fields under [population], keep
+# the shared catalog and give each variant its own slot_id and model_id.
+[population]
+uds_path = "/tmp/cmf-population.sock"
+population_id = "rv-estimator-slots"
+fut_dataset = "data-xeur/june/fut/20260309"
+opt_dataset = "data-xeur/june/opt/20260309"
+class_code = "XEUR"
+sec_code = "FCEU"
+tick_size = "0.0001"
+step_ns = 1000000000
+
+[population.market_time]
+closed_dates = [20260403, 20260406]
+
+[run]
+task = "estimator"
+mode = "frozen"
+dump_dir = "dump"
+workers = 1
+
+[estimator]
+target = "rv"
+sample_seconds = 60
+forecast_seconds = 60
+max_quote_age_seconds = 120
+horizons_seconds = [300, 900, 1800]
+
+[[estimator.models]]
+id = "rolling_60m"
+kind = "rolling"
+gap_policy = "reset"
+window_seconds = 3600
+min_observations = 15
+
+[[estimator.models]]
+id = "strategy_fast_slow"
+kind = "fast_slow"
+gap_policy = "hold"
+window_seconds = 3600
+half_life_seconds = 86400
+reversion_half_life_seconds = 14400
+min_observations = 60
+
+[strategies.rv.variants.rolling]
+slot_id = 1
+estimator.model_id = "rolling_60m"
+
+[strategies.rv.variants.fast_slow]
+slot_id = 2
+estimator.model_id = "strategy_fast_slow"

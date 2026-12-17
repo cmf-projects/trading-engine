@@ -113,6 +113,8 @@ std::expected<void, std::string> ValidateEstimatorSettings(const EstimatorSettin
             }
         }
     }
+    if (settings.model_id && !names.contains(*settings.model_id))
+        return std::unexpected("unknown estimator.model_id: " + *settings.model_id);
     return {};
 }
 

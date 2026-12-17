@@ -17,6 +17,8 @@ dump_dir = "dump"
 workers = 1
 
 [estimator]
+# Choose one catalog entry per slot. See estimator-multi.example.toml for a comparison.
+model_id = "persistence"
 enabled = true    # Also enables journals with run.task = "strategy".
 sample_seconds = 60
 forecast_seconds = 60 # A positive multiple of sample_seconds.
@@ -26,6 +28,7 @@ horizons_seconds = [300, 900, 1800] # Calendar seconds, same contract at target 
 [[estimator.models]]
 id = "persistence"
 kind = "persistence"
+gap_policy = "reset"
 min_observations = 1
 
 [[estimator.models]]

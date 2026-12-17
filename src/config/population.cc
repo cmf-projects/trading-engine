@@ -77,7 +77,8 @@ void ValidatePopulation(const toml::table& population) {
 void ValidateSettings(const toml::table& table, const std::string& path, const std::string& section = {}) {
     static const std::map<std::string, Keys> sections = {
         {"", {"strategy", "hedge_cost", "smile", "estimator", "md_lag_ns", "delta_ns", "impact_lambda"}},
-        {"estimator", {"enabled", "target", "sample_seconds", "forecast_seconds", "max_quote_age_seconds", "horizons_seconds", "models"}},
+        {"estimator", {"enabled", "target", "sample_seconds", "forecast_seconds", "max_quote_age_seconds",
+                       "horizons_seconds", "models", "model_id"}},
         {"strategy", {"entry_mode", "entry_allocation", "staged_entry", "exit_mode", "holding_seconds",
             "portfolio_management", "portfolio_rolling_exit", "portfolio_adaptive_exit", "portfolio_adaptive_entry",
             "portfolio_allow_replacement", "portfolio_liquidate_from_ns",
@@ -136,6 +137,20 @@ void PositiveDecimal(const std::string& text, const std::string& field) {
         throw std::runtime_error(field + " must be a positive decimal string");
 }
 
+// Resolve only executable slots. LoadConfig also serves fit_rv, which fits the full catalog.
+Config ParseSlot(const toml::table& table, bool strict = false) {
+    auto cfg = detail::ParseConfig(table, strict);
+    auto& settings = cfg.estimator;
+    if (settings.model_id) {
+        // ParseConfig has already checked membership and uniqueness.
+        std::erase_if(settings.models, [&](const auto& model) { return model.id != *settings.model_id; });
+    } else if (cfg.run_task == "estimator") {
+        throw std::runtime_error("multiple estimator.models: set estimator.model_id or use one "
+                                 "strategies.<group>.variants.<name> per model with a distinct slot_id");
+    }
+    return cfg;
+}
+
 Config Expand(const toml::table& shared, const toml::table& parent, toml::table variant,
               const std::string& mode, const std::string& task, const std::string& dump_dir, const std::string& strategy_name,
               const std::string& variant_name, std::uint32_t id) {
@@ -161,7 +176,7 @@ Config Expand(const toml::table& shared, const toml::table& parent, toml::table 
         dynamics.insert("model_path", (fs::path(dump_dir) / String(shared, "population_id", "population") /
             std::to_string(id) / "smile_dynamics.json").string());
     }
-    Config cfg = detail::ParseConfig(effective, true);
+    Config cfg = ParseSlot(effective, true);
     cfg.slot_id = id;
     cfg.strategy_name = strategy_name;
     cfg.variant_name = variant_name;
@@ -258,7 +273,7 @@ toml::table EffectivePopulationTable(const PopulationConfig& population) {
 PopulationConfig LoadPopulationConfig(const std::string& path) {
     auto root = detail::ReadToml(path);
     if (!root.contains("population") && !root.contains("strategies")) {
-        PopulationConfig result{{detail::ParseConfig(root)}, false};
+        PopulationConfig result{{ParseSlot(root)}, false};
         if (const auto* run = root["run"].as_table())
             result.workers = (*run)["workers"].value_or(std::uint32_t{0});
         return result;
