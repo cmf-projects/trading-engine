@@ -214,6 +214,7 @@ endfunction()
 
 te_test(estimator_contract)
 target_include_directories(estimator_contract_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+te_test(estimator_iv_adapter te_estimator)
 te_test(estimator_journal te_estimator)
 te_test(estimator_feed te_app)
 set_tests_properties(estimator_feed PROPERTIES TIMEOUT 20)
