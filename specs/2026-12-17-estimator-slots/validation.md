@@ -3,7 +3,7 @@
 По [общим сценариям](../2026-12-16-estimators/validation.md) и карточкам. Для каждого тикета отдельный каталог сборки. Сравнить `ctest -N` с фактическим списком и включить новые тесты.
 
 1. EST-12. Запустить `ctest --test-dir <build12> -R '^(estimator_feed|estimator_journal|multi_feed|feed_exit|config)$' --output-on-failure`. Проверить общую ленту с одним и двумя слотами, изоляцию моделей и инструментов, времена, разрывы, файлы и происхождение параметров, отсутствие заявок и исполнений, сохранность стратегии и журнала. Результаты [ниже](#est-12).
-2. EST-13. Запустить `ctest --test-dir <build13> -R '^(multi_feed|multi_market|estimator_feed|estimator_journal|feed_exit)$' --output-on-failure`. Сверить готовность, времена, статусы, значения, факты, ошибки и причины пропусков. Проверить нулевые заявки, перестановку, контроль видимости, лишнюю и пропущенную строки. Полный CTest после интеграции. Ожидает EST-12.
+2. EST-13. Запустить `ctest --test-dir <build13> -R '^(multi_feed|multi_market|estimator_feed|estimator_journal|feed_exit)$' --output-on-failure`. Сверить готовность, времена, статусы, значения, факты, ошибки и причины пропусков. Проверить нулевые заявки, перестановку, контроль видимости, лишнюю и пропущенную строки. Полный CTest после интеграции. См. [результаты](#est-13).
 
 База EST-12 проверена по GitHub и `git fetch origin dev`. PR #32 слит, расхождений дерева с версией EST-11 нет. Для Linux выделены каталоги `/work/est12` и `/work/est13`. Для RV проверить время каждого шага при пропусках по [D002](decisions.md#d002-передача-времени-и-состояния-в-журналы).
 
@@ -37,3 +37,42 @@ ctest --test-dir build-est-12 --no-tests=error --output-on-failure -R '^(estimat
 ### Интеграция EST-12
 
 После D005 полная сборка рабочего дерева `cmake --build /work -j 4`, `ctest --test-dir /work -N` и `OMP_NUM_THREADS=2 ctest --test-dir /work --output-on-failure --no-tests=error -j 2` прошли. Выполнены 39 из 39 тестов за 116,65 с, включая проверки Python и Node.js. Пропущенных тестов нет.
+
+## EST-13
+
+База f5951fe включает EST-12. Дополнительный тест [estimator_population](../../tests/estimator_population_test.cc) реализует [D006](decisions.md#d006-сверка-журналов-по-содержимому). Первые 6/6 проверок прошли на собранных вручную настройках, но ревью выявило ложную несовместимость при загрузке из TOML. Многослотовый конфиг добавляет служебные поля для стратегии. По [D007](decisions.md#d007-условия-сравнения-в-штатных-конфигурациях) оба варианта проходят через WritePopulationConfig и LoadPopulationConfig. Повторное независимое ревью подтвердило исправление.
+
+### Повторение и образцы для EST-18
+
+Linux arm64, GCC 14.2, Debug, Ninja, локальный wire-engine. Снимок исходников в `/work/src13`, сборка в `/work/est13`. Для воспроизведения из корня проекта указать новый короткий путь к каталогу образцов, поскольку внутри создаётся Unix-сокет. Обычный CTest использует временный каталог.
+
+```sh
+cmake -S . -B build-est-13 -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-est-13 -j 4 --target multi_feed_test multi_market_test estimator_feed_test estimator_journal_test feed_exit_test estimator_population_test
+ctest --test-dir build-est-13 -N -R '^(multi_feed|multi_market|estimator_feed|estimator_journal|feed_exit|estimator_population)$'
+ctest --test-dir build-est-13 --no-tests=error --output-on-failure -R '^(multi_feed|multi_market|estimator_feed|estimator_journal|feed_exit|estimator_population)$'
+ctest --test-dir build-est-13 -R '^estimator_population$' --repeat until-fail:20 --output-on-failure
+build-est-13/estimator_population_test build-est-13/samples
+```
+
+После исправления в списке CTest и в прогоне совпали все 6 тестов, 6/6 прошли. Сверка прошла 20 раз подряд. В каталоге образцов лежат пять TOML и файлы `<запуск>/<слот>/estimator/{manifest.json,instruments.tsv,observations.tsv,forecasts.tsv,scores.tsv}`.
+
+Синтетическая лента RunFeed начинается 11 июня 2026 года в 10:00 UTC. На 11 минутных тиках доступны два фьючерса и два опциона. В 10:05 обновлений нет, предел возраста котировок 10 с. Прогрев требует двух наблюдений. Во всех пяти запусках получено по одному Advance на тик, заявок и исполнений нет. Тестовый источник сам задаёт задержку. Внешний venue и рыночные данные не использовались.
+
+| Модель | Одиночный слот | population | permuted | Наблюдений на слот | Строк прогнозов на слот | С фактом за 60 с / 120 с |
+|---|---|---|---|---:|---:|---:|
+| IV EWMA | single-iv/1 | 1 | 2 | 22 | 44 | 12 / 10 |
+| RV rolling | single-rv/1 | 2 | 3 | 22 | 44 | 8 / 4 |
+| Сосед RV EWMA | — | 3 | 1 | 22 | 44 | 8 / 4 |
+
+Готовность, статусы, времена, значения, факты, ошибки и причины пропусков совпали. В `delayed/1` и `delayed/2` задержка 60 с убрала первые два наблюдения каждого слота. Из 40 строк на слот с фактом остались 18 IV и 8 RV. Сверка отклонила оба запуска с изменённой видимостью. Проверены успешная перенумерация с перестановкой строк и отказ при дубликате, пропуске оценки, добавлении или потере пары прогноз–оценка и подмене ссылки на наблюдение факта.
+
+Для дополнительного контроля отдельно прочитаны все 10 журналов, 432 строки прогнозов и столько же оценок. Для 152 оценок со статусом scored пересчитаны факты из iv_mid либо суммы квадратов log_return и ошибки прогноз минус факт. Расхождений нет. Штатные [IV](../../scripts/estimator_report.py) и [RV](../../scripts/rv_report.py) отчёты успешно сформированы для всех журналов.
+
+### Передача EST-16
+
+В [estimator_comparison.hpp](../../tests/estimator_comparison.hpp) использовать `te::test::comparison::Read` для каталога `estimator/` и `Compare` для двух результатов одного и того же эстиматора. Проверяются одинаковые входы и параметры. Локальные ссылки раскрываются до ключей контрактов, времени, горизонта и цели. Время вычисления прогноза может различаться. Для ансамбля сравнивать его итоговый журнал между запусками, диагностику участников вести отдельно.
+
+### Интеграция EST-13
+
+После D007 выполнены `cmake --build /work -j 4`, `ctest --test-dir /work -N` и `OMP_NUM_THREADS=2 ctest --test-dir /work --output-on-failure --no-tests=error -j 2` в Linux на полном дереве. Список и прогон совпали. Все 40 тестов прошли за 116,21 с. Пропущенных проверок нет.
