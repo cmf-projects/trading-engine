@@ -1,5 +1,6 @@
 #pragma once
 
+#include "estimator/evaluator.hpp"
 #include "estimator/settings.hpp"
 
 #include <cstdint>
@@ -46,6 +47,11 @@ public:
     // Refuses existing journal files. The caller owns the session directory lock.
     [[nodiscard]] std::expected<void, std::string> Begin(const std::string& directory,
         const EstimatorSettings& settings, const std::string& provenance = {});
+    // Optional single-model path. Bind before the first sample. The engine
+    // owns the model and callback sources through Finish. It updates them
+    // before each OnSample. A binding is unique by both model and instrument.
+    [[nodiscard]] std::expected<void, std::string> Bind(const std::string& id, const estimator::IvView& model,
+                                                         estimator::ReadSourceTimes times);
     [[nodiscard]] std::expected<void, std::string> OnSample(std::uint64_t now_ns,
         std::span<const EstimatorObservation> observations);
     [[nodiscard]] std::expected<void, std::string> Finish(std::uint64_t now_ns);

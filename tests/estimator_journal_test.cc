@@ -219,6 +219,15 @@ void IntegratedVarianceTargets() {
     CHECK(Near(at(60, 60, "garch").at("predicted_variance"), first));
     CHECK(Near(at(60, 120, "garch").at("predicted_variance"), first + .00001 + .7 * first));
     CHECK(Near(score(60, 60, "garch").at("actual_variance"), .0004));
+    CHECK(score(60, 60, "garch").at("target_observation_id") == "3");
+    CHECK(score(60, 60, "garch").at("fact_ts_ns") == std::to_string(120*S));
+    CHECK(score(60, 60, "garch").at("fact_available_ts_ns") == std::to_string(120*S));
+    CHECK(at(300, 60, "fast_slow").at("model_status") == "missing_data");
+    CHECK(at(300, 60, "fast_slow").at("last_observation_ts_ns") == std::to_string(180*S));
+    CHECK(at(300, 60, "fast_slow").at("future_quote_age_ns") == std::to_string(120*S));
+    CHECK(at(300, 60, "fast_slow").at("origin_ts_ns") == std::to_string(300*S));
+    CHECK(at(300, 60, "fast_slow").at("predicted_variance").empty());
+    CHECK(score(120, 120, "fast_slow").at("fact_available_ts_ns").empty());
     for (const auto& model : settings.models) {
         CHECK(Near(score(60, 120, model.id).at("actual_variance"), .0013));
         CHECK(score(120, 120, model.id).at("score_status") == "gap_in_target");
@@ -504,15 +513,21 @@ void CrossedTargetUsesPastOnly() {
         const auto& score = ById(scores, id);
         CHECK(score.at("score_status") == "scored");
         CHECK(score.at("target_observation_id") == origin(id));
+        CHECK(score.at("reused_origin") == "1");
         CHECK(Near(score.at("error_iv"), 0));
         CHECK(Near(score.at("baseline_abs_error_iv"), 0));
     }
+    CHECK(ById(scores, "1").at("fact_ts_ns") == "0");
+    CHECK(ById(scores, "1").at("fact_available_ts_ns") == std::to_string(120*S));
+    CHECK(ById(scores, "4").at("fact_available_ts_ns") == std::to_string(420*S));
     CHECK(Near(ById(scores, "1").at("actual_iv"), .20));
     CHECK(Near(ById(scores, "4").at("actual_iv"), .23));
 
     // A snapshot exactly at 210s is already visible for the second score.
     const auto& on_time = ById(scores, "2");
     CHECK(on_time.at("score_status") == "scored");
+    CHECK(on_time.at("reused_origin") == "0");
+    CHECK(on_time.at("fact_ts_ns") == on_time.at("fact_available_ts_ns"));
     CHECK(on_time.at("target_observation_id") == origin("3"));
     CHECK(on_time.at("target_observation_id") != origin("2"));
     CHECK(Near(on_time.at("actual_iv"), .22));
@@ -524,6 +539,7 @@ void CrossedTargetUsesPastOnly() {
     CHECK(stale.at("target_observation_id") == origin("3"));
     CHECK(stale.at("score_status") == "missing_target_quote");
     CHECK(stale.at("actual_iv").empty());
+    CHECK(stale.at("fact_available_ts_ns").empty() && stale.at("reused_origin").empty());
     CHECK(stale.at("error_iv").empty());
     CHECK(stale.at("baseline_abs_error_iv").empty());
 }
@@ -640,6 +656,111 @@ void IdentityAndCadence() {
     CHECK(Read(directory, "forecasts.tsv").size() == 2);
 }
 
+void BoundIvAndConsumerRefusal() {
+    using namespace te::estimator;
+    using namespace std::chrono_literals;
+    Directory directory("bound-iv");
+    auto settings = Settings();
+    settings.horizons_seconds = {60, 180};
+    Timestamp now{60*S};
+    auto model = MakeIvEstimator(settings.models.front(), [&] { return now; });
+    te::EstimatorJournal journal;
+    CHECK(journal.Begin(directory.path.string(), settings));
+    const SourceTimes times{now, Timestamp{50*S}, Timestamp{57*S}};
+    CHECK(journal.Bind("option", *model, [&] { return times; }));
+    auto row = Observation(now.ns, .25);
+    row.instrument.expiry_ns = 240*S;
+    row.option_quote_ns = 50*S;
+    row.underlying_quote_ns = 57*S;
+    CHECK(model->Observe({now, row.iv_mid, Timestamp{50*S}, Timestamp{57*S}}));
+
+    Evaluator evaluator;
+    CHECK(evaluator.Due(now.ns, 60));
+    CHECK(!evaluator.Due(now.ns, 60));
+    CHECK(!evaluator.Due(120*S - 1, 60));
+    CHECK(evaluator.Request(*model, 60, row).Issued() == .25);
+    Sample(journal, now.ns, row);
+    CHECK(evaluator.Request(*model, 60, row).Issued() == .25);
+    CHECK(model->Forecast(180s).prediction.value().iv == .25);
+
+    // The engine skipped a model update. The previous good forecast cannot
+    // be published a second time under the new interval.
+    now = {120*S};
+    row = Observation(now.ns, .4);
+    row.instrument.expiry_ns = 240*S;
+    Sample(journal, now.ns, row);
+    CHECK(model->Forecast(60s).last_observation == Timestamp{60*S});
+    CHECK(journal.Finish(now.ns));
+    const auto forecasts = Read(directory, "forecasts.tsv");
+    const auto scores = Read(directory, "scores.tsv");
+    CHECK(forecasts.size() == 4 && scores.size() == 4);
+    const auto& issued = forecasts.at(0);
+    CHECK(issued.at("request_ts_ns") == std::to_string(60*S));
+    CHECK(issued.at("observation_age_ns") == "0");
+    CHECK(issued.at("option_quote_age_ns") == std::to_string(10*S));
+    CHECK(issued.at("future_quote_age_ns") == std::to_string(3*S));
+    CHECK(issued.at("model_origin_ts_ns") == issued.at("origin_ts_ns"));
+    CHECK(issued.at("model_target_ts_ns") == issued.at("target_ts_ns"));
+    CHECK(issued.at("consumer_status") == "accepted");
+    CHECK(Near(ById(scores, "1").at("error_iv"), -.15));
+    const auto& refused = forecasts.at(1);
+    CHECK(refused.at("model_status") == "ok" && Near(refused.at("model_prediction"), .25));
+    CHECK(refused.at("consumer_status") == "expired_before_target" && refused.at("predicted_iv").empty());
+    CHECK(ById(scores, "2").at("error_iv").empty());
+    CHECK(forecasts.at(2).at("model_origin_ts_ns") == std::to_string(60*S));
+    CHECK(forecasts.at(2).at("origin_ts_ns") == std::to_string(120*S));
+    CHECK(forecasts.at(2).at("predicted_iv").empty());
+    CHECK(forecasts.at(2).at("consumer_status") == "interval_mismatch");
+    CHECK(forecasts.at(2).at("option_quote_age_ns") == std::to_string(70*S));
+    CHECK(forecasts.at(2).at("future_quote_age_ns") == std::to_string(63*S));
+    Directory other("duplicate-binding");
+    te::EstimatorJournal invalid;
+    CHECK(invalid.Begin(other.path.string(), settings));
+    CHECK(invalid.Bind("one", *model, [&] { return times; }));
+    CHECK(!invalid.Bind("two", *model, [&] { return times; }));
+}
+
+void BoundRvPreparedReturns() {
+    using namespace te::estimator;
+    using namespace std::chrono_literals;
+    Directory directory("bound-rv");
+    auto settings = Settings();
+    settings.target = "rv";
+    settings.models = {{.id = "rolling", .kind = "rolling", .window_seconds = 60, .min_observations = 1}};
+    Timestamp now{0};
+    auto model = MakeRvEstimator(settings.models.front(), 60, "future", [&] { return now; });
+    te::RvJournal journal;
+    CHECK(journal.Begin(directory.path.string(), settings));
+    SourceTimes times;
+    CHECK(journal.Bind("future", *model, [&] { return times; }));
+    const auto sample = [&](int time, std::optional<double> ret) {
+        now = {time*S};
+        // A constant mid distinguishes using the supplied return from recomputing it.
+        const te::RvObservation row{.future_id = "future", .expiry = 20300101, .last_trade_ns = 600*S,
+            .valid_until_ns = 600*S, .mid = 100, .quote_ns = now.ns, .prepared_log_return = ret};
+        if (ret) {
+            CHECK(model->Observe({now, ret, now}));
+            times = {now, {}, now};
+        }
+        CHECK(journal.OnSample(now.ns, std::span(&row, 1)));
+    };
+    sample(0, {});
+    sample(60, .01);
+    sample(120, .02);
+    sample(180, {});
+    CHECK(model->Forecast(60s).last_observation == Timestamp{120*S});
+    CHECK(journal.Finish());
+    const auto forecasts = Read(directory, "forecasts.tsv");
+    const auto scores = Read(directory, "scores.tsv");
+    CHECK(forecasts.size() == 4 && scores.size() == 4);
+    CHECK(Near(ById(forecasts, "2").at("predicted_variance"), .0001));
+    CHECK(Near(ById(scores, "2").at("actual_variance"), .0004));
+    CHECK(ById(scores, "3").at("score_status") == "gap_in_target");
+    CHECK(ById(forecasts, "4").at("model_origin_ts_ns") == std::to_string(120*S));
+    CHECK(ById(forecasts, "4").at("predicted_variance").empty());
+    CHECK(ById(forecasts, "4").at("future_quote_age_ns") == std::to_string(60*S));
+}
+
 void BadInputsAndIo() {
     auto settings = Settings();
     settings.models.push_back(settings.models.front());
@@ -700,6 +821,8 @@ int main() {
     TargetInLaterSession();
     ZeroAndWarmupReset();
     IdentityAndCadence();
+    BoundIvAndConsumerRefusal();
+    BoundRvPreparedReturns();
     BadInputsAndIo();
     if (failures) std::cerr << failures << " failures\n";
     return failures ? 1 : 0;

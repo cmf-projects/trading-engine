@@ -1,5 +1,6 @@
 #pragma once
 
+#include "estimator/evaluator.hpp"
 #include "estimator/settings.hpp"
 
 #include <cstdint>
@@ -19,6 +20,8 @@ struct RvObservation {
     std::optional<double> mid;
     std::optional<std::uint64_t> quote_ns;
     std::string status = "ok";
+    // Only with Bind. Missing means no return on this step, including a rebase.
+    std::optional<double> prepared_log_return{};
 };
 
 // Each sample represents the same grid point for every futures contract.
@@ -33,6 +36,11 @@ public:
 
     [[nodiscard]] std::expected<void, std::string> Begin(const std::string& directory,
         const EstimatorSettings& settings, const std::string& provenance = {});
+    // Optional single-model path. Bind before the first sample. The engine
+    // owns the model and callback sources through Finish. It updates them
+    // before each OnSample. A binding is unique by both model and instrument.
+    [[nodiscard]] std::expected<void, std::string> Bind(const std::string& id, const estimator::RvView& model,
+                                                         estimator::ReadSourceTimes times);
     [[nodiscard]] std::expected<void, std::string> OnSample(std::uint64_t now,
         std::span<const RvObservation> observations);
     [[nodiscard]] std::expected<void, std::string> Finish();
