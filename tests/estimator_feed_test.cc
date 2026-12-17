@@ -1,6 +1,8 @@
 #include "feed_fixture.hpp"
 #include "app/estimator_feed.hpp"
 #include "estimator/adapter.hpp"
+#include "estimator/model.hpp"
+#include "estimator/rv_model.hpp"
 #include "log/log.hpp"
 
 #include <algorithm>
@@ -107,6 +109,78 @@ void Replay(const std::filesystem::path& root) {
     }
 }
 
+void IsolatedIvSlots(const std::filesystem::path& root) {
+    auto cfg = Config(root, "iv-slots");
+    cfg.market_time.open_minute = 9 * 60;
+    cfg.market_time.close_minute = 17 * 60;
+    cfg.estimator.models = {{.id = "iv", .kind = "ewma", .min_observations = 2}};
+    cfg.strategy_name = "iv";
+    cfg.variant_name = "early";
+    te::PopulationConfig population;
+    population.multi = true;
+    population.workers = 2;
+    population.slots.push_back(cfg);
+    cfg.slot_id = 2;
+    cfg.variant_name = "late";
+    cfg.md_lag_ns = kSecond;
+    population.slots.push_back(cfg);
+    const auto start = te::CalendarDays(20260611) * 86400 * kSecond + 36000 * kSecond;
+    const auto result = te::test::RunFeedFixture(population, cfg.uds_path, cfg.population_id,
+        [&](SpscBus& bus, const auto& receive, const auto& payload) {
+            BusOpen open;
+            Require(receive() == BusMsgType::Open && DecodeBusOpen(payload.data(), payload.size(), open)
+                    && open.slots.size() == 2, "IV slots Open");
+            const auto late = std::ranges::find(open.slots, 2u, &BusSlotConfig::slot_id);
+            Require(late != open.slots.end() && late->md_lag_ns == kSecond, "lost slot visibility");
+            Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(MakeBusOpenOk(cfg.population_id, 2))), "OpenAck");
+            // Both sessions start with fresh books. There is no intervening closed-session tick.
+            for (int i = 0; i < 4; ++i) {
+                BusTick tick{};
+                tick.pop_ts_ns = start + (i / 2 * 86400 + i % 2 * 60) * kSecond;
+                const BusBookUpdate future{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 5}}, {{{100, 0}, 5}}};
+                if (!i) {
+                    tick.books = {future};
+                    tick.n_books = 1;
+                }
+                for (auto id : {2u, 1u}) {
+                    BusSlotTick slot{};
+                    slot.slot_id = id;
+                    if (i) slot.books.push_back(future);
+                    if (id == 1 || i % 2)
+                        slot.books.push_back({kCall, BusBookPatchKind::Keyframe, {{{1, 0}, 5}}, {{{1, 0}, 5}}});
+                    if (id == 1 && i)
+                        slot.books.push_back({kPut, BusBookPatchKind::Keyframe, {{{2, 0}, 5}}, {{{2, 0}, 5}}});
+                    slot.n_books = static_cast<std::uint32_t>(slot.books.size());
+                    tick.slots.push_back(std::move(slot));
+                }
+                Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)) && receive() == BusMsgType::Advance,
+                        "research slots emitted an order or failed");
+            }
+            Require(bus.TrySend(BusMsgType::End, {}) && receive() == BusMsgType::Close, "IV slots Close");
+        });
+    Require(result.ok && !result.orders && !result.trades && result.ticks == 4, "IV slots: " + result.error);
+    for (const auto& slot : population.slots) {
+        const auto dir = root / cfg.population_id / std::to_string(slot.slot_id);
+        Require(Read(dir / "summary.txt").contains("\nfills 0\n"), "research fills");
+        const auto forecasts = Read(dir / "estimator" / "forecasts.tsv");
+        std::istringstream rows(forecasts);
+        std::string line, calls, puts;
+        std::getline(rows, line);
+        while (std::getline(rows, line)) {
+            const char state = line.contains("\tok\taccepted\t") ? 'A'
+                : line.contains("\twarmup\tmodel_refusal\t") ? 'W'
+                : line.contains("\tinvalid_observation\t") ? 'I' : '?';
+            if (line.contains(kCall)) calls += state;
+            else if (line.contains(kPut)) puts += state;
+            else Require(false, "unknown option");
+        }
+        if (slot.slot_id == 1)
+            Require(calls == "WAWA" && puts == "WWA", "per-contract warmup or overnight reset failed");
+        else
+            Require(calls == "WIW" && puts.empty(), "neighbor leaked a quote or model state");
+    }
+}
+
 void RvGridUsesOnlyVisibleQuotes(const std::filesystem::path& root) {
     auto cfg = Config(root, "rv-feed");
     cfg.estimator.target = "rv";
@@ -115,6 +189,8 @@ void RvGridUsesOnlyVisibleQuotes(const std::filesystem::path& root) {
     te::MarketTime clock;
     clock.Configure(cfg.market_time);
     const auto start = clock.Expiry(20260615) - 3600 * kSecond;
+    cfg.estimator.models.front().training = te::RvTrainingPeriod{kFuture, 60, start - 60 * kSecond, start};
+    constexpr auto late = "FCEU_20260616";
     const auto result = te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
         [&](SpscBus& bus, const auto& receive, const auto&) {
             Require(receive() == BusMsgType::Open, "RV Open");
@@ -129,6 +205,8 @@ void RvGridUsesOnlyVisibleQuotes(const std::filesystem::path& root) {
                     {kFuture, BusBookPatchKind::Keyframe, {{mid, 5}}, {{mid, 5}}},
                     {kCall, BusBookPatchKind::Keyframe, {{{1, 0}, 5}}, {{{1, 0}, 5}}},
                 };
+                if (seconds >= 90)
+                    slot.books.push_back({late, BusBookPatchKind::Keyframe, {{{90, 0}, 5}}, {{{90, 0}, 5}}});
                 slot.n_books = static_cast<std::uint32_t>(slot.books.size());
                 tick.slots.push_back(std::move(slot));
                 Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "RV Tick");
@@ -144,9 +222,167 @@ void RvGridUsesOnlyVisibleQuotes(const std::filesystem::path& root) {
     Require(observed.find(grid + "\t" + kFuture + "\t100\t60000\t") != std::string::npos,
             "first crossed grid point used a future quote or lost the visible book");
     Require(observed.find(kCall) == std::string::npos, "RV journal observed option prices");
+    Require(!observed.contains(grid + "\t" + late) &&
+            observed.contains(std::to_string(start + 120 * kSecond) + "\t" + late),
+            "late future appeared on the wrong grid point");
+    const auto forecasts = Read(directory / "forecasts.tsv");
+    Require(forecasts.contains("\t" + grid + "\t" + grid + "\t" + grid + "\t" +
+                               std::to_string(start + 120 * kSecond) + "\t0\t\t60000000000\tok\taccepted\t0\n"),
+            "crossed grid forecast must use the grid time and last visible quote");
+    Require(forecasts.contains("\toutside_training_scope\toutside_training_scope\t"),
+            "late future shared the trained model");
+    const auto manifest = Read(directory / "manifest.json");
+    Require(manifest.contains("\"parameter_source\": \"fitted\"") &&
+            manifest.contains("\"until_ns\": " + std::to_string(start)), "missing RV training provenance");
     const auto scores = Read(directory / "scores.tsv");
     Require(scores.find("\tscored\t") != std::string::npos &&
             scores.find("\tunfinished_horizon\t") != std::string::npos, "RV score statuses");
+}
+
+void RvGapRecovery(const std::filesystem::path& root) {
+    for (const std::string kind : {"rolling", "fast_slow"}) {
+        auto cfg = Config(root, "rv-gap-" + kind);
+        cfg.estimator.target = "rv";
+        cfg.estimator.models = {{.id = kind, .kind = kind, .min_observations = 2}};
+        cfg.estimator.max_quote_age_seconds = 10;
+        const auto start = te::CalendarDays(20260611) * 86400 * kSecond + 36000 * kSecond;
+        const auto time = [start](int seconds) { return start + seconds * kSecond; };
+        const auto result = te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
+            [&](SpscBus& bus, const auto& receive, const auto&) {
+                Require(receive() == BusMsgType::Open, "RV gap Open");
+                Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(MakeBusOpenOk(cfg.population_id, 1))), "OpenAck");
+                // 180 and 240 cross stale quotes. 300 supplies a fresh base, then two zero returns.
+                for (auto [seconds, price] : {std::pair{0, 100}, {60, 101}, {120, 102},
+                                             {300, 110}, {360, 110}, {420, 110}}) {
+                    BusTick tick{};
+                    tick.pop_ts_ns = time(seconds);
+                    const BusPrice mid{price, 0};
+                    BusSlotTick slot{};
+                    slot.slot_id = 1;
+                    slot.books = {{kFuture, BusBookPatchKind::Keyframe, {{mid, 5}}, {{mid, 5}}}};
+                    slot.n_books = 1;
+                    tick.slots.push_back(std::move(slot));
+                    Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)) && receive() == BusMsgType::Advance,
+                            "RV gap emitted orders or failed");
+                }
+                Require(bus.TrySend(BusMsgType::End, {}) && receive() == BusMsgType::Close, "RV gap Close");
+            });
+        Require(result.ok && !result.orders && !result.trades, "RV gap replay: " + result.error);
+        std::istringstream forecasts(Read(root / cfg.population_id / "1" / "estimator" / "forecasts.tsv"));
+        std::string row;
+        std::getline(forecasts, row);
+        for (int seconds = 0; seconds <= 420; seconds += 60) {
+            Require(bool(std::getline(forecasts, row)), "missing RV grid point");
+            if (seconds == 120) Require(row.contains("\tok\taccepted\t"), "RV did not warm up before gap");
+            if (seconds >= 180 && seconds <= 300) {
+                const auto request = "\t" + std::to_string(time(seconds)) + "\t";
+                if (kind == "rolling") {
+                    Require(row.contains(request + "\t\t\t\t\t\twarmup\t"), "rolling retained a stale observation");
+                } else {
+                    const auto last = std::to_string(time(120));
+                    const auto age = std::to_string(time(seconds) - time(120));
+                    Require(row.contains(request + last + "\t" + last + "\t" + std::to_string(time(180)) +
+                                         "\t" + age + "\t\t" + age + "\tmissing_data\t"),
+                            "hold lost the accepted observation or used the recovery quote");
+                }
+            }
+            if (seconds == 360)
+                Require(row.contains(kind == "rolling" ? "\twarmup\tmodel_refusal\t" : "\tok\taccepted\t"),
+                        "wrong RV recovery warmup");
+            if (seconds == 420) {
+                Require(row.contains("\tok\taccepted\t"), "RV recovery failed");
+                const double variance = std::stod(row.substr(row.rfind('\t') + 1));
+                Require(kind == "rolling" ? variance == 0 : variance > 0, "RV history reset or hold failed");
+            }
+        }
+        Require(!std::getline(forecasts, row), "duplicate RV grid point");
+    }
+}
+
+void CompanionJournalPreservesOrders(const std::filesystem::path& root) {
+    auto cfg = Config(root, "strategy-journal");
+    cfg.run_task = "strategy";
+    cfg.has_strategy = true;
+    cfg.smile.dynamics.mode = "disabled";
+    cfg.entry_mode = te::EntryMode::ExpectedPnl;
+    cfg.exit_mode = te::ExitMode::HoldVsClose;
+    cfg.holding_seconds = 3600;
+    cfg.rv_bars = 1;
+    cfg.qty = cfg.position_limit = 1;
+    cfg.hedge_band = 10;
+    cfg.hedge_cost.enabled = false;
+    cfg.market_time.timezone = "Europe/Berlin";
+    cfg.market_time.option_expiry_minute = cfg.market_time.future_expiry_minute = 960;
+    cfg.market_time.option_last_trade_minute = cfg.market_time.future_last_trade_minute = 900;
+    cfg.estimator.models.push_back({.id = "extra", .kind = "ewma"});
+    te::MarketTime clock;
+    clock.Configure(cfg.market_time);
+    const auto entry = clock.LastTrade(20260615) - 9 * kSecond;
+    const auto run = [&](bool enabled) {
+        cfg.estimator.enabled = enabled;
+        std::vector<std::uint8_t> orders;
+        const auto result = te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
+            [&](SpscBus& bus, const auto& receive, const auto& payload) {
+                Require(receive() == BusMsgType::Open, "strategy Open");
+                Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(MakeBusOpenOk(cfg.population_id, 1))), "OpenAck");
+                for (int i = 0; i < 2; ++i) {
+                    BusTick tick{};
+                    tick.pop_ts_ns = i ? entry : entry - 60 * kSecond;
+                    const BusPrice mid{100, 40 * i};
+                    BusSlotTick slot{};
+                    slot.slot_id = 1;
+                    slot.books = {
+                        {kFuture, BusBookPatchKind::Keyframe, {{mid, 5}}, {{mid, 5}}},
+                        {kCall, BusBookPatchKind::Keyframe, {{{0, 45}, 5}}, {{{0, 45}, 5}}},
+                    };
+                    slot.n_books = 2;
+                    tick.slots.push_back(std::move(slot));
+                    Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "strategy Tick");
+                    if (i) {
+                        Require(receive() == BusMsgType::OrderBatch, "strategy did not trade");
+                        orders = payload;
+                        Require(bus.TrySend(BusMsgType::OrdersAck,
+                            EncodeBusOrdersAck({.status = AckStatus::Ok, .message = {}})), "OrdersAck");
+                    }
+                    Require(receive() == BusMsgType::Advance, "strategy Advance");
+                }
+                Require(bus.TrySend(BusMsgType::End, {}) && receive() == BusMsgType::Close, "strategy Close");
+            });
+        Require(result.ok && result.orders == 1, "strategy replay failed: " + result.error);
+        return orders;
+    };
+    const auto baseline = run(false);
+    Require(run(true) == baseline, "companion journal changed strategy order");
+    const auto forecasts = Read(root / cfg.population_id / "1" / "estimator" / "forecasts.tsv");
+    Require(forecasts.contains("\tpersistence\t") && forecasts.contains("\textra\t"),
+            "strategy journal lost its model catalog");
+}
+
+void CannotMixJournalModels(const std::filesystem::path& root) {
+    auto settings = Config(root, "bindings").estimator;
+    const auto clock = [] { return te::estimator::Timestamp{kSecond}; };
+    const auto times = [] { return te::estimator::SourceTimes{}; };
+    auto option = te::estimator::MakeIvEstimator(settings.models.front(), clock);
+    te::EstimatorJournal iv;
+    te::EstimatorObservation call;
+    call.instrument.option_id = kCall;
+    call.instrument.strike = 100;
+    call.instrument.right = 'C';
+    Require(iv.Begin((root / "internal-iv").string(), settings) && iv.OnSample(kSecond, {&call, 1}),
+            "failed to initialize internal IV model");
+    Require(!iv.Bind(kPut, *option, times), "IV journal switched from internal to external models");
+
+    settings.target = "rv";
+    settings.models = {{.id = "rv", .kind = "rolling"}};
+    auto future = te::estimator::MakeRvEstimator(settings.models.front(), 60, kFuture, clock);
+    te::RvJournal rv;
+    te::RvObservation row;
+    row.future_id = kFuture;
+    row.expiry = 20260615;
+    row.last_trade_ns = 120 * kSecond;
+    Require(rv.Begin((root / "internal-rv").string(), settings) && rv.OnSample(kSecond, {&row, 1}),
+            "failed to initialize internal RV model");
+    Require(!rv.Bind("FCEU_20260616", *future, times), "RV journal switched from internal to external models");
 }
 
 using namespace std::chrono_literals;
@@ -411,7 +647,11 @@ int main() {
     try {
         std::filesystem::create_directories(root);
         Replay(root);
+        IsolatedIvSlots(root);
         RvGridUsesOnlyVisibleQuotes(root);
+        RvGapRecovery(root);
+        CannotMixJournalModels(root);
+        CompanionJournalPreservesOrders(root);
         IvInputs(root);
         RvInputs(root);
         CalendarGaps(root);

@@ -36,7 +36,8 @@ public:
 
     [[nodiscard]] std::expected<void, std::string> Begin(const std::string& directory,
         const EstimatorSettings& settings, const std::string& provenance = {});
-    // Optional single-model path. Bind before the first sample. The engine
+    // Optional single-model path. Bind each instrument before its first row.
+    // All instruments in the journal must use the same path. The engine
     // owns the model and callback sources through Finish. It updates them
     // before each OnSample. A binding is unique by both model and instrument.
     [[nodiscard]] std::expected<void, std::string> Bind(const std::string& id, const estimator::RvView& model,

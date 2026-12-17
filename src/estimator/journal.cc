@@ -290,7 +290,8 @@ Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSett
 Status EstimatorJournal::Bind(const std::string& id, const estimator::IvView& model,
                               estimator::ReadSourceTimes times) {
     auto& out = *impl_;
-    if (!out.begun || out.finished || out.last_sample || out.settings.models.size() != 1 ||
+    if (!out.begun || out.finished || out.settings.models.size() != 1 ||
+        (out.bound.empty() && !out.states.empty()) ||
         !out.bound.Bind(id, model, std::move(times)))
         return out.Fail("invalid IV journal binding: " + id);
     return {};

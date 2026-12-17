@@ -377,6 +377,9 @@ public:
     }
 
     void OnGap(const GapEvent& gap) {
+        // These windows are empty after construction or the first reset.
+        // Reconfiguring them on every missing step rewrites the entire history.
+        if (!last_ && (settings_.kind == "rolling" || settings_.kind == "har")) return;
         model_.OnGap();
         if (settings_.kind == "fast_slow") gap_until_ = gap.to;
         else last_.reset();

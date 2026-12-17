@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -49,7 +50,7 @@ struct ObservationTimes {
     }
 };
 
-// One sampler per slot. Models must outlive the sampler and have fixed
+// One sampler per slot. Externally supplied models must outlive the sampler and have fixed
 // requirements. Bind each instance to just one contract before the first tick.
 class EstimatorInputs {
 public:
@@ -76,12 +77,16 @@ private:
     };
     template<class Model>
     struct Group {
+        std::unique_ptr<Model> owned;
         std::unordered_map<Model*, ObservationTimes> models;
         bool requested = false;
         std::optional<double> previous_mid;
     };
 
-    // The existing journals and typed consumers use mutually exclusive sinks.
+    // Research journals borrow the slot's model for each newly visible contract.
+    // A companion journal in strategy mode manages its own model catalog.
+    template<class Model, class Journal>
+    Status Attach(const std::string& id, Group<Model>&, Journal&);
     Status Tick(const SlotBooks&, std::uint64_t, bool halt, EstimatorJournal*, RvJournal*);
     Status OnRvTick(const SlotBooks&, std::uint64_t, bool halt, RvJournal*);
     Status SampleRv(std::uint64_t now, std::uint64_t interval, RvJournal*);
@@ -90,6 +95,7 @@ private:
                                                          bool missing, bool stale) const;
 
     EstimatorSettings settings_;
+    bool research_ = false;
     MarketTime clock_;
     const std::chrono::time_zone* zone_ = nullptr;
     bool weekdays_only_ = false, halted_ = false, halt_since_sample_ = false;
