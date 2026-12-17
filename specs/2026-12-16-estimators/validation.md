@@ -62,9 +62,28 @@ SHA-1 файла `requirements.md` до и после подготовки ка�
 
 Сравнивать ID внутри одного запуска среди `scored`. Из четырёх прогнозов проверены три, повторов два (66.67%). MAE persistence с повторами 0.667 п. п. IV, без них 2 п. п. При нуле проверенных строк MAE отсутствует. Выбор факта не менялся. Доли и метрики относятся только к этому синтетическому примеру.
 
-## Будущие критерии приёмки
+### EST-04 · 17 декабря 2026 года
 
-Ниже приведены сценарии для реализации. Они пока не выполнены в рамках этой задачи.
+Контракт в [contract.hpp](../../src/estimator/contract.hpp) и [adapter.hpp](../../src/estimator/adapter.hpp) использует пространство имён `te::estimator`. Пары `IvObservation/IvPrediction` и `RvObservation/RvPrediction` различают IV в долях и сумму квадратов логарифмических доходностей. Тип `te::RvObservation` журнала остаётся отдельным. Метки `Timestamp{ns}` задаются по часам движка, `Duration` равна `std::chrono::nanoseconds`.
+
+- Движок вызывает `bool Observe(const Observation&)`, `void OnGap(const GapEvent&)`, `void Reset()`. Через `const IEstimator<Observation, Prediction>&` доступны `Requirements()`, `Ready()`, `Forecast(Duration)` и `ForecastAt(Timestamp, Duration)`.
+- `EstimatorAdapter(Model, Clock)` вызывает у модели `LastObservation()` и `Forecast(const ForecastRequest&)`. В `ForecastResult<Prediction>` сохраняются `now`, доступные `last_observation`, `origin`, `target` и `std::expected<Prediction, ForecastError>`. См. [D014](decisions.md#d014-время-в-контракте-est-04).
+- Независимое ревью пройдено. В macOS с Clang 23.1.6 цель `estimator_contract_test` собрана без линковки с движком. `ctest --test-dir build/est-04 -R '^estimator_contract$' --output-on-failure` прошёл 1/1. Тест фиксирует оба начала, цели 10:05:00 и 10:05:45, неизменность состояния на повторных запросах, запрет смешения типов, точный ноль, отказы, разрыв, сброс и переполнение. Лимит 45 с относится к тестовой модели.
+
+В Linux после интеграции EST-04 сборка GCC 14.2 в режиме Debug прошла. В списке CTest 37 тестов. Объединённый фильтр прошёл 7/7 за 1.60 с, полный прогон 37/37 за 116.52 с без пропусков. Для повторения в настроенном каталоге сборки использовать
+
+```sh
+cmake --build build -j 4
+ctest --test-dir build -N
+ctest --test-dir build --output-on-failure --no-tests=error -R '^(estimator_contract|estimator_journal|estimator_feed|realized_vol|rv_fit|rv_report|estimator_report)$'
+OMP_NUM_THREADS=2 ctest --test-dir build --output-on-failure -j 2
+```
+
+Для этой проверки использован одноразовый Linux-контейнер с локальным `wire-engine` и каталогом сборки `/work`. Прогон на биржевых данных не выполнялся. Проверка не оценивает качество будущих рабочих адаптеров.
+
+## Критерии приёмки по шагам
+
+Фактические результаты указаны выше. Сценарии для рабочих адаптеров, фида и отчётов проверяются в соответствующих последующих тикетах.
 
 | Шаг | Сценарий | Ожидаемый результат |
 |---|---|---|
@@ -101,7 +120,7 @@ SHA-1 файла `requirements.md` до и после подготовки ка�
 
 ## Проверки по ревью
 
-Каждая строка открыта. Для неё требуется записать воспроизведение, текущий эффект, решение и критерий повторной проверки. Исходные пути и тесты перечислены в [шаге 6](../roadmap.md#estimators).
+Вопросы 6.1, 6.3 и 6.5 воспроизведены в EST-01–03. Исправления 6.1 и 6.3 остаются открытыми. Для 6.5 сохранено действующее правило, оценка на данных впереди. Вопросы 6.2, 6.4 и 6.6 не проверялись. Исходные пути и тесты перечислены в [шаге 6](../roadmap.md#estimators).
 
 | Вопрос | Шаг | Как проверить |
 |---|---|---|
