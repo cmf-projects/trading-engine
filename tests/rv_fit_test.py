@@ -1,6 +1,7 @@
 import math
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -58,23 +59,28 @@ scott_kappa = 0.1
 scott_log_variance_var = 0.5
 """)
         step = 60_000_000_000
-        until_ns = 160 * step
         observations = root / "observations.tsv"
         rng = random.Random(312)
         returns = [rng.gauss(0, 0.001 * (1 + 0.4 * math.sin(index / 9))) for index in range(160)]
 
-        def fit(outside):
+        def fit(start, stop, *, outside=0.01, other=0.01):
             with observations.open("w") as stream:
                 stream.write("future_id\tts_ns\tstatus\tlog_return\n")
-                for index, value in enumerate(returns + [outside] * 40):
+                for index in range(200):
+                    value = returns[index] if start <= index < stop else outside
                     stream.write(f"future\t{index * step}\tok\t{value}\n")
-                    stream.write(f"other\t{index * step}\tok\t{outside}\n")
-            result = subprocess.run([executable, config, observations, "future", "0", str(until_ns)],
+                    stream.write(f"other\t{index * step}\tok\t{other}\n")
+            result = subprocess.run([executable, config, observations, "future", str(start * step), str(stop * step)],
                                     check=True, text=True, capture_output=True)
             return result.stdout
 
-        fitted = fit(0.01)
-        assert fitted == fit(99), "returns outside the training interval or contract changed the coefficients"
+        def fit_isolated(start, stop):
+            output = fit(start, stop)
+            assert output == fit(start, stop, outside=99), "returns outside training affected the fit"
+            assert output == fit(start, stop, other=99), "another contract affected the fit"
+            return output
+
+        fitted = fit_isolated(0, 160)
         models = tomllib.loads(fitted)["estimator"]["models"]
         garch, har, heston, hw, scott = models
         assert garch["garch_omega"] > 0 and garch["garch_alpha"] + garch["garch_beta"] < 1
@@ -89,8 +95,38 @@ scott_log_variance_var = 0.5
         assert -math.log(0.995) <= scott["scott_kappa"] <= 1
         assert 0 <= scott["scott_log_variance_var"] <= 2
         for model in models:
-            assert model["training"] == {"future_id": "future", "from_ns": 0, "until_ns": until_ns,
+            assert model["training"] == {"future_id": "future", "from_ns": 0, "until_ns": 160 * step,
                                          "sample_seconds": 60}
+
+        def request_horizons(output, horizons):
+            updated, count = re.subn(r"(?m)^horizons_seconds\s*=\s*\[[^]]*\]",
+                                     f"horizons_seconds = {horizons}", output)
+            assert count == 1
+            config.write_text(updated)
+
+        # EST-01 characterizes the current metadata mismatch for EST-05.
+        # Move the cutoff earlier so that retaining 120s could leak future data.
+        request_horizons(fitted, [60])
+        partial = fit_isolated(20, 120)
+        settings = tomllib.loads(partial)["estimator"]
+        assert settings["horizons_seconds"] == [60]
+        refit = settings["models"][1]
+        assert refit["training"] == {"future_id": "future", "from_ns": 20 * step, "until_ns": 120 * step,
+                                     "sample_seconds": 60}
+        assert refit["har_coefficients"]["60"] != har["har_coefficients"]["60"]
+        assert refit["har_coefficients"]["120"] == har["har_coefficients"]["120"]
+
+        # LoadConfig accepts 120s again. A real refit on the advertised period
+        # reproduces 60s but yields different 120s coefficients.
+        request_horizons(partial, [60, 120])
+        restored = tomllib.loads(fit(20, 120))["estimator"]
+        assert restored["horizons_seconds"] == [60, 120]
+        full = restored["models"][1]
+        assert full["training"] == refit["training"]
+        assert full["har_coefficients"]["60"] == refit["har_coefficients"]["60"]
+        assert full["har_coefficients"]["120"] != refit["har_coefficients"]["120"]
+        for result in (har, refit, full):
+            print("HAR", result["training"], result["har_coefficients"])
 
 
 if __name__ == "__main__":
