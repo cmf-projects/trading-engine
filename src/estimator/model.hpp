@@ -1,9 +1,12 @@
 #pragma once
 
+#include "estimator/contract.hpp"
 #include "estimator/settings.hpp"
 
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -17,6 +20,7 @@ public:
     [[nodiscard]] const EstimatorModelSettings& settings() const { return settings_; }
     // Invalid values or non-increasing timestamps are rejected without mutation.
     [[nodiscard]] bool Observe(std::uint64_t now_ns, double iv);
+    [[nodiscard]] bool Ready() const;
     [[nodiscard]] std::optional<double> Forecast(int horizon_seconds) const;
     void Reset();
 
@@ -28,5 +32,13 @@ private:
     std::uint64_t last_ = 0;
     std::size_t count_ = 0;
 };
+
+namespace estimator {
+
+// One instance per option and slot. The settings must be validated for target "iv".
+[[nodiscard]] std::unique_ptr<IEstimator<IvObservation, IvPrediction>>
+MakeIvEstimator(EstimatorModelSettings settings, std::function<Timestamp()> clock);
+
+}  // namespace estimator
 
 }  // namespace te
