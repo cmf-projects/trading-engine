@@ -483,15 +483,49 @@ void CrossedTargetUsesPastOnly() {
     Directory directory("causal");
     auto settings = Settings();
     settings.horizons_seconds = {90};
+    settings.max_quote_age_seconds = 90;
     te::EstimatorJournal journal;
     CHECK(journal.Begin(directory.path.string(), settings));
-    Sample(journal, 0, Observation(0, .2));
-    Sample(journal, 120*S, Observation(120*S, .9));
-    CHECK(journal.Finish(120*S));
+    Sample(journal, 0, Observation(0, .20));
+    Sample(journal, 120*S, Observation(120*S, .24));
+    auto exact = Observation(210*S, .22);
+    exact.underlying_quote_ns = 210*S - 1;
+    Sample(journal, 210*S, exact);
+    Sample(journal, 330*S, Observation(330*S, .23));
+    CHECK(journal.Finish(420*S));
+    const auto forecasts = Read(directory, "forecasts.tsv");
     const auto scores = Read(directory, "scores.tsv");
-    CHECK(ById(scores, "1").at("target_observation_id") == "1");
-    CHECK(Near(ById(scores, "1").at("actual_iv"), .2));
-    CHECK(Near(ById(scores, "1").at("error_iv"), 0));
+    CHECK(forecasts.size() == 4 && scores.size() == 4);
+    const auto origin = [&](const char* id) { return ById(forecasts, id).at("origin_observation_id"); };
+
+    // Both the crossed target at 90s and the final target at 420s reuse the
+    // origin at the age limit. The quote at 120s cannot affect the first score.
+    for (const auto* id : {"1", "4"}) {
+        const auto& score = ById(scores, id);
+        CHECK(score.at("score_status") == "scored");
+        CHECK(score.at("target_observation_id") == origin(id));
+        CHECK(Near(score.at("error_iv"), 0));
+        CHECK(Near(score.at("baseline_abs_error_iv"), 0));
+    }
+    CHECK(Near(ById(scores, "1").at("actual_iv"), .20));
+    CHECK(Near(ById(scores, "4").at("actual_iv"), .23));
+
+    // A snapshot exactly at 210s is already visible for the second score.
+    const auto& on_time = ById(scores, "2");
+    CHECK(on_time.at("score_status") == "scored");
+    CHECK(on_time.at("target_observation_id") == origin("3"));
+    CHECK(on_time.at("target_observation_id") != origin("2"));
+    CHECK(Near(on_time.at("actual_iv"), .22));
+    CHECK(Near(on_time.at("baseline_abs_error_iv"), .02));
+
+    // At 300s the underlying quote is one nanosecond too old. The journal
+    // retains the candidate ID even though the score is unavailable.
+    const auto& stale = ById(scores, "3");
+    CHECK(stale.at("target_observation_id") == origin("3"));
+    CHECK(stale.at("score_status") == "missing_target_quote");
+    CHECK(stale.at("actual_iv").empty());
+    CHECK(stale.at("error_iv").empty());
+    CHECK(stale.at("baseline_abs_error_iv").empty());
 }
 
 void StaleAndInvalidTargets() {

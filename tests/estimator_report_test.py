@@ -64,6 +64,50 @@ def fixture(directory, option="O"):
 
 
 class ReportTests(unittest.TestCase):
+    def test_persistence_with_and_without_reused_observations(self):
+        # Mirror CrossedTargetUsesPastOnly. The stale candidate also has the
+        # origin ID, but only scored forecasts belong in the denominator.
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            _, observations, _, _ = fixture(path)
+            forecasts, scores = [], []
+            for row, seconds, target_id in zip(observations, (0, 120, 210, 330), ("1", "3", "3", "4")):
+                fid = row["observation_id"]
+                origin = START + seconds * NS
+                row.update(ts_ns=origin, option_quote_age_ms=0, underlying_quote_age_ms=.000001 if fid == "3" else 0)
+                forecasts.append(dict(forecast_id=fid, option_id="O", estimator_id="persistence", model_revision=1,
+                                      origin_ts_ns=origin, target_ts_ns=origin + 90 * NS, horizon_seconds=90,
+                                      origin_observation_id=fid, predicted_iv=row["iv_mid"], status="ok"))
+                scores.append(dict(forecast_id=fid, target_observation_id=target_id, baseline_predicted_iv=row["iv_mid"],
+                                   actual_iv="" if fid == "3" else observations[int(target_id) - 1]["iv_mid"],
+                                   score_status="missing_target_quote" if fid == "3" else "scored"))
+            write_tsv(path / "observations.tsv", observations)
+            write_tsv(path / "forecasts.tsv", forecasts)
+            write_tsv(path / "scores.tsv", scores)
+            run = report.load_run(path)
+
+        points, models = run["points"], run["models"]
+
+        def reused(point):
+            return (point["score_status"] == "scored" and
+                    point["origin_observation_id"] == point["target_observation_id"])
+
+        full, = report.compute_metrics(points, models)
+        filtered, = report.compute_metrics([p for p in points if not reused(p)], models)
+        repeats = sum(map(reused, points))
+        self.assertEqual(repeats, 2)
+        self.assertEqual((full["n_scored"], filtered["n_scored"]), (3, 1))
+        self.assertEqual(repeats / full["n_scored"], 2 / 3)
+        self.assertEqual(filtered["n_forecasts"], 2)
+        self.assertAlmostEqual(full["baseline_mae_iv_pp"], 2 / 3)
+        self.assertAlmostEqual(filtered["baseline_mae_iv_pp"], 2)
+
+        # A run with only reused and unavailable targets has no residual score.
+        subset = [p for p in points if p["forecast_id"] != "2"]
+        empty, = report.compute_metrics([p for p in subset if not reused(p)], models)
+        self.assertEqual(empty["n_scored"], 0)
+        self.assertIsNone(empty["baseline_mae_iv_pp"])
+
     def test_common_cohort_metrics_coverage_and_statuses(self):
         with TemporaryDirectory() as temporary:
             path = Path(temporary)
