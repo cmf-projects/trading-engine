@@ -162,6 +162,7 @@ struct Config : OptionEntrySettings {
 // Reads uds_path and population_id. The feed keys are optional and keep the
 // defaults in Config. Throws std::runtime_error when the file is missing, a
 // required key is absent, or population_id is not [A-Za-z0-9_-]+.
+// Retains the full estimator catalog for tools such as fit_rv.
 [[nodiscard]] Config LoadConfig(const std::string& path);
 
 void WriteConfig(std::ostream& out, const Config& cfg);
@@ -176,6 +177,8 @@ struct PopulationConfig {
     std::shared_ptr<const PopulationConfigSource> source{};
 };
 
+// Resolves estimator.model_id after inheritance, including for single-slot
+// configs. Each run.task = "estimator" slot must select exactly one model.
 [[nodiscard]] PopulationConfig LoadPopulationConfig(const std::string& path);
 void WritePopulationConfig(std::ostream& out, const PopulationConfig& population);
 

@@ -657,6 +657,18 @@ void TestPopulationValidation() {
     }
     reject(header + "[strategies.a]\nworkers=2\n" + variant, {"strategies.a.workers", "slot_id=4"});
     reject(header + variant + "workers=2", {"strategies.a.variants.b.workers", "slot_id=4"});
+    const auto research = header + "task='estimator'\n";
+    const std::string catalog = "[[estimator.models]]\nid='a'\nkind='ewma'\n"
+                                "[[estimator.models]]\nid='b'\nkind='rolling'\n";
+    reject("uds_path='/tmp/s'\npopulation_id='p'\n[run]\ntask='estimator'\n" + catalog,
+           {"estimator.model_id", "variants", "slot_id"});
+    reject(research + catalog + variant, {"estimator.model_id", "slot_id=4"});
+    reject(research + catalog + variant + "estimator.model_id='absent'", {"model_id", "absent", "slot_id=4"});
+    reject(research + catalog + variant + "estimator.model_id='b'\nestimator.sample_seconds=7",
+           {"forecast_seconds", "slot_id=4"});
+    reject(research + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='h'\nkind='har'\n"
+           "har_windows_seconds=[60,120,180]\nhar_coefficients={300=[0,0,0,1]}\n" +
+           variant + "estimator.horizons_seconds=[300,600]", {"coefficients", "slot_id=4"});
     reject(header, {"strategies"});
     reject(header + "[strategies]", {"strategies"});
     reject(header + "[strategies.a.variants]", {"strategies.a.variants"});
@@ -710,6 +722,7 @@ dump_dir='iv-dump'
 workers=2
 [estimator]
 enabled=false
+model_id='revert'
 sample_seconds=5
 forecast_seconds=10
 max_quote_age_seconds=0
@@ -730,23 +743,29 @@ half_life_seconds=360
 reversion_half_life_seconds=90
 min_observations=3
 )toml");
+    const auto catalog = te::LoadConfig(path);
     const auto population = te::LoadPopulationConfig(path);
+    CHECK(catalog.estimator.models.size() == 3 && catalog.estimator.models[1].half_life_seconds == 45);
+    CHECK(catalog.estimator.model_id == "revert");
+    const auto saved_catalog = te::LoadConfig(WriteTemp(EffectiveText(catalog)));
+    CHECK(saved_catalog.estimator.models.size() == 3 && saved_catalog.estimator.models[1].min_observations == 3);
     const auto& cfg = population.slots.front();
     CHECK(!population.multi && population.workers == 2);
     CHECK(cfg.run_task == "estimator" && cfg.estimator.enabled);
     CHECK(cfg.strategy_mode == "frozen" && cfg.dump_dir == "iv-dump");
     CHECK(cfg.estimator.sample_seconds == 5 && cfg.estimator.forecast_seconds == 10);
     CHECK(cfg.estimator.horizons_seconds == std::vector<int>({30, 60}));
-    CHECK(cfg.estimator.models.size() == 3 && cfg.estimator.models[1].half_life_seconds == 45);
-    CHECK(cfg.estimator.models[2].kind == "mean_reversion");
-    CHECK(cfg.estimator.models[2].half_life_seconds == 360);
-    CHECK(cfg.estimator.models[2].reversion_half_life_seconds == 90);
+    CHECK(cfg.estimator.models.size() == 1 && cfg.estimator.model_id == "revert");
+    CHECK(cfg.estimator.models.front().kind == "mean_reversion");
+    CHECK(cfg.estimator.models.front().half_life_seconds == 360);
+    CHECK(cfg.estimator.models.front().reversion_half_life_seconds == 90);
     std::ostringstream saved;
     te::WritePopulationConfig(saved, population);
     const auto restored = te::LoadPopulationConfig(WriteTemp(saved.str()));
     CHECK(restored.workers == 2 && restored.slots.front().run_task == "estimator");
-    CHECK(restored.slots.front().estimator.models[1].min_observations == 3);
-    CHECK(restored.slots.front().estimator.models[2].reversion_half_life_seconds == 90);
+    CHECK(restored.slots.front().estimator.models.size() == 1);
+    CHECK(restored.slots.front().estimator.models.front().min_observations == 3);
+    CHECK(restored.slots.front().estimator.models.front().reversion_half_life_seconds == 90);
     ExpectThrow(single + "[run]\ntask='typo'", "run.task");
     ExpectThrow(single + "[run]\ntask='estimator'\nunknown=1", "unknown field run.unknown");
     ExpectThrow(single + "[estimator]\nsample_seconds=0", "sampling/forecast");
@@ -862,6 +881,85 @@ estimator.forecast_seconds=30
     ::unlink(path.c_str());
 }
 
+void TestEstimatorSelection() {
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='p'\n";
+    const auto research = single + "[run]\ntask='estimator'\n";
+    const auto iv = PopulationFrom(research).slots.front().estimator;
+    CHECK(iv.models.size() == 1 && iv.model_id == "persistence" && iv.models.front().min_observations == 1);
+    const auto rv = PopulationFrom(research + "[estimator]\ntarget='rv'\n").slots.front().estimator;
+    CHECK(rv.models.size() == 1 && rv.model_id == "rolling_60m" && rv.models.front().min_observations == 15);
+    const auto selected = PopulationFrom(research + "[estimator]\nmodel_id='ewma_30m'\n");
+    CHECK(selected.slots.front().estimator.models.front().kind == "ewma");
+    const std::string only = "[[estimator.models]]\nid='a.1'\nkind='ewma'\n";
+    const auto automatic = PopulationFrom(research + only);
+    CHECK(automatic.slots.front().estimator.model_id == "a.1");
+    CHECK(PopulationText(automatic).find("gap_policy") != std::string::npos);
+    const auto strategy = PopulationFrom(single + "[estimator]\nenabled=true\n" + only +
+                                         "[[estimator.models]]\nid='b'\nkind='rolling'\n");
+    CHECK(strategy.slots.front().estimator.models.size() == 2);
+    CHECK(PopulationFrom(PopulationText(strategy)).slots.front().estimator.models.size() == 2);
+    const auto selected_strategy = PopulationFrom(single + "[estimator]\nenabled=true\nmodel_id='a.1'\n" +
+                                                  only + "[[estimator.models]]\nid='b'\nkind='rolling'\n");
+    CHECK(selected_strategy.slots.front().estimator.models.size() == 1);
+    CHECK(selected_strategy.slots.front().estimator.models.front().id == "a.1");
+    ExpectThrow(research + "[estimator]\nmodel_id='missing'\n" + only, "model_id");
+    ExpectThrow(research + "[estimator]\nmodel_id=42\n", "model_id");
+    ExpectThrow(research + "[estimator]\nmodel_id=''\n", "model_id");
+    ExpectThrow(research + only + "gap_policy='hold'", "gap_policy");
+    ExpectThrow(research + only + "gap_policy='decay'", "gap_policy");
+    ExpectThrow(research + only + "gap_policy=false", "gap_policy");
+    const std::string fast = "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='fs'\nkind='fast_slow'\n";
+    ExpectThrow(research + fast + "gap_policy='reset'", "gap_policy");
+    const auto held = PopulationFrom(research + fast);
+    CHECK(held.slots.front().estimator.models.front().GapPolicyName() == "hold");
+    CHECK(PopulationText(held).find("hold") != std::string::npos);
+
+    const auto multi = PopulationFrom(shared + R"toml(
+[run]
+task='estimator'
+mode='frozen'
+dump_dir='out'
+[estimator]
+model_id='slow'
+[[estimator.models]]
+id='slow'
+kind='ewma'
+half_life_seconds=240
+[[estimator.models]]
+id='fast'
+kind='ewma'
+half_life_seconds=60
+[strategies.iv.variants.first]
+slot_id=5
+[strategies.iv.variants.second]
+slot_id=7
+estimator.model_id='fast'
+)toml");
+    const auto replay = PopulationFrom(PopulationText(multi));
+    CHECK(replay.slots.size() == 2);
+    CHECK(replay.slots[0].estimator.models.size() == 1 && replay.slots[0].estimator.model_id == "slow");
+    CHECK(replay.slots[0].estimator.models.front().half_life_seconds == 240);
+    CHECK(replay.slots[1].estimator.models.size() == 1 && replay.slots[1].estimator.model_id == "fast");
+    CHECK(replay.slots[1].estimator.models.front().half_life_seconds == 60);
+
+    const auto options = std::filesystem::path(__FILE__).parent_path().parent_path() / "options";
+    for (const auto file : {"estimator.example.toml", "estimator-rv.example.toml"}) {
+        const auto path = (options / file).string();
+        const auto catalog = te::LoadConfig(path);
+        const auto slot = te::LoadPopulationConfig(path).slots.front();
+        CHECK(catalog.estimator.models.size() > 1 && slot.estimator.models.size() == 1);
+        CHECK(slot.estimator.models.front().id == catalog.estimator.model_id);
+    }
+    const auto example = te::LoadPopulationConfig((options / "estimator-multi.example.toml").string());
+    CHECK(example.multi && example.slots.size() == 2);
+    for (const auto& slot : example.slots) {
+        const auto loaded = PopulationFrom(EffectiveText(slot)).slots.front();
+        CHECK(loaded.slot_id == slot.slot_id && loaded.estimator.models.size() == 1);
+        CHECK(loaded.estimator.model_id == slot.estimator.model_id);
+        CHECK(loaded.estimator.models.front().GapPolicyName() == (slot.slot_id == 1 ? "reset" : "hold"));
+    }
+}
+
 void TestMissingFile() {
     bool threw = false;
     try {
@@ -878,6 +976,7 @@ void TestMissingFile() {
 int main() {
     TestReadsBothKeys();
     TestEstimatorConfig();
+    TestEstimatorSelection();
     TestConfigRoundTrip();
     TestKalmanObservationVarianceFloor();
     TestSmileReductionPolicy();

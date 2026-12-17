@@ -206,8 +206,9 @@ void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
     const auto* table = root["estimator"].as_table();
     if (!table) throw std::runtime_error("estimator must be a table");
     EstimatorKeys(*table, {"enabled", "sample_seconds", "forecast_seconds", "max_quote_age_seconds",
-                           "horizons_seconds", "models", "target"}, "estimator");
+                           "horizons_seconds", "models", "model_id", "target"}, "estimator");
     settings.target = OptionalString(*table, "target", settings.target);
+    if (table->contains("model_id")) settings.model_id = RequiredString(*table, "model_id");
     if (settings.target == "rv") {
         settings.models = {
             {.id = "rolling_60m", .kind = "rolling", .min_observations = 15},
@@ -239,7 +240,7 @@ void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
         for (const auto& item : *models) {
             const auto* model = item.as_table();
             if (!model) throw std::runtime_error("estimator.models entries must be tables");
-            EstimatorKeys(*model, {"id", "kind", "window_seconds", "half_life_seconds",
+            EstimatorKeys(*model, {"id", "kind", "gap_policy", "window_seconds", "half_life_seconds",
                                    "min_observations", "reversion_half_life_seconds",
                                    "garch_omega", "garch_alpha", "garch_beta", "garch_alpha_lags", "garch_beta_lags",
                                    "egarch_omega", "egarch_alpha", "egarch_gamma", "egarch_beta",
@@ -258,6 +259,9 @@ void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
             EstimatorModelSettings value;
             value.id = RequiredString(*model, "id");
             value.kind = RequiredString(*model, "kind");
+            if (model->contains("gap_policy") && RequiredString(*model, "gap_policy") != value.GapPolicyName())
+                throw std::runtime_error("estimator model " + value.id + " requires gap_policy = " +
+                                         std::string(value.GapPolicyName()));
             value.window_seconds = integer(*model, "window_seconds", value.window_seconds);
             value.half_life_seconds = integer(*model, "half_life_seconds", value.half_life_seconds);
             value.min_observations = integer(*model, "min_observations", value.min_observations);
@@ -311,7 +315,7 @@ void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
 toml::table EstimatorTable(const EstimatorSettings& settings) {
     toml::array models;
     for (const auto& model : settings.models) {
-        toml::table entry{{"id", model.id}, {"kind", model.kind},
+        toml::table entry{{"id", model.id}, {"kind", model.kind}, {"gap_policy", model.GapPolicyName()},
             {"window_seconds", model.window_seconds}, {"half_life_seconds", model.half_life_seconds},
             {"min_observations", model.min_observations},
             {"reversion_half_life_seconds", model.reversion_half_life_seconds}};
@@ -353,10 +357,12 @@ toml::table EstimatorTable(const EstimatorSettings& settings) {
         }
         models.push_back(std::move(entry));
     }
-    return toml::table{{"enabled", settings.enabled}, {"target", settings.target},
+    toml::table table{{"enabled", settings.enabled}, {"target", settings.target},
         {"sample_seconds", settings.sample_seconds},
         {"forecast_seconds", settings.forecast_seconds}, {"max_quote_age_seconds", settings.max_quote_age_seconds},
         {"horizons_seconds", EstimatorArray(settings.horizons_seconds)}, {"models", std::move(models)}};
+    if (settings.model_id) table.insert("model_id", *settings.model_id);
+    return table;
 }
 
 void ReadRun(const toml::table& root, Config& cfg) {
@@ -375,7 +381,15 @@ void ReadRun(const toml::table& root, Config& cfg) {
     if (cfg.run_task != "strategy" && cfg.run_task != "estimator")
         throw std::runtime_error("run.task must be strategy or estimator");
     ReadEstimator(root, cfg.estimator);
-    if (cfg.run_task == "estimator") cfg.estimator.enabled = true;
+    if (cfg.run_task == "estimator") {
+        cfg.estimator.enabled = true;
+        if (!cfg.estimator.model_id) {
+            if (!root["estimator"]["models"])
+                cfg.estimator.model_id = cfg.estimator.target == "rv" ? "rolling_60m" : "persistence";
+            else if (cfg.estimator.models.size() == 1)
+                cfg.estimator.model_id = cfg.estimator.models.front().id;
+        }
+    }
     if (const auto status = ValidateEstimatorSettings(cfg.estimator); !status)
         throw std::runtime_error(status.error());
 }

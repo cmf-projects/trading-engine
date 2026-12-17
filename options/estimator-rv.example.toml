@@ -20,6 +20,9 @@ closed_dates = [20260403, 20260406] # Closures configured for the June XEUR hist
 
 [estimator]
 target = "rv"
+# listen selects one model per slot. fit_rv trains all eligible catalog entries.
+# For a comparison across slots see estimator-multi.example.toml.
+model_id = "rolling_60m"
 sample_seconds = 60
 forecast_seconds = 60
 max_quote_age_seconds = 120
@@ -49,6 +52,7 @@ min_observations = 15
 [[estimator.models]]
 id = "strategy_fast_slow"
 kind = "fast_slow"
+gap_policy = "hold"
 window_seconds = 3600
 half_life_seconds = 86400
 reversion_half_life_seconds = 14400
