@@ -1,11 +1,13 @@
 #include "feed_fixture.hpp"
 #include "app/estimator_feed.hpp"
+#include "estimator/adapter.hpp"
 #include "log/log.hpp"
 
 #include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 
 namespace {
 using namespace transport;
@@ -147,6 +149,215 @@ void RvGridUsesOnlyVisibleQuotes(const std::filesystem::path& root) {
             scores.find("\tunfinished_horizon\t") != std::string::npos, "RV score statuses");
 }
 
+using namespace std::chrono_literals;
+using namespace te::estimator;
+
+template<class Input>
+struct Trace {
+    std::vector<Input> observations;
+    std::vector<GapEvent> gaps;
+    bool stale = false;
+};
+
+template<class Input>
+struct Probe {
+    using Observation = Input;
+    using Prediction = typename Input::Prediction;
+    Trace<Input>& trace;
+    bool request = true;
+
+    FeatureRequirements Requirements() const {
+        if constexpr (std::same_as<Input, IvObservation>) return {.iv_mid = request};
+        return {.log_return = request};
+    }
+    bool Observe(const Input& obs) { trace.observations.push_back(obs); return true; }
+    void OnGap(const GapEvent& gap) { trace.gaps.push_back(gap); }
+    void Reset() { trace = {}; }
+    bool Ready() const { return !trace.observations.empty(); }
+    std::optional<Timestamp> LastObservation() const {
+        if (!Ready()) return {};
+        return trace.observations.back().time;
+    }
+    std::expected<Prediction, ForecastError> Forecast(const ForecastRequest&) const {
+        if (trace.stale) return std::unexpected(ForecastError::Stale);
+        return Prediction{0.25};
+    }
+};
+
+te::SlotBooks Snapshot(std::uint64_t time, int price, const std::string& future = kFuture) {
+    te::Books books;
+    const std::string ids[]{future, kCall, kPut};
+    books.Prepare(1, ids);
+    for (auto& book : books.At(1).books) {
+        const BusPrice mid = book.component_id == future ? BusPrice{price, 0} : BusPrice{0, 10};
+        book.bids = book.asks = {{mid, 5}};
+        book.bid_time_ns = book.ask_time_ns = time;
+    }
+    return books.At(1);
+}
+
+void IvInputs(const std::filesystem::path& root) {
+    auto cfg = Config(root, "typed-iv");
+    cfg.estimator.max_quote_age_seconds = 10;
+    const auto t = te::CalendarDays(20260612) * kSecond * 86400 + 36000 * kSecond;
+    const Timestamp now{t + 45 * kSecond};
+    const auto clock = [now] { return now; };
+    Trace<IvObservation> a, b, time_only;
+    EstimatorAdapter first(Probe<IvObservation>{a}, clock);
+    EstimatorAdapter second(Probe<IvObservation>{b}, clock);
+    EstimatorAdapter third(Probe<IvObservation>{time_only, false}, clock);
+    te::EstimatorInputs inputs(cfg);
+    const auto& times = inputs.Bind(kCall, first);
+    inputs.Bind(kCall, second);
+    inputs.Bind(kPut, third);
+    try {
+        inputs.Bind(kPut, first);
+        Require(false, "same model bound to two contracts");
+    } catch (const std::invalid_argument&) {}
+
+    auto books = Snapshot(t, 100, "FCEU_20260616");
+    books.books[0].bid_time_ns = t - 3 * kSecond;
+    books.books[1].ask_time_ns = t - 10 * kSecond;
+    Require(inputs.OnTick(books, t) && inputs.OnTick(books, t), "IV initial tick");
+    Require(a.observations.size() == 1 && b.observations.size() == 1 && a.observations[0].iv_mid &&
+            a.observations[0].iv_mid == b.observations[0].iv_mid && inputs.computations().iv_mid == 1,
+            "shared IV or repeated tick computed twice");
+    Require(time_only.observations.size() == 1 && !time_only.observations[0].iv_mid,
+            "unrequested IV computed");
+
+    using enum te::ConsumerStatus;
+    for (const auto& result : {first.Forecast(5min), first.ForecastAt(now, 5min)}) {
+        const auto ages = times.Check(result, 30s);
+        Require(ages.observation == 45s && ages.option_quote == 55s && ages.future_quote == 48s,
+                "age must use observation and oldest quote sides");
+        Require(ages.status == TooOld && times.Check(result, 60s).status == Accepted &&
+                times.Check(result, 45s).status == Accepted && times.Check(result, 30s).status == TooOld &&
+                result.prediction && result.prediction->iv == 0.25, "consumer changed original result");
+    }
+    const auto overflow = times.Check(first.ForecastAt({t + (1ULL << 63)}, 5min), 30s);
+    Require(!overflow.observation && !overflow.option_quote && !overflow.future_quote &&
+            overflow.status == TooOld, "unrepresentable ages passed the consumer limit");
+    const auto boundary = times.Check(first.ForecastAt({t + Duration::max().count()}, 5min), Duration::max());
+    Require(boundary.observation == Duration::max() && !boundary.option_quote && !boundary.future_quote &&
+            boundary.status == Accepted, "largest representable age rejected");
+    a.stale = true;
+    const auto refused = first.Forecast(5min);
+    Require(times.Check(refused, 30s).status == ModelRefusal && times.Check(refused, 60s).status == ModelRefusal &&
+            refused.prediction == std::unexpected(ForecastError::Stale) && a.gaps.empty() &&
+            a.observations.size() == 1, "consumer overrode model refusal or triggered a gap");
+
+    Require(inputs.OnTick(Snapshot(t + 60 * kSecond, 100), t + 60 * kSecond).has_value(), "IV pin");
+    Require(a.observations.size() == 1 && a.gaps.size() == 1 && a.gaps[0].reason == GapReason::MissingData,
+            "new maturity silently replaced the pinned future");
+    const auto next = t + 120 * kSecond;
+    auto stale = Snapshot(next, 100, "FCEU_20260616");
+    stale.books[1].bid_time_ns = next - 10 * kSecond - 1;
+    stale.books[0].ask_time_ns.reset();
+    Require(inputs.OnTick(stale, next) && a.gaps.size() == 2 && a.gaps.back().reason == GapReason::StaleQuote,
+            "stale quote must take precedence over missing data");
+}
+
+void RvInputs(const std::filesystem::path& root) {
+    auto cfg = Config(root, "typed-rv");
+    cfg.estimator.target = "rv";
+    cfg.estimator.max_quote_age_seconds = 60;
+    const auto run = [&](int recovery) {
+        Trace<RvObservation> a, b;
+        const auto clock = [] { return Timestamp{0}; };
+        EstimatorAdapter first(Probe<RvObservation>{a}, clock);
+        EstimatorAdapter second(Probe<RvObservation>{b}, clock);
+        te::EstimatorInputs inputs(cfg);
+        inputs.Bind(kFuture, first);
+        inputs.Bind(kFuture, second);
+        const auto tick = [&](int sec, int price) {
+            const auto time = sec * kSecond;
+            auto books = Snapshot(time, price);
+            if (!price) books.books[0].asks.clear();
+            Require(inputs.OnTick(books, time).has_value(), "typed RV tick");
+        };
+        tick(0, 100);
+        tick(90, 110);
+        tick(120, 121);
+        tick(120, 121);
+        tick(180, 0);
+        tick(240, 0);
+        tick(recovery, 80);
+        tick(recovery + 60, 88);
+        Require(a.observations.size() == 3 && b.observations.size() == 3 &&
+                inputs.computations().log_return == 3 && !inputs.computations().iv_mid,
+                "wrong number of RV updates or computations");
+        Require(a.observations[0].time.ns == 60 * kSecond && a.observations[0].future_quote == Timestamp{0} &&
+                a.observations[0].log_return == 0. && a.observations[1].log_return == std::log1p(0.21),
+                "crossed grid point saw a future quote");
+        Require(a.observations.back().time.ns == (recovery + 60) * kSecond &&
+                a.observations.back().log_return == std::log1p(0.1), "did not rebase after gap");
+        Require(a.gaps.size() == static_cast<std::size_t>((recovery - 120) / 60), "missing RV gap segments");
+        for (std::size_t i = 0; i < a.gaps.size(); ++i) {
+            const auto& gap = a.gaps[i];
+            Require(gap.reason == GapReason::MissingData && gap.from.ns == (120 + 60 * i) * kSecond &&
+                    gap.to.ns == gap.from.ns + 60 * kSecond, "gap overlaps or reveals future recovery");
+        }
+    };
+    run(300);
+    run(360);
+
+    Trace<RvObservation> a;
+    EstimatorAdapter model(Probe<RvObservation>{a}, [] { return Timestamp{0}; });
+    te::EstimatorInputs inputs(cfg);
+    inputs.Bind(kFuture, model);
+    Require(inputs.OnTick(Snapshot(0, 100), 0) &&
+            inputs.OnTick(Snapshot(90 * kSecond, 110), 90 * kSecond, true) &&
+            inputs.OnTick(Snapshot(120 * kSecond, 121), 120 * kSecond) &&
+            a.observations.size() == 1 && a.observations[0].log_return == 0. &&
+            a.gaps.size() == 1 && a.gaps[0].reason == GapReason::TradingHalt && a.gaps[0].from.ns == 60 * kSecond,
+            "halt between steps lost or leaked into earlier grid point");
+    const auto halt = 180 * kSecond;
+    const auto restart = 240 * kSecond;
+    Require(inputs.OnTick(Snapshot(halt, 110), halt, true) && inputs.OnTick(Snapshot(halt, 110), halt, true) &&
+            inputs.OnTick(Snapshot(restart, 100), restart) && inputs.OnTick(Snapshot(restart, 110), restart) &&
+            inputs.OnTick(Snapshot(330 * kSecond, 121), 330 * kSecond) &&
+            a.gaps.size() == 3 && a.gaps[1].reason == GapReason::TradingHalt &&
+            a.gaps[2].reason == GapReason::MissingData && a.gaps[2].from.ns == halt && a.gaps[2].to.ns == restart &&
+            a.observations.size() == 2 && a.observations.back().time.ns == 300 * kSecond &&
+            a.observations.back().log_return == std::log1p(0.1), "halt replay or equal-time book update mishandled");
+}
+
+void CalendarGaps(const std::filesystem::path& root) {
+    auto cfg = Config(root, "calendar");
+    cfg.market_time.weekdays_only = true;
+    cfg.market_time.open_minute = 9 * 60;
+    cfg.market_time.close_minute = 17 * 60;
+    cfg.estimator.target = "rv";
+    cfg.estimator.sample_seconds = 86400;
+    const auto thursday = te::CalendarDays(20260611) * kSecond * 86400 + 36000 * kSecond;
+    const auto friday = thursday + 86400 * kSecond;
+    Trace<RvObservation> rv;
+    EstimatorAdapter model(Probe<RvObservation>{rv}, [] { return Timestamp{0}; });
+    te::EstimatorInputs grid(cfg);
+    grid.Bind(kFuture, model);
+    Require(grid.OnTick(Snapshot(thursday, 100), thursday) && grid.OnTick(Snapshot(friday, 101), friday) &&
+            rv.observations.empty() && rv.gaps.size() == 1 && rv.gaps[0].reason == GapReason::Overnight,
+            "RV bridged an overnight close without intermediate ticks");
+
+    cfg.estimator.target = "iv";
+    cfg.estimator.sample_seconds = 60;
+    cfg.market_time.option_close_minute = 16 * 60;
+    Trace<IvObservation> iv;
+    EstimatorAdapter option(Probe<IvObservation>{iv}, [] { return Timestamp{0}; });
+    te::EstimatorInputs inputs(cfg);
+    inputs.Bind(kCall, option);
+    const auto close = friday + 6 * 3600 * kSecond;
+    const auto monday = friday + 3 * 86400 * kSecond;
+    const auto books = Snapshot(friday, 100);
+    Require(inputs.OnTick(books, friday) && inputs.OnTick(books, close) &&
+            inputs.OnTick(books, close + 60 * kSecond, true) && inputs.OnTick(books, close + 60 * kSecond, true) &&
+            inputs.OnTick(Snapshot(monday, 100), monday),
+            "calendar ticks");
+    Require(iv.gaps.size() == 3 && iv.gaps[0].reason == GapReason::SessionBreak &&
+            iv.gaps[1].reason == GapReason::TradingHalt && iv.gaps[2].reason == GapReason::Weekend &&
+            iv.observations.size() == 2, "calendar, confirmed halt and stale quote priority");
+}
+
 void EmptyDumpDirectory(const std::filesystem::path& root) {
     auto cfg = Config(root, "iv-default-dump");
     cfg.dump_dir.clear();
@@ -201,6 +412,9 @@ int main() {
         std::filesystem::create_directories(root);
         Replay(root);
         RvGridUsesOnlyVisibleQuotes(root);
+        IvInputs(root);
+        RvInputs(root);
+        CalendarGaps(root);
         EmptyDumpDirectory(root);
         OutputFailure(root);
         std::filesystem::remove_all(root);

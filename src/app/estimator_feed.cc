@@ -1,6 +1,7 @@
 #include "app/estimator_feed.hpp"
 
 #include "strategy/gamma_scalping/black76.hpp"
+#include "strategy/gamma_scalping/realized_vol.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -8,6 +9,7 @@
 #include <map>
 #include <numeric>
 #include <sstream>
+#include <stdexcept>
 #include <vector>
 
 #ifndef TE_SOURCE_REVISION
@@ -27,6 +29,10 @@ std::optional<std::uint64_t> QuoteTime(const Book* book) {
 bool FutureTimestamp(const Book* book, std::uint64_t now) {
     return book && ((book->bid_time_ns && *book->bid_time_ns > now) ||
                     (book->ask_time_ns && *book->ask_time_ns > now));
+}
+
+bool Stale(std::optional<std::uint64_t> quote, std::uint64_t now, std::uint64_t max_age) {
+    return quote && *quote <= now && now - *quote > max_age;
 }
 
 struct Quote {
@@ -51,7 +57,8 @@ std::uint64_t CommonClose(const MarketTime& clock, int option_expiry, int future
 }
 
 EstimatorObservation Observe(const Leg& leg, const ExpiryNode* expiry, const MarketTime& clock,
-                             std::uint64_t now, std::uint64_t max_age, std::uint64_t common_close) {
+                             std::uint64_t now, std::uint64_t max_age, std::uint64_t common_close,
+                             bool need_iv, EstimatorInputs::Computations& computations) {
     EstimatorObservation sample;
     const auto* future = expiry ? expiry->future : nullptr;
     sample.instrument = {.option_id = leg.book->component_id, .symbol = leg.book->component_id,
@@ -77,6 +84,8 @@ EstimatorObservation Observe(const Leg& leg, const ExpiryNode* expiry, const Mar
     else if (!option_quote.valid(false) || !future_quote.valid(true)) sample.status = "invalid_quote";
     if (sample.status != "ok") return sample;
     sample.valid_until_ns = common_close;
+    if (!need_iv) return sample;
+    ++computations.iv_mid;
     const auto side = leg.kind == LegKind::Call ? OptionRight::Call : OptionRight::Put;
     // The existing feed strategy uses unit discounting. Log the same raw Black-76
     // inversion, independently of Kalman/smile estimates and trading eligibility.
@@ -92,12 +101,8 @@ EstimatorObservation Observe(const Leg& leg, const ExpiryNode* expiry, const Mar
 } // namespace
 
 Status EstimatorFeed::Begin(const Config& cfg) {
-    config_ = cfg;
     const bool enabled = cfg.estimator.enabled || cfg.run_task == "estimator";
-    if (enabled) {
-        clock_.Configure(cfg.market_time);
-        tick_size_ = std::stod(cfg.tick_size);
-    }
+    if (enabled) inputs_.emplace(cfg);
     const auto directory = std::filesystem::path(cfg.dump_dir.empty() ? "dump" : cfg.dump_dir) / cfg.population_id /
         std::to_string(cfg.slot_id) / "estimator";
     std::error_code error;
@@ -134,12 +139,77 @@ Status EstimatorFeed::Begin(const Config& cfg) {
 
 Status EstimatorFeed::OnTick(const SlotBooks& books, std::uint64_t now) {
     if (!begun_) return {};
+    return inputs_->Tick(books, now, false, &journal_, rv_journal_ ? &*rv_journal_ : nullptr);
+}
+
+EstimatorInputs::EstimatorInputs(const Config& cfg)
+    : settings_(cfg.estimator), weekdays_only_(cfg.market_time.weekdays_only), tick_size_(std::stod(cfg.tick_size)) {
+    if (settings_.sample_seconds <= 0 || settings_.max_quote_age_seconds < 0)
+        throw std::invalid_argument("invalid estimator sample interval or quote age");
+    clock_.Configure(cfg.market_time);
+    if (cfg.market_time.timezone != "UTC") zone_ = std::chrono::locate_zone(cfg.market_time.timezone);
+}
+
+const ObservationTimes& EstimatorInputs::Bind(const std::string& id, Iv& model) {
+    if (last_tick_ns_ || id.empty() || settings_.target != "iv" || model.Requirements().log_return ||
+        !bound_.insert(&model).second)
+        throw std::invalid_argument("invalid IV input binding");
+    auto& group = iv_[id];
+    group.requested |= model.Requirements().iv_mid;
+    return group.models[&model];
+}
+
+const ObservationTimes& EstimatorInputs::Bind(const std::string& id, Rv& model) {
+    if (last_tick_ns_ || id.empty() || settings_.target != "rv" || model.Requirements().iv_mid ||
+        !bound_.insert(&model).second)
+        throw std::invalid_argument("invalid RV input binding");
+    auto& group = rv_[id];
+    group.requested |= model.Requirements().log_return;
+    return group.models[&model];
+}
+
+std::optional<estimator::GapEvent> EstimatorInputs::Gap(std::uint64_t now, bool option, bool missing, bool stale) const {
+    using namespace std::chrono;
+    using enum estimator::GapReason;
+    if (!previous_sample_ns_ || *previous_sample_ns_ >= now) return {};
+    const auto from = *previous_sample_ns_;
+    auto reason = stale ? StaleQuote : MissingData;
+    // Use recurring hours here. The end of a contract is not a session break.
+    const auto closed = [&](bool is_option) { return !clock_.CanTrade(0, is_option, from, now - from); };
+    if (halted_ || halt_since_sample_) reason = TradingHalt;
+    else if (closed(false) || (option && closed(true))) {
+        const auto day = [&](std::uint64_t ns) {
+            const sys_time<nanoseconds> time{nanoseconds{ns}};
+            return zone_ ? floor<days>(zone_->to_local(time)) : local_days{floor<days>(time).time_since_epoch()};
+        };
+        const auto start = day(from), end = day(now);
+        reason = start == end ? SessionBreak : Overnight;
+        if (weekdays_only_ && (weekday{start} == Sunday || Saturday - weekday{start} <= end - start))
+            reason = Weekend;
+    } else if (!missing && !stale) return {};
+    return estimator::GapEvent{reason, {from}, {now}};
+}
+
+Status EstimatorInputs::OnTick(const SlotBooks& books, std::uint64_t now, bool halt) {
+    return Tick(books, now, halt, nullptr, nullptr);
+}
+
+void EstimatorInputs::UpdateHalt(std::uint64_t now, bool halt) {
+    // A replay of the halt at the last sampled boundary is already accounted
+    // for. A new snapshot at that timestamp can still change the visible book.
+    if (halt && (!halted_ || previous_sample_ns_ != now)) halt_since_sample_ = true;
+    halted_ = halt;
+}
+
+Status EstimatorInputs::Tick(const SlotBooks& books, std::uint64_t now, bool halt,
+                             EstimatorJournal* journal, RvJournal* rv_journal) {
     if (last_tick_ns_ && now < *last_tick_ns_)
         return std::unexpected("estimator feed clock moved backwards");
     last_tick_ns_ = now;
-    if (rv_journal_) return OnRvTick(books, now);
+    if (settings_.target == "rv") return OnRvTick(books, now, halt, rv_journal);
+    UpdateHalt(now, halt);
     if (next_sample_ns_ && now < *next_sample_ns_) return {};
-    const auto interval = static_cast<std::uint64_t>(config_.estimator.sample_seconds) * kNanosecondsPerSecond;
+    const auto interval = static_cast<std::uint64_t>(settings_.sample_seconds) * kNanosecondsPerSecond;
     const auto remainder = interval - now % interval;
     next_sample_ns_ = remainder <= std::numeric_limits<std::uint64_t>::max() - now
         ? now + remainder : std::numeric_limits<std::uint64_t>::max();
@@ -153,8 +223,11 @@ Status EstimatorFeed::OnTick(const SlotBooks& books, std::uint64_t now) {
     std::vector<EstimatorObservation> observations;
     observations.reserve(legs.size());
     std::map<std::pair<int, int>, std::uint64_t> session_closes;
+    const auto max_age = settings_.max_quote_age_seconds * kNanosecondsPerSecond;
     for (const auto& leg : legs) {
         if (leg.kind != LegKind::Call && leg.kind != LegKind::Put) continue;
+        const auto group = iv_.find(leg.book->component_id);
+        if (!journal && group == iv_.end()) continue;
         const auto expiry = std::ranges::find(chain.expiries, leg.expiry, &ExpiryNode::expiry);
         ExpiryNode binding;
         if (expiry != chain.expiries.end()) {
@@ -181,14 +254,40 @@ Status EstimatorFeed::OnTick(const SlotBooks& books, std::uint64_t now) {
             if (inserted) item->second = CommonClose(clock_, leg.expiry, binding.future_expiry, now);
             close = item->second;
         }
-        observations.push_back(Observe(leg, &binding, clock_, now,
-            static_cast<std::uint64_t>(config_.estimator.max_quote_age_seconds) * kNanosecondsPerSecond, close));
+        observations.push_back(Observe(leg, &binding, clock_, now, max_age, close,
+            journal || (!halted_ && group->second.requested), computations_));
     }
-    std::ranges::sort(observations, {}, [](const auto& observation) { return observation.instrument.option_id; });
-    return journal_.OnSample(now, observations);
+    if (journal) {
+        std::ranges::sort(observations, {}, [](const auto& observation) { return observation.instrument.option_id; });
+        return journal->OnSample(now, observations);
+    }
+    std::unordered_map<std::string, const EstimatorObservation*> samples;
+    for (const auto& row : observations) samples.emplace(row.instrument.option_id, &row);
+    for (auto& [id, group] : iv_) {
+        const auto* row = samples[id];
+        const bool stale = row && (Stale(row->option_quote_ns, now, max_age) ||
+                                   Stale(row->underlying_quote_ns, now, max_age));
+        const bool valid = !halted_ && row && (row->status == "ok" || row->status == "invalid_iv");
+        // The journal requires the midpoint to be bracketed by both side IVs.
+        // Keep this validity check only for models requesting IV.
+        const bool valid_iv = valid && group.requested && row->status == "ok" &&
+            *row->iv_bid <= *row->iv_mid && *row->iv_mid <= *row->iv_ask;
+        for (auto& [model, times] : group.models) {
+            const bool requested = model->Requirements().iv_mid;
+            const bool missing = !(requested ? valid_iv : valid);
+            if (const auto gap = Gap(now, true, missing, stale)) model->OnGap(*gap);
+            if (missing) continue;
+            const estimator::IvObservation obs{{now}, requested ? row->iv_mid : std::nullopt,
+                estimator::Timestamp{*row->option_quote_ns}, estimator::Timestamp{*row->underlying_quote_ns}};
+            if (model->Observe(obs)) times = {obs.time, obs.option_quote, obs.underlying_quote};
+        }
+    }
+    previous_sample_ns_ = now;
+    halt_since_sample_ = false;
+    return {};
 }
 
-Status EstimatorFeed::SampleRv(std::uint64_t now, std::uint64_t interval) {
+Status EstimatorInputs::SampleRv(std::uint64_t now, std::uint64_t interval, RvJournal* journal) {
     rv_sample_ = visible_futures_;
     for (auto& row : rv_sample_) {
         row.valid_until_ns = clock_.SessionEnd(row.expiry, false, now).value_or(0);
@@ -196,23 +295,56 @@ Status EstimatorFeed::SampleRv(std::uint64_t now, std::uint64_t interval) {
             !clock_.CanTrade(row.expiry, false, *row.quote_ns, now - *row.quote_ns))
             row.status = "previous_session_quote";
     }
-    if (auto status = rv_journal_->OnSample(now, rv_sample_); !status) return status;
+    if (journal) {
+        if (auto status = journal->OnSample(now, rv_sample_); !status) return status;
+    } else {
+        std::unordered_map<std::string, const RvObservation*> samples;
+        for (const auto& row : rv_sample_) samples.emplace(row.future_id, &row);
+        for (auto& [id, group] : rv_) {
+            const auto* row = samples[id];
+            const bool stale = row && Stale(row->quote_ns, now, settings_.max_quote_age_seconds * kNanosecondsPerSecond);
+            const bool valid = !halted_ && row && row->status == "ok" && row->valid_until_ns > now &&
+                row->quote_ns && *row->quote_ns <= now && row->mid && !stale;
+            const auto gap = Gap(now, false, !valid, stale);
+            std::optional<double> ret;
+            if (valid && group.previous_mid && !gap && group.requested) {
+                ++computations_.log_return;
+                ret = LogReturn(*group.previous_mid, *row->mid);
+            }
+            group.previous_mid = valid ? row->mid : std::nullopt;
+            for (auto& [model, times] : group.models) {
+                const bool requested = model->Requirements().log_return;
+                if (gap) model->OnGap(*gap);
+                else if (requested && !ret && previous_sample_ns_) {
+                    model->OnGap({estimator::GapReason::MissingData, {*previous_sample_ns_}, {now}});
+                }
+                if (!valid || (requested && !ret)) continue;
+                const estimator::RvObservation obs{{now}, requested ? ret : std::nullopt,
+                    estimator::Timestamp{*row->quote_ns}};
+                if (model->Observe(obs)) times = {obs.time, {}, obs.future_quote};
+            }
+        }
+        previous_sample_ns_ = now;
+        halt_since_sample_ = false;
+    }
     if (now > std::numeric_limits<std::uint64_t>::max() - interval)
         return std::unexpected("RV sample timestamp overflow");
     next_sample_ns_ = now + interval;
     return {};
 }
 
-Status EstimatorFeed::OnRvTick(const SlotBooks& books, std::uint64_t now) {
-    const auto interval = config_.estimator.sample_seconds * kNanosecondsPerSecond;
+Status EstimatorInputs::OnRvTick(const SlotBooks& books, std::uint64_t now, bool halt, RvJournal* journal) {
+    const auto interval = settings_.sample_seconds * kNanosecondsPerSecond;
     if (!next_sample_ns_) next_sample_ns_ = now;
     // Books already contains the arriving tick. Earlier grid points can only use
     // the snapshot saved from the preceding tick, including its missing sides.
     while (*next_sample_ns_ < now) {
-        if (auto status = SampleRv(*next_sample_ns_, interval); !status) return status;
+        if (auto status = SampleRv(*next_sample_ns_, interval, journal); !status) return status;
     }
+    UpdateHalt(now, halt);
     visible_futures_.clear();
     for (const auto& book : books.books) {
+        if (!journal && !rv_.contains(book.component_id)) continue;
         auto [it, inserted] = future_contracts_.try_emplace(book.component_id);
         if (inserted) {
             const auto desc = DescribeEncoded(book.component_id, tick_size_);
@@ -229,7 +361,7 @@ Status EstimatorFeed::OnRvTick(const SlotBooks& books, std::uint64_t now) {
             .last_trade_ns = contract.last_trade_ns, .mid = mid, .quote_ns = QuoteTime(&book),
             .status = FutureTimestamp(&book, now) ? "future_quote" : "ok"});
     }
-    if (*next_sample_ns_ == now) return SampleRv(now, interval);
+    if (*next_sample_ns_ == now) return SampleRv(now, interval, journal);
     return {};
 }
 
