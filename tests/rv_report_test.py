@@ -19,10 +19,10 @@ class RvReportTest(unittest.TestCase):
                         "models": [{"id": "rolling"}, {"id": "garch"}]}
             (directory / "manifest.json").write_text(json.dumps(manifest))
             (directory / "instruments.tsv").write_text("future_id\texpiry\tlast_trade_ns\nf\t20300101\t1200000000000\n")
-            (directory / "forecasts.tsv").write_text(
+            forecasts = (
                 "forecast_id\tfuture_id\testimator_id\torigin_ts_ns\ttarget_ts_ns\thorizon_seconds\tpredicted_variance"
                 "\tstatus\tforecast_compute_ns\n"
-                "1\tf\trolling\t0\t60000000000\t60\t0.0\tok\t20\n"
+                "1\tf\trolling\t0\t60000000000\t60\t{first}\tok\t20\n"
                 "2\tf\tgarch\t0\t60000000000\t60\t0.2\tok\t30\n"
                 "3\tf\trolling\t60000000000\t120000000000\t60\t0.1\tok\t40\n"
                 "4\tf\tgarch\t60000000000\t120000000000\t60\t0.4\tok\t50\n"
@@ -33,9 +33,15 @@ class RvReportTest(unittest.TestCase):
                 "forecast_id\tactual_variance\tscore_status\n"
                 "1\t0.1\tscored\n2\t0.1\tscored\n3\t0\tscored\n4\t0\tscored\n5\t0.2\tscored\n6\t\tmodel_not_ready\n"
             )
-            subprocess.run([sys.executable, "-B", SCRIPT, "--run", directory], check=True, capture_output=True)
-            with (directory / "metrics_by_future.tsv").open() as stream:
-                rolling, garch = csv.DictReader(stream, delimiter="\t")
+
+            def report(first, *args):
+                (directory / "forecasts.tsv").write_text(forecasts.format(first=first))
+                subprocess.run([sys.executable, "-B", SCRIPT, "--run", directory, *args],
+                               check=True, capture_output=True)
+                with (directory / "metrics_by_future.tsv").open() as stream:
+                    return list(csv.DictReader(stream, delimiter="\t"))
+
+            rolling, garch = report(0.0)
             self.assertEqual((rolling["n_scored"], garch["n_scored"]), ("3", "2"))
             self.assertEqual((rolling["n_common"], garch["n_common"]), ("2", "2"))
             self.assertEqual((rolling["n_common_qlike"], garch["n_common_qlike"]), ("1", "1"))
@@ -44,12 +50,19 @@ class RvReportTest(unittest.TestCase):
             self.assertAlmostEqual(float(rolling["qlike"]), math.log(.1))
             self.assertAlmostEqual(float(garch["qlike"]), math.log(.4))
 
-            subprocess.run([sys.executable, "-B", SCRIPT, "--run", directory,
-                            "--from-ns", "60000000000", "--until-ns", "180000000000"],
-                           check=True, capture_output=True)
-            with (directory / "metrics_by_future.tsv").open() as stream:
-                clipped = list(csv.DictReader(stream, delimiter="\t"))
+            clipped = report(0.0, "--from-ns", "60000000000", "--until-ns", "180000000000")
             self.assertTrue(all(row["n_forecasts"] == row["n_common"] == "1" for row in clipped))
+
+            # TestRollingZeroWindow residue, converted to a one-step rolling forecast.
+            predicted = float.fromhex("0x1.8p-69") / 3
+            rolling, garch = report(predicted)
+            for row in (rolling, garch):
+                self.assertEqual((row["n_common"], row["n_common_qlike"]), ("2", "2"))
+            # The positive residue admits the first origin for both models.
+            # The second origin has zero actual variance, so only its log term remains.
+            expected = (math.log(predicted) + .1 / predicted + math.log(.1)) / 2
+            self.assertTrue(math.isclose(float(rolling["qlike"]), expected))
+            self.assertAlmostEqual(float(garch["qlike"]), (math.log(.2) + .1 / .2 + math.log(.4)) / 2)
 
 
 if __name__ == "__main__":

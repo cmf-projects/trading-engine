@@ -91,6 +91,27 @@ void TestRolling() {
     CHECK(Near(timed.sum_squares(), 0.04, 1e-15));
 }
 
+void TestRollingZeroWindow() {
+    te::RollingVariance rolling;
+    rolling.ConfigureCount(3);
+    // The last nonzero return leaves one push before the periodic recomputation.
+    const double returns[] = {0.01, 0.002, 0.0, 0.0, 0.0};
+    for (double value : returns) {
+        rolling.Push(0, value);
+    }
+    CHECK(rolling.count() == 3);
+    CHECK(rolling.DirectSum() == 0.0);
+    // EST-02 characterizes the current residue. EST-06 should require exact zero.
+    CHECK(rolling.sum_squares() == 0x1.8p-69);
+
+    // A real variance smaller than that residue must still survive.
+    constexpr double tiny = 0x1p-36;
+    rolling.Push(0, tiny);
+    rolling.Push(0, 0.0);
+    CHECK(rolling.DirectSum() == tiny * tiny);
+    CHECK(rolling.sum_squares() == rolling.DirectSum());
+}
+
 void TestEwma() {
     CHECK(Near(te::EwmaStep(0.0001, 0.02, 0.9), 0.00013, 1e-18));
     CHECK(Near(te::EwmaLambda(60, 60), 0.5, 1e-15));
@@ -273,6 +294,7 @@ int main() {
     TestReturns();
     TestAnnualized();
     TestRolling();
+    TestRollingZeroWindow();
     TestEwma();
     TestHar();
     TestHorizon();
