@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -98,10 +99,10 @@ double VarianceScale(const Segments& segments) {
     return units;
 }
 
-void FitHarModel(EstimatorModelSettings& model, const Segments& segments, const te::EstimatorSettings& settings,
-                 double units) {
-    // All horizons share one training period, so only this fit's weights can be saved.
-    model.har_coefficients.clear();
+std::map<int, Parameters> FitHarModel(const EstimatorModelSettings& model, const Segments& segments,
+                                     const te::EstimatorSettings& settings, double units) {
+    // All horizons share one training period. Return only this fit's weights.
+    std::map<int, Parameters> coefficients;
     for (const auto horizon : settings.horizons_seconds) {
         const auto steps = static_cast<std::size_t>(horizon / settings.sample_seconds);
         std::vector<double> design, target;
@@ -123,9 +124,10 @@ void FitHarModel(EstimatorModelSettings& model, const Segments& segments, const 
         auto fitted = te::FitHar(target, design, static_cast<int>(target.size()), 3);
         if (!fitted) throw std::runtime_error("HAR training is rank-deficient at " + std::to_string(horizon) + " seconds");
         fitted->beta[0] *= units;
-        model.har_coefficients[horizon] = std::move(fitted->beta);
+        coefficients.emplace(horizon, std::move(fitted->beta));
         std::cerr << model.id << " horizon=" << horizon << " fit_pairs=" << target.size() << '\n';
     }
+    return coefficients;
 }
 
 // Coordinates begin with the log variance scale relative to train RV.
@@ -289,7 +291,7 @@ int main(int argc, char** argv) {
         const double units = VarianceScale(segments);
         bool any = false;
         for (auto& model : settings.models) {
-            if (model.kind == "har") FitHarModel(model, segments, settings, units);
+            if (model.kind == "har") model.har_coefficients = FitHarModel(model, segments, settings, units);
             else if (te::UsesRvQuasiLikelihood(model.kind))
                 FitConditionalModel(model, settings.sample_seconds, segments, units);
             else continue;

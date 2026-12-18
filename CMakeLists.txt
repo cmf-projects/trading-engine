@@ -217,6 +217,7 @@ te_test(estimator_contract)
 target_include_directories(estimator_contract_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 te_test(estimator_iv_adapter te_estimator)
 te_test(estimator_rv_adapter te_estimator)
+te_test(estimator_rv_learning te_estimator te_config)
 te_test(estimator_journal te_estimator)
 te_test(estimator_feed te_app)
 te_test(estimator_population te_app PkgConfig::JSON_C)
@@ -266,6 +267,9 @@ if(Python3_Interpreter_FOUND)
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/estimator_report_test.py)
   add_test(NAME rv_fit
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/rv_fit_test.py $<TARGET_FILE:fit_rv>)
+  add_test(NAME rv_fit_learning
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/rv_fit_test.py
+            $<TARGET_FILE:fit_rv> $<TARGET_FILE:estimator_rv_learning_test>)
   add_test(NAME rv_report
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/rv_report_test.py)
   add_test(NAME compare_hedge_replay

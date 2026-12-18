@@ -37,7 +37,8 @@ public:
     void Observe(double log_return);
     // History only. Scope, training cutoff and horizon are checked at prediction time.
     [[nodiscard]] bool Ready() const;
-    [[nodiscard]] std::optional<double> Forecast(int steps) const;
+    // The typed estimator selects any newer HAR weights for this origin.
+    [[nodiscard]] std::optional<double> Forecast(int steps, const HarModel* selected_har = nullptr) const;
 
 private:
     struct Rolling {
@@ -127,7 +128,7 @@ private:
         std::map<int, HarModel> models;
         void OnGap();
         void Observe(double log_return);
-        [[nodiscard]] std::optional<double> Forecast(int steps) const;
+        [[nodiscard]] std::optional<double> Forecast(int steps, const HarModel* selected) const;
     };
 
     std::variant<std::monostate, Rolling, Ewma, Garch, Egarch, Heston, HullWhite, Scott, FastSlow, Har> model_;
@@ -137,10 +138,21 @@ private:
 
 namespace estimator {
 
+// A slot's online adapter can supply a replacement for a fitted horizon.
+// Query by forecast origin, not request time. Reset clears only the sampler.
+struct HarUpdate {
+    std::string future_id;
+    int sample_seconds;
+    int horizon_seconds;
+    Timestamp available;
+    HarModel model;
+};
+using ReadHarUpdate = std::function<std::optional<HarUpdate>(int horizon_seconds, Timestamp origin)>;
+
 // One instance per future. Model parameters and grid must pass ValidateEstimatorSettings.
 [[nodiscard]] std::unique_ptr<IEstimator<RvObservation, RvPrediction>>
 MakeRvEstimator(EstimatorModelSettings settings, int sample_seconds, std::string future_id,
-                std::function<Timestamp()> clock);
+                std::function<Timestamp()> clock, ReadHarUpdate updates = {});
 
 }  // namespace estimator
 }  // namespace te

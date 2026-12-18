@@ -8,7 +8,7 @@ import tempfile
 import tomllib
 
 
-def main(executable):
+def main(executable, learning_test=None):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         config = root / "rv.toml"
@@ -100,6 +100,12 @@ scott_log_variance_var = 0.5
             assert model["training"] == {"future_id": "future", "from_ns": 0, "until_ns": 160 * step,
                                          "sample_seconds": 60}
 
+        if learning_test:
+            trained = root / "trained.toml"
+            trained.write_text(fitted)
+            subprocess.run([learning_test, trained], check=True)
+            return
+
         def request_horizons(output, horizons):
             updated, count = re.subn(r"(?m)^horizons_seconds\s*=\s*\[[^]]*\]",
                                      f"horizons_seconds = {horizons}", output)
@@ -139,4 +145,4 @@ scott_log_variance_var = 0.5
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])
