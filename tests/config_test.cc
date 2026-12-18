@@ -1,12 +1,15 @@
 #include "config/config.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <toml++/toml.hpp>
 #include <unistd.h>
 
 namespace {
@@ -22,10 +25,29 @@ void Check(bool cond, const char* expr, int line) {
 
 #define CHECK(cond) Check(static_cast<bool>(cond), #cond, __LINE__)
 
+const std::filesystem::path& ConfigDirectory() {
+    struct Directory {
+        std::filesystem::path path;
+        Directory() {
+            auto pattern = (std::filesystem::temp_directory_path() / "te-config-XXXXXX").string();
+            if (!::mkdtemp(pattern.data())) throw std::runtime_error("cannot create temporary config directory");
+            path = pattern;
+        }
+        ~Directory() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+    static const Directory dir;
+    return dir.path;
+}
+
 [[nodiscard]] std::string WriteTemp(const std::string& body) {
-    const std::string path = "/tmp/te-config-" + std::to_string(::getpid()) + ".toml";
+    const auto path = (ConfigDirectory() / "config.toml").string();
     std::ofstream out(path);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
     out << body;
+    out.close();
     return path;
 }
 
@@ -636,22 +658,90 @@ void TestPopulationWorkers() {
     }
 }
 
+void ExpectPopulationError(const std::string& body, std::initializer_list<std::string_view> fields) {
+    try {
+        (void)PopulationFrom(body);
+        std::cerr << "unexpectedly accepted:\n" << body << "\n";
+        CHECK(false);
+    } catch (const std::exception& ex) {
+        for (const auto field : fields) {
+            if (std::string_view(ex.what()).find(field) == std::string_view::npos) {
+                std::cerr << "missing " << field << " in " << ex.what() << "\n";
+                CHECK(false);
+            }
+        }
+    }
+}
+
+void TestDynamicsModes() {
+    const auto path_literal = [](const std::string& path) {
+        std::ostringstream out;
+        out << toml::value{path};
+        return out.str();
+    };
+    const auto dump = (ConfigDirectory() / "dump").string();
+    const auto model = (ConfigDirectory() / "slot's seed.json").string();
+    const auto dump_setting = "dump_dir=" + path_literal(dump) + "\n";
+    const auto model_setting = "smile.dynamics.model_path=" + path_literal(model) + "\n";
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='compare'\nfut_dataset='f'\nopt_dataset='o'\n"
+                               "smile.approximation='svi'\nrun." + dump_setting;
+    const std::string variant = "[strategies.a.variants.on]\nslot_id=4\nsmile.approximation='svi'\n";
+    const std::string default_path = "smile_dynamics.json";
+    const auto check_slot = [](const te::Config& slot, const std::string& strategy,
+                               const std::string& mode, const std::string& path) {
+        CHECK(slot.strategy_mode == strategy);
+        CHECK(slot.smile.dynamics.mode == mode);
+        CHECK(slot.smile.dynamics.model_path == path);
+        const auto replay = PopulationFrom(EffectiveText(slot));
+        CHECK(!replay.multi && replay.slots.size() == 1);
+        const auto& restored = replay.slots.at(0);
+        CHECK(restored.strategy_mode == strategy && restored.smile.dynamics.mode == mode);
+        CHECK(restored.smile.dynamics.model_path == path && restored.slot_id == slot.slot_id);
+    };
+    for (const std::string run : {"train", "frozen", "adaptive"}) {
+        const auto one = single + "run.mode='" + run + "'\n";
+        const auto many = shared + "[run]\nmode='" + run + "'\n" + dump_setting;
+        for (const std::string mode : {"disabled", "train", "frozen", "adaptive"}) {
+            const auto setting = "smile.dynamics.mode='" + mode + "'\n";
+            check_slot(PopulationFrom(one + setting).slots.at(0), run, mode, default_path);
+            ExpectPopulationError(many + variant + setting,
+                                  {"slot_id=4", "smile.dynamics.mode", "run.mode", "smile.dynamics.enabled"});
+        }
+        check_slot(PopulationFrom(one).slots.at(0), run, "disabled", default_path);
+        check_slot(PopulationFrom(one + "smile.dynamics.enabled=true").slots.at(0), run, "disabled", default_path);
+        check_slot(PopulationFrom(one + "smile.dynamics.enabled=false").slots.at(0), run, "disabled", default_path);
+        const auto local = "strategy.mode='" + run + "'\n";
+        check_slot(PopulationFrom(single + local).slots.at(0), run, "disabled", default_path);
+        ExpectPopulationError(many + variant + local, {"slot_id=4", "strategy.mode", "run.mode"});
+
+        const auto population = PopulationFrom(many + variant + "smile.dynamics.enabled=true\n"
+            "[strategies.a.variants.off]\nslot_id=5\nsmile.approximation='svi'\nsmile.dynamics.enabled=false\n"
+            "[strategies.a.variants.omitted]\nslot_id=6\nsmile.approximation='svi'\n"
+            "[strategies.a.variants.custom]\nslot_id=7\nsmile.approximation='svi'\nsmile.dynamics.enabled=true\n" +
+            model_setting);
+        CHECK(population.multi && population.slots.size() == 4);
+        check_slot(population.slots.at(0), run, run, dump + "/compare/4/" + default_path);
+        check_slot(population.slots.at(1), run, "disabled", default_path);
+        check_slot(population.slots.at(2), run, "disabled", default_path);
+        check_slot(population.slots.at(3), run, run, model);
+        const auto replay = PopulationFrom(PopulationText(population));
+        CHECK(replay.multi && replay.slots.size() == population.slots.size());
+        for (size_t i = 0; i < population.slots.size(); ++i)
+            CHECK(EffectiveText(replay.slots.at(i)) == EffectiveText(population.slots[i]));
+    }
+
+    // In a single config, run.mode wins over strategy.mode but does not prevent a model write.
+    const auto frozen = single + "run.mode='frozen'\nstrategy.mode='adaptive'\nsmile.dynamics.enabled=false\n"
+                                "smile.dynamics.mode='train'\n" + model_setting;
+    check_slot(PopulationFrom(frozen).slots.at(0), "frozen", "train", model);
+    ExpectPopulationError(single + "run.mode='disabled'", {"run.mode"});
+    ExpectPopulationError(single + "smile.dynamics.mode='unknown'", {"smile.dynamics.mode"});
+}
+
 void TestPopulationValidation() {
     const std::string header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
     const std::string variant = "[strategies.a.variants.b]\nslot_id=4\n";
-    const auto reject = [](const std::string& body, std::initializer_list<std::string_view> fields) {
-        try {
-            (void)PopulationFrom(body);
-            CHECK(false);
-        } catch (const std::exception& ex) {
-            for (const auto field : fields) {
-                if (std::string_view(ex.what()).find(field) == std::string_view::npos) {
-                    std::cerr << "missing " << field << " in " << ex.what() << "\n";
-                    CHECK(false);
-                }
-            }
-        }
-    };
+    const auto reject = ExpectPopulationError;
     for (const auto invalid : {"-1", "4294967296", "1.0", "true", "'2'", "[]"}) {
         reject(header + "workers=" + invalid + "\n" + variant, {"run.workers"});
     }
@@ -1124,7 +1214,7 @@ half_life_seconds=240
 void TestMissingFile() {
     bool threw = false;
     try {
-        (void)te::LoadConfig("/tmp/te-config-missing.toml");
+        (void)te::LoadConfig((ConfigDirectory() / "missing.toml").string());
     } catch (const std::exception& ex) {
         threw = true;
         CHECK(std::string(ex.what()).find("not found") != std::string::npos);
@@ -1149,6 +1239,7 @@ int main() {
     TestMarketTime();
     TestSviConfig();
     TestSmileCombinations();
+    TestDynamicsModes();
     TestMissingFile();
     TestPopulationExample();
     TestPopulationOptionHours();
