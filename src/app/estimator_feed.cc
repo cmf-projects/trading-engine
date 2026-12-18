@@ -111,6 +111,10 @@ EstimatorObservation Observe(const Leg& leg, const ExpiryNode* expiry, const Mar
 } // namespace
 
 Status EstimatorFeed::Begin(const Config& cfg) {
+    if (cfg.estimator.target == "surface") {
+        if (cfg.run_task != "estimator") return std::unexpected("surface requires a research slot");
+        if (auto status = ValidateEstimatorSettings(cfg.estimator); !status) return status;
+    }
     if (cfg.estimator.ensemble) {
         if (cfg.run_task != "estimator") return std::unexpected("ensemble requires a research slot");
         if (auto status = ValidateEstimatorSettings(cfg.estimator); !status) return status;
@@ -148,16 +152,20 @@ Status EstimatorFeed::Begin(const Config& cfg) {
     WriteConfig(provenance, cfg);
     auto settings = cfg.estimator;
     settings.enabled = true;
-    if (settings.target == "rv") rv_journal_.emplace();
-    auto status = rv_journal_ ? rv_journal_->Begin(directory.string(), settings, provenance.str())
-                              : journal_.Begin(directory.string(), settings, provenance.str());
+    const auto begin = [&](auto& journal) { return journal.Begin(directory.string(), settings, provenance.str()); };
+    Status status;
+    if (settings.target == "surface") status = begin(surface_journal_.emplace());
+    else if (settings.target == "rv") status = begin(rv_journal_.emplace());
+    else status = begin(journal_);
     begun_ = status.has_value();
     return status;
 }
 
 Status EstimatorFeed::OnTick(const SlotBooks& books, std::uint64_t now) {
     if (!begun_) return {};
-    return inputs_->Tick(books, now, false, &journal_, rv_journal_ ? &*rv_journal_ : nullptr);
+    auto* iv = rv_journal_ || surface_journal_ ? nullptr : &journal_;
+    return inputs_->Tick(books, now, false, iv, rv_journal_ ? &*rv_journal_ : nullptr,
+                         surface_journal_ ? &*surface_journal_ : nullptr);
 }
 
 EstimatorInputs::EstimatorInputs(const Config& cfg)
@@ -232,7 +240,7 @@ std::optional<estimator::GapEvent> EstimatorInputs::Gap(std::uint64_t now, bool 
 }
 
 Status EstimatorInputs::OnTick(const SlotBooks& books, std::uint64_t now, bool halt) {
-    return Tick(books, now, halt, nullptr, nullptr);
+    return Tick(books, now, halt, nullptr, nullptr, nullptr);
 }
 
 void EstimatorInputs::UpdateHalt(std::uint64_t now, bool halt) {
@@ -243,7 +251,7 @@ void EstimatorInputs::UpdateHalt(std::uint64_t now, bool halt) {
 }
 
 Status EstimatorInputs::Tick(const SlotBooks& books, std::uint64_t now, bool halt,
-                             EstimatorJournal* journal, RvJournal* rv_journal) {
+                             EstimatorJournal* journal, RvJournal* rv_journal, SurfaceJournal* surface_journal) {
     if (last_tick_ns_ && now < *last_tick_ns_)
         return std::unexpected("estimator feed clock moved backwards");
     last_tick_ns_ = now;
@@ -266,7 +274,7 @@ Status EstimatorInputs::Tick(const SlotBooks& books, std::uint64_t now, bool hal
     for (const auto& leg : legs) {
         if (leg.kind != LegKind::Call && leg.kind != LegKind::Put) continue;
         const auto group = iv_.find(leg.book->component_id);
-        if (!journal && group == iv_.end()) continue;
+        if (!journal && !surface_journal && group == iv_.end()) continue;
         const auto expiry = std::ranges::find(chain.expiries, leg.expiry, &ExpiryNode::expiry);
         ExpiryNode binding;
         if (expiry != chain.expiries.end()) {
@@ -294,8 +302,18 @@ Status EstimatorInputs::Tick(const SlotBooks& books, std::uint64_t now, bool hal
             close = item->second;
         }
         observations.push_back(Observe(leg, &binding, clock_, now, max_age, close,
-            journal || (!halted_ && group->second.requested), computations_));
+            journal || surface_journal || (!halted_ && group->second.requested), computations_));
+        auto& row = observations.back();
+        if (surface_journal && row.status == "ok") {
+            const auto option = *row.option_quote_ns, future = *row.underlying_quote_ns;
+            if (!clock_.CanTrade(leg.expiry, true, option, now - option) ||
+                !clock_.CanTrade(binding.future_expiry, false, future, now - future))
+                row.status = "previous_session_quote";
+            else if (*row.iv_mid < *row.iv_bid || *row.iv_mid > *row.iv_ask)
+                row.status = "invalid_iv";
+        }
     }
+    if (surface_journal) return SampleSurface(now, observations, *surface_journal);
     if (journal && !research_) return journal->OnSample(now, observations);
     std::unordered_map<std::string, const EstimatorObservation*> samples;
     for (const auto& row : observations) {
@@ -328,6 +346,52 @@ Status EstimatorInputs::Tick(const SlotBooks& books, std::uint64_t now, bool hal
     halt_since_sample_ = false;
     if (journal) return journal->OnSample(now, observations);
     return {};
+}
+
+Status EstimatorInputs::SampleSurface(std::uint64_t now, std::vector<EstimatorObservation>& rows, SurfaceJournal& journal) {
+    std::map<SliceKey, std::vector<EstimatorObservation>> grouped;
+    for (auto& row : rows) {
+        const auto& instrument = row.instrument;
+        if (instrument.underlying_id.empty() || instrument.expiry_ns <= now) continue;
+        SliceKey key{instrument.underlying_id, instrument.expiry};
+        auto [it, inserted] = surface_.try_emplace(key);
+        if (inserted) {
+            it->second.expiry_ns = instrument.expiry_ns;
+            it->second.model = estimator::MakeSurfaceEstimator(settings_.models.front(), [this] {
+                return estimator::Timestamp{previous_sample_ns_.value()};
+            });
+        }
+        grouped[key].push_back(std::move(row));
+    }
+    // Keep an explicit empty slice when all its contracts disappear. A prior
+    // valid surface must not become the fact for a later missing observation.
+    std::vector<SurfaceSample> samples;
+    samples.reserve(surface_.size());
+    for (auto& [key, slice] : surface_) {
+        if (slice.expiry_ns <= now) continue;
+        estimator::SurfaceObservation snapshot{{now}, key.first, key.second, slice.expiry_ns, {}};
+        if (const auto found = grouped.find(key); found != grouped.end() && !halted_) {
+            try {
+                snapshot = estimator::BuildSurface({now}, found->second, settings_.surface_k);
+            } catch (const std::invalid_argument& error) {
+                return std::unexpected("surface " + key.first + ": " + error.what());
+            }
+        } else {
+            for (double k : settings_.surface_k)
+                snapshot.nodes.push_back({k, {}, {}, 0, halted_ ? "trading_halt" : "missing_instrument"});
+        }
+        const bool available = std::ranges::any_of(snapshot.nodes, [](const auto& node) { return node.iv.has_value(); });
+        const bool stale = !available && std::ranges::any_of(snapshot.nodes, [](const auto& node) {
+            return node.status == "stale_quote";
+        });
+        if (auto gap = Gap(now, true, !available, stale)) slice.model->OnGap(*gap);
+        if (available && !slice.model->Observe(snapshot))
+            return std::unexpected("surface estimator rejected observation for " + key.first);
+        samples.push_back({std::move(snapshot), slice.model.get()});
+    }
+    previous_sample_ns_ = now;
+    halt_since_sample_ = false;
+    return journal.OnSample(now, samples);
 }
 
 Status EstimatorInputs::SampleRv(std::uint64_t now, std::uint64_t interval, RvJournal* journal) {
@@ -509,6 +573,7 @@ void EstimatorInputs::CheckpointGroups(checkpoint::Archive& ar, const SlotBooks&
 }
 
 void EstimatorFeed::Checkpoint(checkpoint::Archive& ar, const SlotBooks& books) {
+    ar.Require(!surface_journal_, "surface checkpoints are unsupported");
     ar.Require(begun_ && inputs_ && inputs_->research_, "checkpoint requires an active research slot");
     auto& inputs = *inputs_;
     ar.Require(!ar.Loading() || !inputs.last_tick_ns_, "cannot resume after the first tick");
@@ -536,6 +601,7 @@ void EstimatorFeed::Checkpoint(checkpoint::Archive& ar, const SlotBooks& books) 
 
 Status EstimatorFeed::Finish(std::uint64_t now) {
     if (!begun_) return {};
+    if (surface_journal_) return surface_journal_->Finish(now);
     if (rv_journal_) return rv_journal_->Finish();
     // A short horizon may end between the last IV sample and the final
     // tick. Leave it for the continuation, which will see the next sample.

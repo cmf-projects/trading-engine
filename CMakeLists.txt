@@ -71,7 +71,9 @@ add_library(te_estimator
   src/estimator/journal.cc
   src/estimator/model.cc
   src/estimator/rv_journal.cc
-  src/estimator/rv_model.cc)
+  src/estimator/rv_model.cc
+  src/estimator/surface.cc
+  src/estimator/surface_journal.cc)
 target_include_directories(te_estimator PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(te_estimator PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(te_estimator PUBLIC te_estimator_settings)
@@ -218,6 +220,8 @@ endfunction()
 
 te_test(estimator_contract)
 te_test(estimator_ensemble te_estimator)
+te_test(estimator_surface te_estimator)
+te_test(surface_journal te_estimator PkgConfig::JSON_C)
 target_include_directories(estimator_contract_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 te_test(estimator_iv_adapter te_estimator)
 te_test(estimator_rv_adapter te_estimator)

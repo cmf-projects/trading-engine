@@ -79,7 +79,7 @@ void ValidateSettings(const toml::table& table, const std::string& path, const s
         {"", {"strategy", "hedge_cost", "smile", "estimator", "md_lag_ns", "delta_ns", "impact_lambda"}},
         {"estimator", {"enabled", "target", "sample_seconds", "forecast_seconds", "max_quote_age_seconds",
                        "horizons_seconds", "models", "model_id", "start", "learning",
-                       "checkpoint_in", "checkpoint_out", "ensemble"}},
+                       "checkpoint_in", "checkpoint_out", "ensemble", "surface_k"}},
         {"estimator.ensemble", {"id", "weights"}},
         {"strategy", {"entry_mode", "entry_allocation", "staged_entry", "exit_mode", "holding_seconds",
             "portfolio_management", "portfolio_rolling_exit", "portfolio_adaptive_exit", "portfolio_adaptive_entry",

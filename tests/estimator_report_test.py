@@ -22,7 +22,7 @@ START = 1_780_000_000_000_000_007
 
 
 def slot_manifest(kind, model, **overrides):
-    iv = kind == "iv"
+    iv = kind in ("iv", "surface")
     tags = "raw_iv_model=Black76\ndiscount=1" if iv else "raw_rv_price=two_sided_futures_mid"
     provenance = f"""source_revision=test
 {tags}
@@ -684,6 +684,190 @@ class IvComparisonTests(unittest.TestCase):
                 write_tsv(self.b / f"{table}.tsv", rows)
                 with self.assertRaisesRegex(ValueError, reason):
                     list(report.iv_points(self.b, slot_manifest("iv", "a")))
+
+
+def surface_slot(directory, origin=(.2, .2, .2), targets=((.21, .21, .21),),
+                 contracts=(("F", "20260626"),), offset=0):
+    directory.mkdir(exist_ok=True)
+    grid = [-.1, 0, .1]
+    horizons = [60 * i for i in range(1, len(targets) + 1)]
+    manifest = slot_manifest("surface", "a", target="iv_surface", surface_k=grid, horizons_seconds=horizons,
+                             models=[dict(id="a", kind="surface_persistence")],
+                             target_matching="latest_surface_as_of", invalid_observation_policy="no_carry")
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    instruments, observations, forecasts, scores = [], [], [], []
+    start = START + offset
+    for underlying, expiry in contracts:
+        contract = dict(underlying_id=underlying, expiry=expiry)
+        close = START + 10_000 * NS
+        instruments.append(dict(contract, expiry_ns=close))
+        for index, k in enumerate(grid):
+            node = dict(contract, k=k)
+            for duration, values in zip([0, *horizons], (origin, *targets)):
+                ts, oid, iv = start + duration * NS, len(observations) + 1, values[index]
+                status = "ok" if iv is not None else "outside_range"
+                observations.append(dict(node, observation_id=oid, ts_ns=ts, iv=iv, status=status,
+                                         quote_ts_ns=ts if iv is not None else "",
+                                         valid_until_ns=close if iv is not None else 0))
+                if not duration:
+                    source, prediction, reason = oid, iv, status
+                    continue
+                fid = len(forecasts) + 1
+                forecasts.append(dict(node, forecast_id=fid, estimator_id="a", origin_ts_ns=start, target_ts_ns=ts,
+                                      horizon_seconds=duration, origin_observation_id=source, predicted_iv=prediction,
+                                      status=reason))
+                result = reason if prediction is None else "missing_target_node" if iv is None else "scored"
+                scored = result == "scored"
+                scores.append(dict(forecast_id=fid, score_status=result, target_observation_id=oid if scored else "",
+                                   actual_iv=iv if scored else "", fact_ts_ns=ts if scored else "",
+                                   fact_available_ts_ns=ts if scored else ""))
+    tables = dict(instruments=instruments, observations=observations, forecasts=forecasts, scores=scores)
+    for name, rows in tables.items():
+        write_tsv(directory / f"{name}.tsv", rows)
+    return tables
+
+
+class SurfaceTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.a, self.b = root / "1", root / "2"
+        surface_slot(self.a)
+        self.tables = surface_slot(self.b)
+
+    def report(self, *args, single=False, error=None):
+        output = self.a / "report/metrics_by_surface.tsv" if single else self.a.parent / "surface_comparison.tsv"
+        source = ["--run", self.a] if single else ["--compare", self.a, self.b]
+        result = subprocess.run([sys.executable, "-B", ROOT / "scripts/estimator_report.py", *source, *args],
+                                text=True, capture_output=True, cwd=self.a.parent)
+        if error:
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertRegex(result.stderr, error)
+            self.assertNotIn("Traceback", result.stderr)
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with output.open(newline="") as stream:
+            return list(csv.DictReader(stream, delimiter="\t"))
+
+    def test_copy_and_shift_in_percentage_points(self):
+        surface_slot(self.a, targets=((.2, .2, .2), (.21, .21, .21)),
+                     contracts=(("F", "20260626"), ("F", "20260724"), ("G", "20260626")))
+        rows = self.report(single=True)
+        self.assertEqual(rows[0]["scope"], "all")
+        self.assertEqual(rows[0]["n_common"], "18")
+        self.assertAlmostEqual(float(rows[0]["rmse_iv_pp"]), .5 ** .5)
+        for row in rows[1:]:
+            shift = 0 if row["horizon_seconds"] == "60" else 1
+            self.assertAlmostEqual(float(row["mae_iv_pp"]), shift)
+            self.assertAlmostEqual(float(row["rmse_iv_pp"]), shift)
+            self.assertAlmostEqual(float(row["bias_iv_pp"]), -shift)
+        self.assertEqual(len([r for r in rows if r["scope"] == "expiry"]), 6)
+        self.assertEqual(len([r for r in rows if r["scope"] == "node"]), 18)
+        self.assertEqual(self.report("--horizon", "1m", single=True)[0]["n_scored"], "9")
+
+    def test_missing_nodes_and_empty_common_sample(self):
+        surface_slot(self.a, origin=(None, .2, .2), targets=((.21, .21, None),))
+        surface_slot(self.b, origin=(0, .2, .4))
+        first, second = self.report()[:2]
+        self.assertEqual([first[key] for key in ("n_forecasts", "n_issued", "n_scored", "n_common")],
+                         ["3", "2", "1", "1"])
+        self.assertEqual([float(first[key]) for key in ("issued_fraction", "valid_fraction", "common_fraction")],
+                         [2 / 3, 1 / 3, 1 / 3])
+        self.assertEqual(json.loads(first["forecast_status_counts"]), {"ok": 2, "outside_range": 1})
+        self.assertEqual(json.loads(first["score_status_counts"]),
+                         {"scored": 1, "outside_range": 1, "missing_target_node": 1})
+        self.assertEqual((second["n_scored"], second["n_common"]), ("3", "1"))
+        self.assertAlmostEqual(float(second["mae_iv_pp"]), 1)
+        for settings in (dict(origin=(.2, None, .2)), dict(offset=1), dict(contracts=(("G", "20260626"),))):
+            surface_slot(self.b, **settings)
+            for row in self.report():
+                self.assertEqual(row["n_common"], "0")
+                for name in ("mae_iv_pp", "rmse_iv_pp", "bias_iv_pp"):
+                    self.assertEqual(row[name], "")
+                if not int(row["n_forecasts"]):
+                    self.assertEqual(row["valid_fraction"], "")
+
+    def test_whole_horizon_missing_for_one_surface(self):
+        tables = surface_slot(self.a, targets=((.21, .21, .21), (.3, .3, .3)),
+                              contracts=(("F", "20260626"), ("G", "20260626")))
+        lost = {row["forecast_id"] for row in tables["forecasts"]
+                if row["underlying_id"] == "F" and row["horizon_seconds"] == 120}
+        for name in ("forecasts", "scores"):
+            write_tsv(self.a / f"{name}.tsv", [row for row in tables[name] if row["forecast_id"] not in lost])
+        self.report(single=True, error="incomplete surface forecast grid")
+
+    def test_as_of_settlement_respects_sessions_quote_age_and_finish(self):
+        tables = surface_slot(self.a, targets=((.21, .21, .21), (.3, .3, .3)))
+        # Move the first target's observation back by 1 ns. Only the next
+        # snapshot can settle it. One node expires and another becomes stale.
+        stamp = START + 60 * NS - 1
+        for obs, score in zip(tables["observations"][1::3], tables["scores"][::2]):
+            obs.update(ts_ns=stamp, quote_ts_ns=stamp)
+            score.update(fact_ts_ns=stamp, fact_available_ts_ns=START + 120 * NS)
+        tables["observations"][4]["valid_until_ns"] = stamp + 1
+        tables["observations"][7]["quote_ts_ns"] = stamp - 120 * NS
+        for score, status in zip(tables["scores"][2::2], ("session_closed", "missing_target_node")):
+            score.update(target_observation_id="", actual_iv="", score_status=status,
+                         fact_ts_ns="", fact_available_ts_ns="")
+        for name in ("observations", "scores"):
+            write_tsv(self.a / f"{name}.tsv", tables[name])
+        total = self.report(single=True)[0]
+        self.assertEqual(json.loads(total["score_status_counts"]),
+                         {"scored": 4, "session_closed": 1, "missing_target_node": 1})
+        tables["scores"][0]["fact_available_ts_ns"] = stamp + 1
+        write_tsv(self.a / "scores.tsv", tables["scores"])
+        self.report(single=True, error="fact times")
+        # With no later sample, Finish settles the first horizon and leaves
+        # the second one unfinished.
+        tables["scores"][0]["fact_available_ts_ns"] = START + 120 * NS
+        for score in tables["scores"][1::2]:
+            score.update(target_observation_id="", actual_iv="", score_status="unfinished_horizon",
+                         fact_ts_ns="", fact_available_ts_ns="")
+        write_tsv(self.a / "scores.tsv", tables["scores"])
+        self.report(single=True, error="already reached")
+        # Finish at 120 s still proves the target was reached even if no
+        # observation was recorded after the first target.
+        write_tsv(self.a / "observations.tsv", [obs for obs in tables["observations"] if obs["ts_ns"] <= stamp])
+        self.report(single=True, error="already reached")
+        tables["scores"][0]["fact_available_ts_ns"] = START + 90 * NS
+        write_tsv(self.a / "scores.tsv", tables["scores"])
+        total = self.report(single=True)[0]
+        self.assertEqual((total["n_common"], json.loads(total["score_status_counts"])["unfinished_horizon"]), ("1", 3))
+
+    def test_local_ids_and_row_order_are_immaterial(self):
+        reference = self.report()
+        for name, rows in self.tables.items():
+            for row in rows:
+                for key in ("observation_id", "origin_observation_id", "target_observation_id", "forecast_id"):
+                    if key in row:
+                        row[key] = 100 - row[key]
+            write_tsv(self.b / f"{name}.tsv", rows[::-1])
+        self.assertEqual(self.report(), reference)
+
+    def test_reject_incompatible_conditions_and_facts(self):
+        path = self.b / "manifest.json"
+        manifest = json.loads(path.read_text())
+        for change in (dict(iv_units="percent"), dict(target="same_option_future_iv"), dict(surface_k=[-.2, 0, .1]),
+                       dict(provenance=manifest["provenance"].replace("md_lag_ns = 0", "md_lag_ns = 1"))):
+            path.write_text(json.dumps(manifest | change))
+            self.report(error="incompatible")
+        surface_slot(self.b, targets=((.21, .22, .21),))
+        self.report(error="different facts")
+        for table, field, value, reason in (
+                ("instruments", "expiry_ns", START + 10_001 * NS, "incompatible surface contract"),
+                ("observations", "quote_ts_ns", START + 1, "surface time"),
+                ("forecasts", "k", -.10000000000001, "coordinate"),
+                ("forecasts", "origin_observation_id", 3, "origin observation"),
+                ("forecasts", "target_ts_ns", START + 60 * NS + 1, "target time"),
+                ("scores", "fact_available_ts_ns", START + 60 * NS + 1, "fact times"),
+                ("scores", "target_observation_id", 4, "target observation"),
+                ("scores", "actual_iv", ".22", "fact")):
+            with self.subTest(field=field):
+                rows = surface_slot(self.b)[table]
+                rows[0][field] = value
+                write_tsv(self.b / f"{table}.tsv", rows)
+                self.report(error=reason)
 
 
 if __name__ == "__main__":

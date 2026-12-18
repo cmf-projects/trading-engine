@@ -915,6 +915,56 @@ estimator.forecast_seconds=30
     ::unlink(path.c_str());
 }
 
+void TestSurfaceConfig() {
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='p'\n";
+    const std::string research = "[run]\ntask='estimator'\nmode='frozen'\ndump_dir='out'\n";
+    const std::string surface = "[estimator]\ntarget='surface'\n";
+    const auto base = single + research + surface;
+    const auto defaults = PopulationFrom(base).slots.front().estimator;
+    CHECK(defaults.enabled && defaults.target == "surface");
+    CHECK(defaults.surface_k == std::vector<double>({-0.1, -0.05, 0, 0.05, 0.1}));
+    CHECK(defaults.models.size() == 1 && defaults.model_id == "surface_persistence");
+    CHECK(defaults.models.front().kind == "surface_persistence" && defaults.models.front().min_observations == 1);
+    const auto example = std::filesystem::path(__FILE__).parent_path().parent_path() / "options/estimator-surface.example.toml";
+    const auto loaded = te::LoadPopulationConfig(example.string()).slots.front().estimator;
+    CHECK(loaded.surface_k == defaults.surface_k && loaded.model_id == defaults.model_id);
+
+    const auto multi = PopulationFrom(shared + research + surface + R"toml(
+surface_k = [-0.20123456789012345, 0, 0.08]
+[[estimator.models]]
+id = 'carry'
+kind = 'surface_persistence'
+[strategies.test.variants.all]
+slot_id = 1
+[strategies.test.variants.atm]
+slot_id = 2
+estimator.surface_k = [0]
+)toml");
+    const auto replay = PopulationFrom(PopulationText(multi));
+    CHECK(replay.slots.size() == 2 && replay.slots.front().estimator.model_id == "carry");
+    CHECK(replay.slots.front().estimator.surface_k == std::vector<double>({-0.20123456789012345, 0, 0.08}));
+    CHECK(replay.slots.back().estimator.surface_k == std::vector<double>{0});
+    const auto slot = PopulationFrom(EffectiveText(replay.slots.front())).slots.front().estimator;
+    CHECK(slot.target == "surface" && slot.surface_k == multi.slots.front().estimator.surface_k);
+    CHECK(EffectiveText(PopulationFrom(single).slots.front()).find("surface_k") == std::string::npos);
+
+    for (auto invalid : {"[]", "[1,0]", "[0,0]", "[nan]", "[-inf]", "[true]", "['k']", "0"})
+        ExpectThrow(base + "surface_k=" + invalid, "surface_k");
+    ExpectThrow(single + surface, "run.task");
+    ExpectThrow(single + "[estimator]\nsurface_k=[0]", "target");
+    ExpectThrow(base + "model_id='persistence'", "model_id");
+    ExpectThrow(base + "ensemble={id='mix',weights={a=1,b=1}}", "ensemble");
+    ExpectThrow(base + "start='resume'\ncheckpoint_in='resume.json'", "cold");
+    ExpectThrow(base + "checkpoint_out='save.json'", "checkpoint");
+    ExpectThrow(base + "learning='adaptive'", "frozen");
+    ExpectThrow(base + "[[estimator.models]]\nid='x'\nkind='ewma'", "kind");
+    const std::string model = "[[estimator.models]]\nid='x'\nkind='surface_persistence'\n";
+    ExpectThrow(single + model, "kind");
+    ExpectThrow(base + model + "gap_policy='hold'", "gap_policy");
+    ExpectThrow(base + model + "min_observations=2", "min_observations");
+    ExpectThrow(base + model + "weight=2", "weight");
+}
+
 void TestEstimatorSelection() {
     const std::string single = "uds_path='/tmp/s'\npopulation_id='p'\n";
     const auto research = single + "[run]\ntask='estimator'\n";
@@ -1087,6 +1137,7 @@ void TestMissingFile() {
 int main() {
     TestReadsBothKeys();
     TestEstimatorConfig();
+    TestSurfaceConfig();
     TestEstimatorSelection();
     TestEnsembleSelection();
     TestConfigRoundTrip();

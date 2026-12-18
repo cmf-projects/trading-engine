@@ -1,4 +1,4 @@
-"""Build an offline per-option IV forecast report from estimator TSV journals.
+"""Report per-option IV or IV surface forecasts from estimator TSV journals.
 
 Example: python3 scripts/estimator_report.py --run dump/run/1/estimator \
     --option-id OPTION_X --horizon 30m --output reports/option.html
@@ -153,9 +153,9 @@ def comparison_settings(manifest, kind):
     if (type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1 or
             manifest["timestamp_units"] != "unix_nanoseconds"):
         raise ValueError("incompatible schema or timestamp units")
-    iv = kind == "iv"
-    target, units = (("same_option_future_iv", "fraction") if iv else
-                     ("future_integrated_variance", "squared_log_return"))
+    iv = kind in ("iv", "surface")
+    target = {"iv": "same_option_future_iv", "surface": "iv_surface", "rv": "future_integrated_variance"}[kind]
+    units = "fraction" if iv else "squared_log_return"
     if manifest["target"] != target or manifest["iv_units" if iv else "units"] != units:
         raise ValueError(f"incompatible target or units for {kind}")
     if len(manifest["models"]) != 1 or not manifest["models"][0]["id"]:
@@ -194,6 +194,12 @@ def comparison_settings(manifest, kind):
     start = config["estimator"].get("start", "cold")
     if start not in ("cold", "resume"):
         raise ValueError("invalid estimator.start")
+    if kind == "surface":
+        if start != "cold" or config["estimator"].get("learning", "frozen") != "frozen":
+            raise ValueError("expected cold, frozen surface estimator")
+        settings["surface_k"] = manifest["surface_k"]
+        if config["estimator"].get("surface_k", settings["surface_k"]) != settings["surface_k"]:
+            raise ValueError("surface_k disagrees with provenance")
     return settings, start == "resume"
 
 
@@ -322,20 +328,24 @@ def comparison_rows(kind, slots, instrument, horizon, session, bucket, samples):
         }
 
 
-def compare_journals(args, kind, load_points):
-    bounds = args.age_bounds or [30, 60, 120]
-    if bounds[0] <= 0 or sorted(set(bounds)) != bounds:
-        raise ValueError("--age-bounds requires strictly increasing positive seconds")
+def check_comparison(args):
     if len(args.compare) < 2 or len(set(d.resolve() for d in args.compare)) != len(args.compare):
         raise ValueError("--compare requires at least two distinct journal directories")
     if args.estimators:
         raise ValueError("select slots by directory with --compare, without --estimators")
+
+
+def compare_journals(args, kind, load_points):
+    check_comparison(args)
+    bounds = args.age_bounds or [30, 60, 120]
+    if bounds[0] <= 0 or sorted(set(bounds)) != bounds:
+        raise ValueError("--age-bounds requires strictly increasing positive seconds")
     selected = args.option_id if kind == "iv" else args.future_id
     slots, contracts, facts = [], {}, {}
     samples = defaultdict(lambda: [{} for _ in args.compare])
     for index, directory in enumerate(args.compare):
         try:
-            manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+            manifest = read_manifest(directory)
             settings, resumed = comparison_settings(manifest, kind)
             if index == 0:
                 reference = settings
@@ -381,15 +391,19 @@ def compare_journals(args, kind, load_points):
             yield from comparison_rows(kind, slots, instrument, horizon, day, age, subset)
 
 
+def write_summary(output, rows):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]), delimiter="\t", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def compare_slots(args, kind, load_points):
     output = args.output or Path(f"{kind}_comparison.tsv")
     try:
         rows = list(compare_journals(args, kind, load_points))
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with output.open("w", encoding="utf-8", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(rows[0]), delimiter="\t", lineterminator="\n")
-            writer.writeheader()
-            writer.writerows(rows)
+        write_summary(output, rows)
     except (OSError, ValueError, csv.Error, OverflowError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
@@ -397,11 +411,44 @@ def compare_slots(args, kind, load_points):
     return 0
 
 
-def load_run(directory, option_id=None, horizon=None, estimators=None):
+def read_manifest(directory):
     with (directory / "manifest.json").open(encoding="utf-8") as stream:
         manifest = json.load(stream)
     if not isinstance(manifest, dict):
         raise ValueError("manifest.json must contain an object")
+    return manifest
+
+
+def surface_rows(args, first_manifest):
+    from surface_report import REQUIRED as surface_columns, load_points, summary_rows
+
+    if args.compare:
+        check_comparison(args)
+    if args.option_id is not None or args.age_bounds is not None or args.estimators:
+        raise ValueError("--option-id, --age-bounds and --estimators do not apply to surfaces")
+    slots, contracts = [], {}
+    for directory in args.compare or [args.run]:
+        try:
+            manifest = read_manifest(directory) if slots else first_manifest
+            settings, _ = comparison_settings(manifest, "surface")
+            if not slots:
+                reference = settings
+            elif differences := [name for name in reference if reference[name] != settings[name]]:
+                raise ValueError("incompatible conditions: " + ", ".join(differences))
+            tables = {name: read_rows(directory, name, surface_columns) for name in surface_columns}
+            for name, key in (("observations", "observation_id"), ("forecasts", "forecast_id"), ("scores", "forecast_id")):
+                tables[name] = indexed(tables[name], key, name)
+            sample = load_points(manifest, contracts, **tables)
+            slots.append((directory, manifest["models"][0]["id"], sample))
+        except (KeyError, ValueError, TypeError, IndexError, AttributeError) as error:
+            raise ValueError(f"{directory}: {error}") from error
+    for row, points in summary_rows(slots, args.horizon):
+        yield {**row, **error_metrics(points, "iv")}
+
+
+def load_run(directory, option_id=None, horizon=None, estimators=None, *, manifest=None):
+    if manifest is None:
+        manifest = read_manifest(directory)
     if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
         raise ValueError("unsupported estimator manifest schema_version; expected 1")
     instruments, observations, forecasts, scores = load_iv_tables(directory)
@@ -854,20 +901,28 @@ def main(argv=None):
     parser.add_argument("--option-id", help="exact option_id; default: all options with forecasts")
     parser.add_argument("--horizon", type=horizon_seconds, help="forecast horizon, e.g. 5m, 30m, 1h or seconds")
     parser.add_argument("--estimators", nargs="+", help="model IDs; common cohort uses exactly these models")
-    parser.add_argument("--output", type=Path, help="comparison TSV or offline HTML (default for --run: <run>/report/index.html)")
+    parser.add_argument("--output", type=Path, help="surface/comparison TSV or offline per-option HTML")
     args = parser.parse_args(argv)
-    if args.compare is not None:
-        return compare_slots(args, "iv", iv_points)
-    if args.age_bounds is not None:
-        parser.error("--age-bounds requires --compare")
-    output = args.output or args.run / "report/index.html"
     try:
-        run = load_run(args.run, args.option_id, args.horizon, args.estimators)
+        manifest = read_manifest(args.compare[0] if args.compare else args.run)
+        if manifest.get("target") == "iv_surface":
+            output = args.output or (Path("surface_comparison.tsv") if args.compare else
+                                     args.run / "report/metrics_by_surface.tsv")
+            rows = list(surface_rows(args, manifest))
+            write_summary(output, rows)
+            print(f"Surface report: {output} ({len(rows)} rows)")
+            return 0
+        if args.compare is not None:
+            return compare_slots(args, "iv", iv_points)
+        if args.age_bounds is not None:
+            parser.error("--age-bounds requires --compare")
+        output = args.output or args.run / "report/index.html"
+        run = load_run(args.run, args.option_id, args.horizon, args.estimators, manifest=manifest)
         metrics = compute_metrics(run["points"], run["models"])
         output.parent.mkdir(parents=True, exist_ok=True)
         write_metrics(output.parent / "metrics_by_option.tsv", metrics)
         write_report(output, run, metrics, str(args.run))
-    except (OSError, ValueError, csv.Error, json.JSONDecodeError) as error:
+    except (OSError, ValueError, csv.Error, OverflowError) as error:
         parser.exit(2, f"estimator_report: {error}\n")
     print(f"Report: {output}\nMetrics: {output.parent / 'metrics_by_option.tsv'}")
     print(f"Forecasts: {len(run['points'])}; options: {len(run['instruments'])}; models: {len(run['models'])}")
