@@ -1,10 +1,12 @@
 #include "strategy/gamma_scalping/smile_dynamics.hpp"
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <unistd.h>
+#include <iterator>
 
 namespace {
+namespace fs = std::filesystem;
 int failures = 0;
 #define CHECK(x)                                                                                                  \
     do {                                                                                                          \
@@ -50,11 +52,12 @@ struct Stream {
         }
     }
 };
-te::SmileSettings Settings() {
+te::SmileSettings Settings(const fs::path& path) {
     te::SmileSettings s;
     s.approximation = "svi";
     s.greeks_mode = "effective";
     s.dynamics.mode = "train";
+    s.dynamics.model_path = path.string();
     return s;
 }
 void Numerics() {
@@ -92,11 +95,8 @@ void Numerics() {
         }
     }
 }
-void Learning() {
-    auto cfg = Settings();
-    cfg.dynamics.model_path =
-        (std::filesystem::temp_directory_path() / ("smile-dynamics-" + std::to_string(getpid()) + ".json"))
-            .string();
+te::DynamicsState Learning(const fs::path& path) {
+    auto cfg = Settings(path);
     te::SmileDynamicsModel m;
     m.Initialize(cfg);
     Stream s;
@@ -146,46 +146,112 @@ void Learning() {
     }
     CHECK(std::abs(slice.state.coefficients[0] + .3) < .02 && std::abs(slice.state.coefficients[1] - .1) < .02);
     m.Save();
-    cfg.dynamics.mode = "frozen";
-    te::SmileDynamicsModel frozen;
-    frozen.Initialize(cfg);
-    auto& loaded = frozen.slices().at(date);
-    CHECK(!loaded.previous && loaded.state.coefficients == slice.state.coefficients &&
-          loaded.state.covariance == slice.state.covariance);
-    s.tick(frozen);
-    s.advance(.3, .3);
-    s.tick(frozen);
-    CHECK(loaded.last.status == "frozen" && loaded.last.scored == n &&
-          loaded.state.observations == slice.state.observations &&
-          loaded.state.coefficients == slice.state.coefficients);
-    cfg.dynamics.mode = "adaptive";
-    te::SmileDynamicsModel adaptive;
-    adaptive.Initialize(cfg);
-    s.tick(adaptive);
-    s.advance(.3, .3);
-    s.tick(adaptive);
-    CHECK(adaptive.slices().at(date).state.observations == slice.state.observations + static_cast<int>(n));
-    {
-        std::ofstream legacy(cfg.dynamics.model_path, std::ios::trunc);
-        legacy << R"({"version":1,"model":"raw_svi_iv_rls","variance_roll":"fixed_total_variance"})";
-    }
-    cfg.dynamics.mode = "frozen";
-    bool rejected_legacy = false;
-    try {
-        frozen.Initialize(cfg);
-    } catch (const std::runtime_error& e) {
-        rejected_legacy = std::string_view(e.what()).find("retrain") != std::string_view::npos;
-    }
-    CHECK(rejected_legacy);
-    std::filesystem::remove(cfg.dynamics.model_path);
+    const auto trained = slice.state;
     cfg.dynamics.mode = "disabled";
     cfg.greeks_mode = "market";
     m.Initialize(cfg);
+    CHECK(m.slices().empty());
     s.tick(m);
     CHECK(m.slices().empty());
+    return trained;
 }
-void Degenerate() {
-    auto cfg = Settings();
+std::string Contents(const fs::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    CHECK(file);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+bool RejectsCheckpoint(const te::SmileSettings& cfg) {
+    te::SmileDynamicsModel model;
+    try {
+        model.Initialize(cfg);
+    } catch (const std::runtime_error& e) {
+        CHECK(std::string_view(e.what()).find("retrain") != std::string_view::npos);
+        return true;
+    }
+    return false;
+}
+void CheckState(const te::DynamicsState& actual, const te::DynamicsState& expected) {
+    CHECK(actual.coefficients == expected.coefficients);
+    CHECK(actual.covariance == expected.covariance);
+    CHECK(actual.observations == expected.observations && actual.trained == expected.trained);
+}
+void CheckRestored(const te::DynamicsSlice& slice, const te::DynamicsState& expected) {
+    CheckState(slice.state, expected);
+    CHECK(!slice.previous && slice.last.status == "initial" && !slice.last.scored && !slice.last.skipped);
+}
+void CheckTicks(te::SmileDynamicsModel& model, const te::DynamicsState& initial, bool learns) {
+    Stream s;
+    s.tick(model);
+    const auto& slice = model.slices().at(date);
+    CheckState(slice.state, initial);
+    CHECK(slice.previous && slice.previous->time == s.now && slice.last.status == "initial");
+    s.advance(.3, .3);
+    s.tick(model);
+    CHECK(slice.previous && slice.previous->time == s.now && slice.previous->forward == s.f);
+    CHECK(slice.last.status == (learns ? "updated" : "frozen"));
+    CHECK(slice.last.scored == s.iv.size() && std::isfinite(slice.last.prediction_rmse));
+    if (learns) {
+        CHECK(slice.state.observations == initial.observations + static_cast<int>(s.iv.size()));
+        CHECK(slice.state.trained == initial.trained); // one batch is below min_observations
+        CHECK(slice.state.coefficients != initial.coefficients);
+        CHECK(slice.state.covariance != initial.covariance);
+    } else {
+        CheckState(slice.state, initial);
+    }
+}
+void Modes(const fs::path& dir) {
+    const auto seed = dir / "seed.json";
+    const auto trained = Learning(seed);
+    CHECK(trained.trained);
+    // Make even a rewrite with identical parameters visible in the byte comparison.
+    std::ofstream(seed, std::ios::app) << '\n';
+    const auto input = Contents(seed);
+    CHECK(input.ends_with('\n'));
+    for (const std::string mode : {"disabled", "train", "frozen", "adaptive"}) {
+        const auto path = dir / (mode + ".json");
+        auto cfg = Settings(path);
+        cfg.dynamics.mode = mode;
+        if (mode == "disabled") {
+            cfg.greeks_mode = "market";
+        }
+        const bool loads = mode == "frozen" || mode == "adaptive";
+        const bool learns = mode == "train" || mode == "adaptive";
+        CHECK(RejectsCheckpoint(cfg) == loads); // missing file
+        fs::copy_file(seed, path);
+        te::SmileDynamicsModel model;
+        model.Initialize(cfg);
+        if (loads) {
+            CheckRestored(model.slices().at(date), trained);
+        } else {
+            CHECK(model.slices().empty());
+        }
+        if (mode == "disabled") {
+            Stream s;
+            s.tick(model);
+            s.advance(.3, .3);
+            s.tick(model);
+            CHECK(model.slices().empty());
+        } else {
+            te::DynamicsState prior;
+            prior.covariance *= cfg.dynamics.prior_variance;
+            CheckTicks(model, loads ? trained : prior, learns);
+        }
+        CHECK(Contents(path) == input);
+        model.Save();
+        CHECK((Contents(path) != input) == learns);
+        cfg.dynamics.mode = "frozen";
+        te::SmileDynamicsModel restored;
+        restored.Initialize(cfg);
+        CheckRestored(restored.slices().at(date), learns ? model.slices().at(date).state : trained);
+    }
+    auto cfg = Settings(dir / "legacy.json");
+    cfg.dynamics.mode = "frozen";
+    std::ofstream(cfg.dynamics.model_path)
+        << R"({"version":1,"model":"raw_svi_iv_rls","variance_roll":"fixed_total_variance"})";
+    CHECK(RejectsCheckpoint(cfg));
+}
+void Degenerate(const fs::path& path) {
+    auto cfg = Settings(path);
     Stream s;
     te::SmileDynamicsModel m;
     m.Initialize(cfg);
@@ -213,7 +279,13 @@ void Degenerate() {
 } // namespace
 int main() {
     Numerics();
-    Learning();
-    Degenerate();
+    auto pattern = (fs::temp_directory_path() / "smile-dynamics-XXXXXX").string();
+    if (!mkdtemp(pattern.data())) {
+        throw std::runtime_error("cannot create temporary directory for smile dynamics");
+    }
+    const fs::path dir(pattern);
+    Modes(dir);
+    Degenerate(dir / "degenerate.json");
+    fs::remove_all(dir);
     return failures ? 1 : 0;
 }
