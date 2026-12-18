@@ -65,6 +65,7 @@ target_include_directories(te_estimator_settings PUBLIC ${CMAKE_CURRENT_SOURCE_D
 target_compile_options(te_estimator_settings PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(te_estimator
+  src/estimator/checkpoint.cc
   src/estimator/evaluator.cc
   src/estimator/journal.cc
   src/estimator/model.cc
@@ -132,7 +133,7 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JSON_C REQUIRED IMPORTED_TARGET json-c)
 target_link_libraries(te_strategy PRIVATE PkgConfig::JSON_C PUBLIC te_workers te_config te_book Eigen3::Eigen tomlplusplus::tomlplusplus)
-target_link_libraries(te_estimator PRIVATE te_strategy)
+target_link_libraries(te_estimator PRIVATE te_strategy PUBLIC PkgConfig::JSON_C)
 
 add_library(te_portfolio
   src/strategy/gamma_scalping/portfolio.cc
@@ -157,6 +158,7 @@ target_link_libraries(te_consumer PUBLIC te_strategy te_book)
 add_library(te_app
   src/app/open.cc
   src/app/estimator_feed.cc
+  src/app/slot_checkpoint.cc
   src/app/run.cc
   src/app/session_dump.cc)
 target_include_directories(te_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

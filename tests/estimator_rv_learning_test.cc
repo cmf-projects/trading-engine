@@ -1,4 +1,5 @@
 #include "config/config.hpp"
+#include "estimator/checkpoint.hpp"
 #include "estimator/rv_journal.hpp"
 #include "estimator/rv_model.hpp"
 
@@ -6,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -51,6 +53,13 @@ struct Score {
 struct OnlineAdapter {
     int horizon = 60;
     std::optional<HarUpdate> update{};
+
+    void Checkpoint(te::checkpoint::Archive& archive) {
+        archive.Match("horizon", horizon);
+        archive.Field("update", update);
+        archive.Require(!update || (update->future_id == "future" && update->sample_seconds == 60 &&
+                                    update->horizon_seconds == horizon), "incompatible HAR adapter");
+    }
 
     bool Deliver(const EstimatorModelSettings& initial, const Score& score, Timestamp received) {
         if (update || score.status != "scored" || !score.error || !std::isfinite(*score.error) ||
@@ -103,6 +112,66 @@ void TwoStepWindows(const EstimatorModelSettings& settings) {
     CHECK(targets.Empty() && miss && miss->id == 3 && miss->error == exact - (.125 * .125 + .25 * .25));
     CHECK(adapter.Deliver(settings, *miss, At(cutoff + 5min)));
     CHECK(adapter.update->horizon_seconds == 120);
+}
+
+void ResumeAdaptive(const EstimatorModelSettings& settings) {
+    Timestamp now{};
+    struct Stream {
+        OnlineAdapter adapter{120};
+        RvTargets targets;
+        std::unique_ptr<RvView> model;
+
+        Stream(const EstimatorModelSettings& initial, Timestamp& clock)
+            : model(MakeRvEstimator(initial, 60, "future", [&clock] { return clock; },
+                                    [this](int, Timestamp) { return adapter.update; })) {}
+
+        void Checkpoint(te::checkpoint::Archive& archive) {
+            archive.Field("adapter", adapter);
+            archive.Field("targets", targets);
+            archive.Field("model", *model);
+        }
+    };
+    Stream continuous(settings, now);
+    auto split = std::make_unique<Stream>(settings, now);
+    const auto resume = [&] {
+        auto output = te::checkpoint::Archive::Create(now.ns);
+        split->Checkpoint(output);
+        auto input = te::checkpoint::Archive::Parse(output.Dump());
+        split = std::make_unique<Stream>(settings, now);
+        split->Checkpoint(input);
+    };
+    const auto observe = [&](int step, double ret) {
+        now = At(cutoff + step * 1min);
+        for (auto* stream : {&continuous, split.get()})
+            CHECK(stream->model->Observe({now, ret, now}));
+    };
+    for (int step = -9; step <= 0; ++step) observe(step, .001);
+    constexpr double first = .0011, second = .0012;
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        const auto id = static_cast<std::uint64_t>(cycle + 1);
+        const auto forecast = continuous.model->Forecast(2min);
+        const double prediction = forecast.prediction.value().variance;
+        CHECK(split->model->Forecast(2min).prediction.value().variance == prediction);
+        for (auto* stream : {&continuous, split.get()})
+            stream->targets.Track(forecast.target->ns, id, prediction);
+        observe(2 * cycle + 1, first);
+        for (auto* stream : {&continuous, split.get()})
+            CHECK(!Advance(stream->targets, now, 2 * id, first));
+
+        // The second snapshot includes both the learned intercept and a half-complete target.
+        resume();
+        CHECK(split->adapter.update.has_value() == (cycle == 1));
+        CHECK(split->model->Forecast(2min).prediction.value().variance ==
+              continuous.model->Forecast(2min).prediction.value().variance);
+        observe(2 * cycle + 2, second);
+        const auto control = Advance(continuous.targets, now, 2 * id + 1, second);
+        const auto restored = Advance(split->targets, now, 2 * id + 1, second);
+        CHECK(control && restored && restored->id == id && restored->status == "scored");
+        CHECK(restored->fact && restored->fact->available == now.ns && restored->error == control->error);
+        CHECK(split->targets.Empty() && continuous.targets.Empty());
+        CHECK(continuous.adapter.Deliver(settings, *control, now) == (cycle == 0));
+        CHECK(split->adapter.Deliver(settings, *restored, now) == (cycle == 0));
+    }
 }
 
 void UpdateScope(const EstimatorModelSettings& settings) {
@@ -223,6 +292,7 @@ int main(int argc, char** argv) {
     try {
         const auto settings = Parameters(argc > 1 ? argv[1] : nullptr);
         TwoStepWindows(settings);
+        ResumeAdaptive(settings);
         UpdateScope(settings);
         const auto original = Compare(settings, .002);
         CHECK(Compare(settings, .003) == original);

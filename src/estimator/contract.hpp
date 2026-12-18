@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <stdexcept>
+
+namespace te::checkpoint { class Archive; }
 
 namespace te::estimator {
 
@@ -14,6 +17,7 @@ using Duration = std::chrono::nanoseconds;
 struct Timestamp {
     std::uint64_t ns;  // Engine clock, same epoch as the feed.
     auto operator<=>(const Timestamp&) const = default;
+    void Checkpoint(checkpoint::Archive&);
 };
 
 struct IvPrediction {
@@ -78,6 +82,9 @@ public:
     [[nodiscard]] virtual bool Observe(const Observation&) = 0;  // false leaves state unchanged
     virtual void OnGap(const GapEvent&) = 0;
     virtual void Reset() = 0;  // Clear history, retaining configuration and learned parameters.
+    virtual void Checkpoint(checkpoint::Archive&) {
+        throw std::runtime_error("estimator does not support checkpoints");
+    }
     [[nodiscard]] virtual bool Ready() const = 0;
     [[nodiscard]] virtual ForecastResult<Prediction> Forecast(Duration horizon) const = 0;
     [[nodiscard]] virtual ForecastResult<Prediction> ForecastAt(Timestamp now, Duration horizon) const = 0;

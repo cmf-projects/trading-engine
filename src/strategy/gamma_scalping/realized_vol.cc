@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace te {
 namespace {
@@ -192,6 +193,35 @@ void RollingVariance::ConfigureCount(int count) {
     back_sum_ = 0;
     expected_ = count > 0 ? count : 0;
     window_seconds_ = 0;
+}
+
+RollingVariance::CountState RollingVariance::SnapshotCount() const {
+    if (!times_.empty()) throw std::logic_error("expected a count window");
+    return {{squares_.begin(), squares_.begin() + size_}, next_};
+}
+
+bool RollingVariance::RestoreCount(const CountState& state) {
+    const auto capacity = squares_.size();
+    const auto size = state.squares.size();
+    if (!times_.empty() || size > capacity || state.next >= capacity ||
+        (size < capacity && state.next != size) ||
+        !std::ranges::all_of(state.squares, [](double value) { return NonNeg(value); })) return false;
+
+    std::ranges::copy(state.squares, squares_.begin());
+    size_ = size;
+    next_ = state.next;
+    // In a count window PopOldest transfers a full ring at index zero.
+    // The remaining front is [next, capacity), accumulated in reverse order.
+    const auto split = next_ == 0 ? size_ : next_;
+    front_size_ = size_ - split;
+    double sum = 0;
+    for (std::size_t i = 0; i < front_size_; ++i) {
+        sum += squares_[size_ - 1 - i];
+        suffix_sums_[i] = sum;
+    }
+    back_sum_ = 0;
+    for (std::size_t i = 0; i < split; ++i) back_sum_ += squares_[i];
+    return true;
 }
 
 void RollingVariance::ConfigureTime(double window_seconds, double interval_seconds, int capacity) {

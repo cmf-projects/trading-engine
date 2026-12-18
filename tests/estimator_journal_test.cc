@@ -1,3 +1,4 @@
+#include "estimator/checkpoint.hpp"
 #include "estimator/journal.hpp"
 #include "estimator/model.hpp"
 #include "estimator/rv_journal.hpp"
@@ -761,6 +762,129 @@ void BoundRvPreparedReturns() {
     CHECK(ById(forecasts, "4").at("future_quote_age_ns") == std::to_string(60*S));
 }
 
+void ResumeIvJournal() {
+    using namespace te::estimator;
+    Directory full("iv-full"), prefix("iv-prefix"), suffix("iv-resume");
+    auto settings = Settings();
+    settings.forecast_seconds = 120;
+    settings.horizons_seconds = {90, 180, 240};
+    Timestamp now{};
+    auto model = MakeIvEstimator(settings.models.front(), [&] { return now; });
+    SourceTimes times;
+    te::EstimatorJournal reference, first, resumed;
+    const auto begin = [&](te::EstimatorJournal& journal, const Directory& directory) {
+        CHECK(journal.Begin(directory.path.string(), settings));
+        CHECK(journal.Bind("option", *model, [&] { return times; }));
+    };
+    begin(reference, full);
+    begin(first, prefix);
+    const auto sample = [&](te::EstimatorJournal& segment, int seconds) {
+        now = {seconds*S};
+        auto row = Observation(now.ns, .2 + seconds * .001);
+        row.underlying_quote_ns = now.ns ? now.ns - S : 0;
+        times = {now, now, Timestamp{*row.underlying_quote_ns}};
+        CHECK(model->Observe({now, row.iv_mid, now, times.future_quote}));
+        Sample(reference, now.ns, row);
+        Sample(segment, now.ns, row);
+    };
+    for (int time : {0, 60, 120, 180}) sample(first, time);
+    auto saved = te::checkpoint::Archive::Create(now.ns);
+    first.Checkpoint(saved);
+    CHECK(first.Finish(now.ns));
+    begin(resumed, suffix);
+    auto input = te::checkpoint::Archive::Parse(saved.Dump());
+    resumed.Checkpoint(input);
+    CHECK(resumed.LastSample() == now.ns);
+    CHECK(resumed.Instrument("option").underlying_id == "future");
+    for (int time : {220, 240, 300, 360}) sample(resumed, time);
+    CHECK(reference.Finish(now.ns));
+    CHECK(resumed.Finish(now.ns));
+
+    // Targets 90 and 180 are closed. Carry forecasts 3..6, including the
+    // target at 210 which uses the non-origin observation at 180.
+    auto expected = Read(full, "forecasts.tsv");
+    expected.erase(expected.begin(), expected.begin() + 2);
+    CHECK(Read(suffix, "forecasts.tsv") == expected);
+    auto observations = Read(full, "observations.tsv");
+    observations.erase(observations.begin() + 1);
+    CHECK(Read(suffix, "observations.tsv") == observations);
+    CHECK(Read(suffix, "instruments.tsv") == Read(full, "instruments.tsv"));
+    const auto scores = Read(suffix, "scores.tsv"), all = Read(full, "scores.tsv");
+    CHECK(scores.size() == expected.size());
+    for (const auto& forecast : expected) {
+        const auto& id = forecast.at("forecast_id");
+        CHECK(ById(scores, id) == ById(all, id));
+    }
+    CHECK(ById(scores, "4").at("target_observation_id") == "4");
+    CHECK(ById(scores, "4").at("fact_available_ts_ns") == std::to_string(220*S));
+}
+
+void ResumeRvJournal() {
+    using namespace te::estimator;
+    Directory full("rv-full"), prefix("rv-prefix"), suffix("rv-resume");
+    auto settings = Settings();
+    settings.target = "rv";
+    settings.forecast_seconds = 180;
+    settings.horizons_seconds = {120, 180, 240};
+    settings.models = {{.id = "rolling", .kind = "rolling", .window_seconds = 60, .min_observations = 1}};
+    Timestamp now{};
+    auto model = MakeRvEstimator(settings.models.front(), 60, "future", [&] { return now; });
+    SourceTimes times;
+    te::RvJournal reference, first, resumed;
+    const auto begin = [&](te::RvJournal& journal, const Directory& directory) {
+        CHECK(journal.Begin(directory.path.string(), settings));
+        CHECK(journal.Bind("future", *model, [&] { return times; }));
+    };
+    begin(reference, full);
+    begin(first, prefix);
+    const auto sample = [&](te::RvJournal& segment, int seconds) {
+        now = {seconds*S};
+        te::RvObservation row{.future_id = "future", .expiry = 20300101, .last_trade_ns = 1200*S,
+            .valid_until_ns = 900*S, .mid = 101, .quote_ns = now.ns};
+        if (seconds && seconds != 420) {
+            row.prepared_log_return = seconds * .000071;
+            times = {now, {}, now};
+            CHECK(model->Observe({now, row.prepared_log_return, now}));
+        }
+        CHECK(reference.OnSample(now.ns, std::span(&row, 1)));
+        CHECK(segment.OnSample(now.ns, std::span(&row, 1)));
+    };
+    for (int time : {0, 60, 120, 180, 240}) sample(first, time);
+    auto saved = te::checkpoint::Archive::Create(now.ns);
+    first.Checkpoint(saved);
+    CHECK(first.Finish());
+    begin(resumed, suffix);
+    auto input = te::checkpoint::Archive::Parse(saved.Dump());
+    resumed.Checkpoint(input);
+    CHECK(resumed.LastSample() == now.ns);
+    CHECK(resumed.PreviousMid("future") == 101);
+    CHECK(resumed.MatchesFuture("future", 20300101, 1200*S));
+    for (int time : {300, 360, 420}) sample(resumed, time);
+    CHECK(reference.Finish());
+    CHECK(resumed.Finish());
+
+    auto actual = Read(suffix, "forecasts.tsv"), expected = Read(full, "forecasts.tsv");
+    const auto before = Read(prefix, "forecasts.tsv");
+    expected.erase(expected.begin(), expected.begin() + 3);
+    for (const auto* id : {"4", "5", "6"}) CHECK(ById(actual, id) == ById(before, id));
+    for (auto& row : actual) row.erase("forecast_compute_ns");
+    for (auto& row : expected) row.erase("forecast_compute_ns");
+    CHECK(actual == expected);
+    auto observations = Read(full, "observations.tsv");
+    observations.erase(observations.begin() + 4);
+    observations.erase(observations.begin(), observations.begin() + 3);
+    CHECK(Read(suffix, "observations.tsv") == observations);
+    CHECK(Read(suffix, "instruments.tsv") == Read(full, "instruments.tsv"));
+    const auto scores = Read(suffix, "scores.tsv"), all = Read(full, "scores.tsv");
+    CHECK(scores.size() == expected.size());
+    for (const auto& forecast : expected) {
+        const auto& id = forecast.at("forecast_id");
+        CHECK(ById(scores, id) == ById(all, id));
+    }
+    CHECK(ById(scores, "4").at("score_status") == "scored");
+    CHECK(ById(scores, "6").at("score_status") == "gap_in_target");
+}
+
 void BadInputsAndIo() {
     auto settings = Settings();
     settings.models.push_back(settings.models.front());
@@ -823,6 +947,8 @@ int main() {
     IdentityAndCadence();
     BoundIvAndConsumerRefusal();
     BoundRvPreparedReturns();
+    ResumeIvJournal();
+    ResumeRvJournal();
     BadInputsAndIo();
     if (failures) std::cerr << failures << " failures\n";
     return failures ? 1 : 0;

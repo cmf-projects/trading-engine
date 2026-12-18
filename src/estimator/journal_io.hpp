@@ -1,10 +1,15 @@
 #pragma once
 
+#include "common/time.hpp"
+#include "estimator/checkpoint.hpp"
 #include "estimator/evaluator.hpp"
+#include "estimator/settings.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
+#include <limits>
 #include <optional>
 #include <set>
 #include <ostream>
@@ -53,6 +58,7 @@ public:
     }
 
     bool empty() const { return entries_.empty(); }
+    std::size_t size() const { return entries_.size(); }
     bool contains(const std::string& id) const { return entries_.contains(id); }
     const Entry& at(const std::string& id) const { return entries_.at(id); }
 
@@ -89,6 +95,61 @@ inline void WriteEvaluation(std::ostream& out, const estimator::Evaluation& resu
     out << '\t' << result.model_status << '\t' << result.consumer_status << '\t';
     Number(out, result.value);
     out << '\n';
+}
+
+inline void WriteForecast(std::ostream& out, std::uint64_t id, const std::string& instrument,
+                          const std::string& model, int horizon, std::uint64_t observation,
+                          const estimator::Evaluation& result, const estimator::SourceTimes& times) {
+    out << id << '\t' << instrument << '\t' << model << "\t1\t" << result.request << '\t'
+        << result.target << '\t' << horizon << '\t' << observation << '\t';
+    Number(out, result.Issued());
+    out << '\t' << result.status;
+    if (result.compute_time) out << '\t' << result.compute_time->count();
+    WriteEvaluation(out, result, times);
+}
+
+// Only issued forecasts can be outstanding. Their timestamps and statuses
+// follow from Evaluator's acceptance checks. Never query the model on replay.
+struct Issued {
+    std::string instrument;
+    std::uint64_t observation, time, target;
+    double predicted;
+    estimator::SourceTimes times;
+    std::optional<estimator::Duration> compute_time;
+
+    void Write(checkpoint::Archive& archive, std::ostream& out, std::uint64_t id,
+               const EstimatorSettings& settings, std::uint64_t last_sample) const {
+        const auto horizon = std::ranges::find_if(settings.horizons_seconds, [&](int seconds) {
+            return target - time == seconds * kNanosecondsPerSecond;
+        });
+        archive.Require(time <= last_sample && target > last_sample && predicted >= 0 &&
+                        horizon != settings.horizons_seconds.end(), "invalid pending forecast");
+        const estimator::Timestamp origin{time};
+        archive.Require(times.observation <= origin && times.option_quote <= origin && times.future_quote <= origin,
+                        "pending forecast has future source data");
+        const estimator::Evaluation result{time, target, origin, origin, estimator::Timestamp{target},
+                                           predicted, "ok", "accepted", "ok", compute_time};
+        WriteForecast(out, id, instrument, settings.models.front().id, *horizon, observation, result, times);
+    }
+};
+
+inline void CheckpointTimes(checkpoint::Archive& archive, estimator::SourceTimes& times) {
+    archive.Field("source_observation", times.observation);
+    archive.Field("source_option", times.option_quote);
+    archive.Field("source_future", times.future_quote);
+}
+
+inline void CheckpointClock(checkpoint::Archive& archive, const EstimatorSettings& settings,
+                            std::optional<std::uint64_t>& sample, estimator::Evaluator& evaluator,
+                            std::uint64_t& observation, std::uint64_t& forecast) {
+    archive.Require(settings.models.size() == 1 && (!archive.Loading() || !sample),
+                    "expected one bound model and a fresh journal on restore");
+    archive.Field("last_sample_ns", sample);
+    evaluator.Checkpoint(archive, sample, settings.forecast_seconds);
+    archive.Field("observation_id", observation);
+    archive.Field("forecast_id", forecast);
+    archive.Require(sample && observation < std::numeric_limits<std::uint64_t>::max() &&
+                    forecast < std::numeric_limits<std::uint64_t>::max(), "invalid journal counters");
 }
 
 inline void WriteFactTime(std::ostream& out, const std::optional<estimator::Fact>& fact) {

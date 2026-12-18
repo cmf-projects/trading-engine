@@ -658,6 +658,19 @@ void TestPopulationValidation() {
     reject(header + "[strategies.a]\nworkers=2\n" + variant, {"strategies.a.workers", "slot_id=4"});
     reject(header + variant + "workers=2", {"strategies.a.variants.b.workers", "slot_id=4"});
     const auto research = header + "task='estimator'\n";
+    const auto resume = research + "[estimator]\nstart='resume'\ncheckpoint_in='base.json'\n";
+    const auto peer = "[strategies.a.variants.c]\nslot_id=5\n";
+    const auto slots = PopulationFrom(resume + variant + "estimator.checkpoint_out='first.json'\n" +
+                                     peer + "estimator.checkpoint_out='second.json'\n");
+    CHECK(slots.slots[0].estimator.checkpoint_in == "base.json");
+    CHECK(slots.slots[1].estimator.checkpoint_out == "second.json");
+    reject(resume + variant + "estimator.checkpoint_out='./base.json'", {"checkpoint_out", "conflicts"});
+    reject(resume + "checkpoint_out='same.json'\n" + variant + peer, {"checkpoint_out", "slot_id=5"});
+    reject(resume + variant + "estimator.checkpoint_out='state'\n" + peer +
+           "estimator.checkpoint_out='state/second.json'", {"checkpoint_out", "conflicts"});
+    reject(resume + variant + "estimator.checkpoint_out='d'", {"checkpoint_out"});
+    reject(resume + variant + "estimator.checkpoint_out='d/compare/4/estimator/manifest.json'",
+           {"checkpoint_out", "dump"});
     const std::string catalog = "[[estimator.models]]\nid='a'\nkind='ewma'\n"
                                 "[[estimator.models]]\nid='b'\nkind='rolling'\n";
     reject("uds_path='/tmp/s'\npopulation_id='p'\n[run]\ntask='estimator'\n" + catalog,
@@ -752,6 +765,23 @@ min_observations=3
     const auto& cfg = population.slots.front();
     CHECK(!population.multi && population.workers == 2);
     CHECK(cfg.run_task == "estimator" && cfg.estimator.enabled);
+    CHECK(cfg.estimator.start == "cold" && cfg.estimator.learning == "frozen");
+    CHECK(cfg.estimator.checkpoint_in.empty() && cfg.estimator.checkpoint_out.empty());
+    const auto checkpoint = single + "[run]\ntask='estimator'\n[estimator]\n";
+    ExpectThrow(checkpoint + "start='resume'", "checkpoint_in");
+    ExpectThrow(checkpoint + "checkpoint_in='previous.json'", "resume");
+    ExpectThrow(checkpoint + "start='restart'", "estimator.start");
+    ExpectThrow(checkpoint + "learning='train'", "learning");
+    ExpectThrow(checkpoint + "learning='adaptive'", "adapter");
+    ExpectThrow(checkpoint + "checkpoint_out=123", "checkpoint_out");
+    ExpectThrow(single + "[estimator]\ncheckpoint_out='file.json'", "run.task");
+    const auto resumed = te::LoadConfig(WriteTemp(checkpoint +
+        "start='resume'\nlearning='frozen'\ncheckpoint_in='one.json'\ncheckpoint_out='two.json'"));
+    std::ostringstream saved_checkpoint;
+    te::WriteConfig(saved_checkpoint, resumed);
+    const auto read = te::LoadConfig(WriteTemp(saved_checkpoint.str())).estimator;
+    CHECK(read.start == "resume" && read.learning == "frozen");
+    CHECK(read.checkpoint_in == "one.json" && read.checkpoint_out == "two.json");
     CHECK(cfg.strategy_mode == "frozen" && cfg.dump_dir == "iv-dump");
     CHECK(cfg.estimator.sample_seconds == 5 && cfg.estimator.forecast_seconds == 10);
     CHECK(cfg.estimator.horizons_seconds == std::vector<int>({30, 60}));

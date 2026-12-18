@@ -42,6 +42,33 @@ struct Future {
     std::uint64_t previous_close = 0;
     estimator::SourceTimes times;
     estimator::RvTargets targets;
+
+    void Checkpoint(checkpoint::Archive& archive) {
+        archive.Field("expiry", expiry);
+        archive.Field("last_trade_ns", last_trade_ns);
+        archive.Field("previous_mid", previous_mid);
+        archive.Field("previous_close", previous_close);
+        archive.Field("targets", targets);
+        // The bound path uses live source times from the external model.
+    }
+};
+
+struct Origin {
+    std::uint64_t observation, time, quote, close;
+    double mid, log_return;
+    estimator::SourceTimes times;
+    estimator::Duration::rep compute_ns;
+
+    void Checkpoint(checkpoint::Archive& archive) {
+        archive.Field("observation_id", observation);
+        archive.Field("time", time);
+        archive.Field("quote", quote);
+        archive.Field("close", close);
+        archive.Field("mid", mid);
+        archive.Field("log_return", log_return);
+        journal_io::CheckpointTimes(archive, times);
+        archive.Field("compute_ns", compute_ns);
+    }
 };
 
 }  // namespace
@@ -51,6 +78,7 @@ struct RvJournal::Impl {
     std::filesystem::path directory;
     std::ofstream instruments, observations, forecasts, scores;
     std::map<std::string, Future> futures;
+    std::map<std::uint64_t, Origin> origins;
     journal_io::Bindings<estimator::RvView> bound;
     estimator::Evaluator evaluator;
     estimator::Timestamp clock{};
@@ -91,10 +119,11 @@ struct RvJournal::Impl {
             scores << '\t';
             if (fact) scores << fact->observation_id;
             journal_io::WriteFactTime(scores, fact);
+            if (!bound.empty()) origins.erase(forecast);
         };
     }
 
-    Status Predict(Future& future, const RvObservation& row, std::uint64_t now, bool valid, bool has_return) {
+    Status Predict(Future& future, const RvObservation& row, std::uint64_t now, bool valid, std::optional<double> ret) {
         const auto* external = bound.empty() ? nullptr : &bound.at(row.future_id);
         const auto times = external ? external->times() : future.times;
         for (const int horizon : settings.horizons_seconds) {
@@ -102,20 +131,31 @@ struct RvJournal::Impl {
                 return Fail("RV forecast timestamp overflow");
             for (std::size_t i = 0; i < settings.models.size(); ++i) {
                 const auto& model = external ? external->model : *future.models[i];
-                const auto evaluation = evaluator.Request(model, horizon, row, settings.models[i], valid, has_return);
+                const auto evaluation = evaluator.Request(model, horizon, row, settings.models[i], valid, ret.has_value());
                 const auto predicted = evaluation.Issued();
                 const auto id = ++forecast_id;
-                forecasts << id << '\t' << row.future_id << '\t' << settings.models[i].id << "\t1\t" << now
-                          << '\t' << evaluation.target << '\t' << horizon << '\t' << observation_id << '\t';
-                Number(forecasts, predicted);
-                forecasts << '\t' << evaluation.status << '\t';
-                if (evaluation.compute_time) forecasts << evaluation.compute_time->count();
-                journal_io::WriteEvaluation(forecasts, evaluation, times);
-                if (predicted) future.targets.Track(evaluation.target, id, *predicted);
-                else Writer()(id, evaluation.ScoreStatus());
+                journal_io::WriteForecast(forecasts, id, row.future_id, settings.models[i].id,
+                                          horizon, observation_id, evaluation, times);
+                if (predicted) {
+                    future.targets.Track(evaluation.target, id, *predicted);
+                    if (external) origins.emplace(id, Origin{observation_id, now, *row.quote_ns,
+                        row.valid_until_ns, *row.mid, *ret, times, evaluation.compute_time->count()});
+                } else Writer()(id, evaluation.ScoreStatus());
             }
         }
         return {};
+    }
+
+    void WriteObservation(std::uint64_t id, std::uint64_t now, const std::string& future,
+                          std::optional<double> mid, std::optional<std::uint64_t> quote,
+                          std::uint64_t close, std::string_view status, std::optional<double> ret) {
+        observations << id << '\t' << now << '\t' << future << '\t';
+        Number(observations, mid);
+        observations << '\t';
+        Number(observations, Age(now, quote));
+        observations << '\t' << close << '\t' << status << '\t';
+        Number(observations, ret);
+        observations << '\n';
     }
 
     Status Ingest(Future& future, const RvObservation& row, std::uint64_t now, bool issue) {
@@ -139,17 +179,11 @@ struct RvJournal::Impl {
         future.previous_mid = mid;
         future.previous_close = row.valid_until_ns;
 
-        observations << ++observation_id << '\t' << now << '\t' << row.future_id << '\t';
-        Number(observations, row.mid);
-        observations << '\t';
-        Number(observations, Age(now, row.quote_ns));
-        observations << '\t' << row.valid_until_ns << '\t' << status << '\t';
-        Number(observations, ret);
-        observations << '\n';
+        WriteObservation(++observation_id, now, row.future_id, row.mid, row.quote_ns, row.valid_until_ns, status, ret);
 
         future.targets.Advance(now, observation_id, ret, Writer());
         if (issue && row.valid_until_ns > now && row.last_trade_ns > now)
-            return Predict(future, row, now, status == "ok", ret.has_value());
+            return Predict(future, row, now, status == "ok", ret);
         return {};
     }
 
@@ -287,6 +321,69 @@ Status RvJournal::Bind(const std::string& id, const estimator::RvView& model,
         !out.bound.Bind(id, model, std::move(times)))
         return out.Fail("invalid RV journal binding: " + id);
     return {};
+}
+
+std::optional<std::uint64_t> RvJournal::LastSample() const { return impl_->last_ns; }
+
+std::optional<double> RvJournal::PreviousMid(const std::string& id) const {
+    return impl_->futures.at(id).previous_mid;
+}
+
+bool RvJournal::MatchesFuture(const std::string& id, int expiry, std::uint64_t last_trade_ns) const {
+    const auto& future = impl_->futures.at(id);
+    return future.expiry == expiry && future.last_trade_ns == last_trade_ns;
+}
+
+void RvJournal::Checkpoint(checkpoint::Archive& archive) {
+    auto& out = *impl_;
+    archive.Require(out.begun && !out.finished && out.Check(), "RV journal is not open");
+    journal_io::CheckpointClock(archive, out.settings, out.last_ns, out.evaluator,
+                                out.observation_id, out.forecast_id);
+    archive.Field("futures", out.futures);
+    archive.Require(out.futures.size() == out.bound.size(), "incompatible RV journal bindings");
+    const auto interval = out.settings.sample_seconds * kNanosecondsPerSecond;
+    for (const auto& [id, future] : out.futures) {
+        archive.Require(out.bound.contains(id) && SafeText(id) && future.expiry > 0 && future.last_trade_ns &&
+                        (!future.previous_mid || (*future.previous_mid > 0 && future.previous_close > *out.last_ns &&
+                                                  future.last_trade_ns > *out.last_ns)) &&
+                        (future.targets.Empty() || future.previous_mid), "invalid RV journal state for " + id);
+    }
+    archive.Field("origins", out.origins);
+    if (!archive.Loading()) return;
+
+    out.clock = {*out.last_ns};
+    std::map<std::uint64_t, journal_io::Issued> forecasts;
+    for (const auto& [id, future] : out.futures) {
+        future.targets.ForEachPending([&](auto target, auto forecast, auto prediction) {
+            const auto it = out.origins.find(forecast);
+            archive.Require(it != out.origins.end() && forecast && forecast <= out.forecast_id,
+                            "unknown RV forecast origin");
+            const auto& row = it->second;
+            archive.Require(row.observation && row.observation <= out.observation_id && row.mid > 0 &&
+                            row.quote <= row.time && row.time <= *out.last_ns && row.compute_ns >= 0 &&
+                            (*out.last_ns - row.time) % interval == 0 &&
+                            target < future.last_trade_ns && target < row.close, "invalid RV forecast origin");
+            archive.Require(forecasts.emplace(forecast, journal_io::Issued{id, row.observation, row.time, target,
+                prediction, row.times, estimator::Duration{row.compute_ns}}).second, "duplicate RV forecast");
+        });
+    }
+    archive.Require(forecasts.size() == out.origins.size(), "orphan RV forecast origin");
+    for (const auto& [id, future] : out.futures)
+        out.instruments << id << '\t' << future.expiry << '\t' << future.last_trade_ns << '\n';
+    // Forecast IDs increase in observation order. Several horizons can share
+    // the same origin, which must appear only once in observations.tsv.
+    std::uint64_t last_origin = 0;
+    for (const auto& [id, issued] : forecasts) {
+        const auto& row = out.origins.at(id);
+        if (row.observation != last_origin) {
+            archive.Require(row.observation > last_origin, "out-of-order RV observation");
+            out.WriteObservation(row.observation, row.time, issued.instrument, row.mid, row.quote,
+                                 row.close, "ok", row.log_return);
+            last_origin = row.observation;
+        }
+        issued.Write(archive, out.forecasts, id, out.settings, *out.last_ns);
+    }
+    archive.Require(out.Check().has_value(), "cannot restore RV journal");
 }
 
 Status RvJournal::OnSample(std::uint64_t now, std::span<const RvObservation> observations) {

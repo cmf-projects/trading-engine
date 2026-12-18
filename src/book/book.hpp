@@ -48,6 +48,7 @@ struct Book {
     std::vector<Level> asks;
     std::optional<std::uint64_t> bid_time_ns{};
     std::optional<std::uint64_t> ask_time_ns{};
+    bool restored = false;  // A fresh venue will reseed this book on first visibility.
     [[nodiscard]] bool fresh(std::uint64_t now, std::uint64_t age) const {
         const auto recent = [&](const auto& ts) { return ts && *ts <= now && now - *ts <= age; };
         return recent(bid_time_ns) && recent(ask_time_ns);
@@ -90,7 +91,8 @@ public:
 
     void DropMany(std::uint32_t slot_id, const std::unordered_set<std::string>& component_ids);
 
-    void Apply(const transport::BusTick& tick);
+    // A resumed slot can already contain this exact boundary frame.
+    void Apply(const transport::BusTick& tick, std::span<const std::uint32_t> already_applied = {});
     // References remain stable while subsequent frames retain the same slot set.
     [[nodiscard]] SlotBooks& At(std::uint32_t slot_id) { return slots_.at(slot_positions_.at(slot_id)); }
 

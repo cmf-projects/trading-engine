@@ -119,6 +119,13 @@ struct ScaledVariance {
 class RollingVariance {
 public:
     void ConfigureCount(int count);
+    // Count windows only. Preserve the ring position to keep the summation order.
+    struct CountState {
+        std::vector<double> squares;
+        std::size_t next;
+    };
+    [[nodiscard]] CountState SnapshotCount() const;
+    [[nodiscard]] bool RestoreCount(const CountState&);
     void ConfigureTime(double window_seconds, double interval_seconds, int capacity);
     void Push(double timestamp, double log_return);
     [[nodiscard]] double sum_squares() const;

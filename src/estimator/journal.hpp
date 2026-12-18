@@ -36,7 +36,8 @@ struct EstimatorObservation {
 // Buffered journals of online IV forecasts. One OnSample call is the complete
 // instrument snapshot at its timestamp. Target matches never use a later sample.
 // The journal owns only bounded per-model state and outstanding horizons; historic
-// rows are written once. Call Finish even on feed errors to classify pending rows.
+// rows needed for pending scores are also written at resume. Call Finish even
+// on feed errors to classify pending rows.
 class EstimatorJournal {
 public:
     EstimatorJournal();
@@ -53,6 +54,10 @@ public:
     // before each OnSample. A binding is unique by both model and instrument.
     [[nodiscard]] std::expected<void, std::string> Bind(const std::string& id, const estimator::IvView& model,
                                                          estimator::ReadSourceTimes times);
+    // Research path only. Restore after Begin and binding all saved instruments.
+    void Checkpoint(checkpoint::Archive&);
+    [[nodiscard]] std::optional<std::uint64_t> LastSample() const;
+    [[nodiscard]] const EstimatorInstrument& Instrument(const std::string& id) const;
     [[nodiscard]] std::expected<void, std::string> OnSample(std::uint64_t now_ns,
         std::span<const EstimatorObservation> observations);
     [[nodiscard]] std::expected<void, std::string> Finish(std::uint64_t now_ns);

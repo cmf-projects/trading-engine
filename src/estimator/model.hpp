@@ -22,6 +22,8 @@ public:
     [[nodiscard]] bool Observe(std::uint64_t now_ns, double iv);
     [[nodiscard]] bool Ready() const;
     [[nodiscard]] std::optional<double> Forecast(int horizon_seconds) const;
+    [[nodiscard]] std::optional<estimator::Timestamp> LastObservation() const;
+    void Checkpoint(checkpoint::Archive&);
     void Reset();
 
 private:

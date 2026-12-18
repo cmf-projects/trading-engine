@@ -42,6 +42,11 @@ public:
     // before each OnSample. A binding is unique by both model and instrument.
     [[nodiscard]] std::expected<void, std::string> Bind(const std::string& id, const estimator::RvView& model,
                                                          estimator::ReadSourceTimes times);
+    // Research path only. Restore after Begin and binding all saved instruments.
+    void Checkpoint(checkpoint::Archive&);
+    [[nodiscard]] std::optional<std::uint64_t> LastSample() const;
+    [[nodiscard]] std::optional<double> PreviousMid(const std::string& id) const;
+    [[nodiscard]] bool MatchesFuture(const std::string& id, int expiry, std::uint64_t last_trade_ns) const;
     [[nodiscard]] std::expected<void, std::string> OnSample(std::uint64_t now,
         std::span<const RvObservation> observations);
     [[nodiscard]] std::expected<void, std::string> Finish();

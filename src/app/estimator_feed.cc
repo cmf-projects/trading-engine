@@ -1,5 +1,6 @@
 #include "app/estimator_feed.hpp"
 
+#include "estimator/checkpoint.hpp"
 #include "estimator/model.hpp"
 #include "estimator/rv_model.hpp"
 #include "strategy/gamma_scalping/black76.hpp"
@@ -35,6 +36,12 @@ bool FutureTimestamp(const Book* book, std::uint64_t now) {
 
 bool Stale(std::optional<std::uint64_t> quote, std::uint64_t now, std::uint64_t max_age) {
     return quote && *quote <= now && now - *quote > max_age;
+}
+
+std::uint64_t NextIvSample(std::uint64_t now, std::uint64_t interval) {
+    const auto remainder = interval - now % interval;
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    return remainder <= max - now ? now + remainder : max;
 }
 
 struct Quote {
@@ -234,9 +241,7 @@ Status EstimatorInputs::Tick(const SlotBooks& books, std::uint64_t now, bool hal
     UpdateHalt(now, halt);
     if (next_sample_ns_ && now < *next_sample_ns_) return {};
     const auto interval = static_cast<std::uint64_t>(settings_.sample_seconds) * kNanosecondsPerSecond;
-    const auto remainder = interval - now % interval;
-    next_sample_ns_ = remainder <= std::numeric_limits<std::uint64_t>::max() - now
-        ? now + remainder : std::numeric_limits<std::uint64_t>::max();
+    next_sample_ns_ = NextIvSample(now, interval);
     std::vector<Leg> legs;
     legs.reserve(books.books.size());
     for (const auto& book : books.books) {
@@ -377,9 +382,15 @@ Status EstimatorInputs::OnRvTick(const SlotBooks& books, std::uint64_t now, bool
         if (auto status = SampleRv(*next_sample_ns_, interval, journal); !status) return status;
     }
     UpdateHalt(now, halt);
+    ReadFutures(books, now, journal != nullptr);
+    if (*next_sample_ns_ == now) return SampleRv(now, interval, journal);
+    return {};
+}
+
+void EstimatorInputs::ReadFutures(const SlotBooks& books, std::uint64_t now, bool all) {
     visible_futures_.clear();
     for (const auto& book : books.books) {
-        if (!journal && !rv_.contains(book.component_id)) continue;
+        if (!all && !rv_.contains(book.component_id)) continue;
         auto [it, inserted] = future_contracts_.try_emplace(book.component_id);
         if (inserted) {
             const auto desc = DescribeEncoded(book.component_id, tick_size_);
@@ -396,13 +407,120 @@ Status EstimatorInputs::OnRvTick(const SlotBooks& books, std::uint64_t now, bool
             .last_trade_ns = contract.last_trade_ns, .mid = mid, .quote_ns = QuoteTime(&book),
             .status = FutureTimestamp(&book, now) ? "future_quote" : "ok"});
     }
-    if (*next_sample_ns_ == now) return SampleRv(now, interval, journal);
-    return {};
+}
+
+template<class Model, class Journal>
+void EstimatorInputs::CheckpointGroups(checkpoint::Archive& ar, const SlotBooks& books,
+        std::unordered_map<std::string, Group<Model>>& groups, Journal& journal) {
+    constexpr bool iv = std::same_as<Model, Iv>;
+    // Models exist only for contracts seen on a sample. Other books may
+    // have arrived between that sample and the checkpoint tick.
+    std::vector<std::string> ids;
+    if (!ar.Loading()) {
+        for (const auto& [id, group] : groups) ids.push_back(id);
+        std::ranges::sort(ids);
+    }
+    ar.Field("contracts", ids);
+    ar.Require(std::ranges::is_sorted(ids) && std::ranges::adjacent_find(ids) == ids.end(),
+               "invalid estimator contract list");
+    auto models = ar.Object("models");
+    for (const auto& id : ids) {
+        ar.Require(books.Find(id) && !id.contains('\0'), "missing estimator book for " + id);
+        auto& group = groups[id];
+        if (ar.Loading()) {
+            if (auto status = Attach(id, group, journal); !status) throw std::runtime_error(status.error());
+        }
+        auto state = models.Object(id.c_str());
+        auto& times = group.models.at(group.owned.get());
+        state.Field("observation", times.observation);
+        if constexpr (iv) state.Field("option_quote", times.option_quote);
+        else state.Field("previous_mid", group.previous_mid);
+        state.Field("future_quote", times.future_quote);
+        const auto valid_quote = [&](const auto& quote) {
+            if (!times.observation) return !quote;
+            return quote && *quote <= *times.observation &&
+                times.observation->ns - quote->ns <= settings_.max_quote_age_seconds * kNanosecondsPerSecond;
+        };
+        state.Require((!times.observation || times.observation->ns <= *previous_sample_ns_) &&
+                      valid_quote(times.future_quote) && (!iv || valid_quote(times.option_quote)),
+                      "invalid estimator source times for " + id);
+        if constexpr (!iv) {
+            const auto interval = settings_.sample_seconds * kNanosecondsPerSecond;
+            state.Require(!times.observation || (*previous_sample_ns_ - times.observation->ns) % interval == 0,
+                          "RV observation outside sample grid for " + id);
+        }
+        auto history = state.Object("history");
+        group.owned->Checkpoint(history);
+        state.Match("ready", group.owned->Ready());
+    }
+
+    // Bind all callbacks before restoring pending forecasts. Validate the
+    // decoded contracts against the independent metadata in the journal.
+    auto data = ar.Object("journal");
+    journal.Checkpoint(data);
+    ar.Require(journal.LastSample() == previous_sample_ns_, "estimator journal sample time mismatch");
+    for (const auto& id : ids) {
+        if constexpr (iv) {
+            const auto& instrument = journal.Instrument(id);
+            const auto leg = DescribeEncoded(id, tick_size_);
+            ar.Require(leg && (leg->kind == LegKind::Call || leg->kind == LegKind::Put) &&
+                       instrument.symbol == id && leg->expiry == instrument.expiry &&
+                       instrument.expiry_ns == clock_.Expiry(leg->expiry) && leg->strike == instrument.strike &&
+                       instrument.right == (leg->kind == LegKind::Call ? 'C' : 'P'),
+                       "IV option contract mismatch for " + id);
+            const auto& underlying = instrument.underlying_id;
+            if (underlying.empty()) continue;
+            const auto future = DescribeEncoded(underlying, tick_size_);
+            ar.Require(books.Find(underlying) && future && future->kind == LegKind::Future &&
+                       std::abs(CalendarDays(future->expiry) - CalendarDays(leg->expiry)) <= 3,
+                       "invalid IV underlying for " + id);
+            if (ar.Loading()) underlying_by_option_.emplace(id, underlying);
+            else ar.Require(underlying_by_option_.at(id) == underlying, "IV underlying mismatch for " + id);
+        } else {
+            const auto& contract = future_contracts_.at(id);
+            ar.Require(contract && journal.MatchesFuture(id, contract->expiry, contract->last_trade_ns),
+                       "RV future contract mismatch for " + id);
+            const auto mid = groups.at(id).previous_mid;
+            ar.Require((!mid || *mid > 0) && (halted_ || mid == journal.PreviousMid(id)),
+                       "RV previous mid mismatch for " + id);
+        }
+    }
+}
+
+void EstimatorFeed::Checkpoint(checkpoint::Archive& ar, const SlotBooks& books) {
+    ar.Require(begun_ && inputs_ && inputs_->research_, "checkpoint requires an active research slot");
+    auto& inputs = *inputs_;
+    ar.Require(!ar.Loading() || !inputs.last_tick_ns_, "cannot resume after the first tick");
+    if (ar.Loading()) inputs.last_tick_ns_ = ar.Time();
+    ar.Field("previous_sample_ns", inputs.previous_sample_ns_);
+    ar.Field("next_sample_ns", inputs.next_sample_ns_);
+    ar.Field("halted", inputs.halted_);
+    ar.Field("halt_since_sample", inputs.halt_since_sample_);
+    ar.Require(inputs.last_tick_ns_ == ar.Time() && inputs.previous_sample_ns_ &&
+               *inputs.previous_sample_ns_ <= ar.Time() && inputs.next_sample_ns_ &&
+               *inputs.next_sample_ns_ > ar.Time(), "invalid estimator checkpoint time");
+    const auto interval = inputs.settings_.sample_seconds * kNanosecondsPerSecond;
+    const auto previous = *inputs.previous_sample_ns_;
+    if (rv_journal_) {
+        ar.Require(*inputs.next_sample_ns_ - previous == interval, "invalid RV sample grid");
+        // A later tick can cross several grid points. Recreate the prior
+        // snapshot without advancing the grid or triggering a model update.
+        if (ar.Loading()) inputs.ReadFutures(books, ar.Time(), true);
+        inputs.CheckpointGroups(ar, books, inputs.rv_, *rv_journal_);
+    } else {
+        ar.Require(*inputs.next_sample_ns_ == NextIvSample(previous, interval), "invalid IV sample grid");
+        inputs.CheckpointGroups(ar, books, inputs.iv_, journal_);
+    }
 }
 
 Status EstimatorFeed::Finish(std::uint64_t now) {
     if (!begun_) return {};
-    return rv_journal_ ? rv_journal_->Finish() : journal_.Finish(now);
+    if (rv_journal_) return rv_journal_->Finish();
+    // A short horizon may end between the last IV sample and the final
+    // tick. Leave it for the continuation, which will see the next sample.
+    if (inputs_->research_ && !inputs_->settings_.checkpoint_out.empty())
+        now = std::min(now, journal_.LastSample().value_or(now));
+    return journal_.Finish(now);
 }
 
 } // namespace te

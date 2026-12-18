@@ -1,4 +1,5 @@
 #include "estimator/rv_model.hpp"
+#include "estimator/checkpoint.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -44,13 +45,23 @@ void CompareModels() {
         CHECK(te::ValidateEstimatorSettings({.horizons_seconds = {60, 300}, .models = {settings}, .target = "rv"}));
         te::RvEstimator reference(settings, 60);
         auto time = 10h + 0min;
-        auto model = MakeRvEstimator(settings, 60, "F", [&] { return At(time + 45s); });
+        const auto clock = [&] { return At(time + 45s); };
+        auto model = MakeRvEstimator(settings, 60, "F", clock);
+        const auto resume = [&](Timestamp saved) {
+            auto snapshot = te::checkpoint::Archive::Create(saved.ns);
+            model->Checkpoint(snapshot);
+            auto input = te::checkpoint::Archive::Parse(snapshot.Dump());
+            model = MakeRvEstimator(settings, 60, "F", clock);
+            model->Checkpoint(input);
+        };
         CHECK(model->Requirements().log_return && !model->Requirements().iv_mid);
         CHECK(!model->Ready() && model->Forecast(1min).prediction == std::unexpected(Warmup));
         const auto observe = [&](double value) {
             time += 1min;
             reference.Observe(value);
             CHECK(model->Observe({At(time), value, At(time - 3s)}));
+            resume(clock());
+            CHECK(!model->Observe({At(time), value, {}}));
             const auto& view = *model;
             for (int steps : {5, 1, 5}) {
                 const auto horizon = steps * 1min;
@@ -69,10 +80,11 @@ void CompareModels() {
                 CHECK(view.ForecastAt(fixed.now, horizon).prediction == std::unexpected(UnsupportedOrigin));
             }
         };
-        for (double value : {0.01, -0.02, 0.015, 0.0, -0.01}) observe(value);
+        for (double value : {0.01, -0.02, 0.015, 0.0, -0.01, 0.025, 1e-10, 0.0}) observe(value);
         CHECK(model->Ready());
         reference.OnGap();
         model->OnGap({GapReason::MissingData, At(time), At(time + 1min)});
+        resume(At(time + 1min));
         const bool hold = settings.kind == "fast_slow";
         const auto gap = model->Forecast(1min);
         CHECK(!model->Ready() && gap.prediction == std::unexpected(hold ? MissingData : Warmup));
@@ -96,6 +108,29 @@ void CompareModels() {
         observe(0.0);
         observe(0.01);
     }
+}
+
+void IncompatibleCheckpoint() {
+    const auto clock = [] { return At(10h); };
+    auto model = MakeRvEstimator(Settings("har"), 60, "F", clock);
+    CHECK(model->Observe({clock(), .001, {}}));
+    auto snapshot = te::checkpoint::Archive::Create(clock().ns);
+    model->Checkpoint(snapshot);
+    auto input = te::checkpoint::Archive::Parse(snapshot.Dump());
+    const auto rejects = [&](auto other) {
+        try {
+            other->Checkpoint(input);
+            return false;
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+    };
+    CHECK(rejects(MakeRvEstimator(Settings("rolling"), 60, "F", clock)));
+    CHECK(rejects(MakeRvEstimator(Settings("har"), 30, "F", clock)));
+    CHECK(rejects(MakeRvEstimator(Settings("har"), 60, "G", clock)));
+    CHECK(rejects(MakeRvEstimator(Settings("har"), 60, "F", clock, [](int, Timestamp) {
+        return std::optional<HarUpdate>{};
+    })));
 }
 
 void RejectionsAndZero() {
@@ -157,6 +192,48 @@ void NumericalErrors() {
     }
 }
 
+void ResumeEgarchFailure(double alpha, double third_return, std::string_view expected_state) {
+    auto settings = Settings("egarch11");
+    settings.egarch_omega = -3;
+    settings.egarch_alpha = alpha;
+    settings.egarch_gamma = -1;
+    CHECK(te::ValidateEstimatorSettings({.models = {settings}, .target = "rv"}));
+    auto time = 10h + 0min;
+    const auto clock = [&] { return At(time); };
+    auto continuous = MakeRvEstimator(settings, 60, "F", clock);
+    auto split = MakeRvEstimator(settings, 60, "F", clock);
+    const auto observe = [&](double value) {
+        time += 1min;
+        for (auto* model : {continuous.get(), split.get()})
+            CHECK(model->Observe({clock(), value, clock()}));
+    };
+    observe(std::log1p(.01));
+    observe(std::log1p(.01));
+    observe(third_return);
+    auto output = te::checkpoint::Archive::Create(clock().ns);
+    split->Checkpoint(output);
+    const auto json = output.Dump();
+    CHECK(json.contains(expected_state));
+    auto input = te::checkpoint::Archive::Parse(json);
+    split = MakeRvEstimator(settings, 60, "F", clock);
+    split->Checkpoint(input);
+    for (auto* model : {continuous.get(), split.get()}) {
+        CHECK(model->Ready() && model->Forecast(1min).last_observation == clock());
+        CHECK(model->Forecast(1min).prediction == std::unexpected(NumericalError));
+    }
+    observe(.001);
+    for (auto* model : {continuous.get(), split.get()}) {
+        CHECK(model->Forecast(1min).prediction == std::unexpected(NumericalError));
+        model->OnGap({GapReason::MissingData, clock(), At(time + 1min)});
+        CHECK(!model->Ready() && model->Forecast(1min).prediction == std::unexpected(Warmup));
+    }
+    time += 1min;
+    observe(0.);
+    observe(0.);
+    CHECK(split->Forecast(1min).prediction.value().variance ==
+          continuous->Forecast(1min).prediction.value().variance);
+}
+
 void EwmaUnderflow() {
     for (const auto* kind : {"ewma", "fast_slow"}) {
         auto settings = Settings(kind);
@@ -191,9 +268,13 @@ void InvalidFactories() {
 
 int main() {
     CompareModels();
+    IncompatibleCheckpoint();
     RejectionsAndZero();
     TrainingAndHorizons();
     NumericalErrors();
+    ResumeEgarchFailure(.1, std::log1p(.01), "nan");
+    ResumeEgarchFailure(.1, std::log1p(-.01), "+inf");
+    ResumeEgarchFailure(-.1, std::log1p(.01), "-inf");
     EwmaUnderflow();
     InvalidFactories();
 }

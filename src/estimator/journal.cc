@@ -10,6 +10,7 @@
 #include <limits>
 #include <locale>
 #include <map>
+#include <ranges>
 #include <utility>
 
 namespace te {
@@ -27,10 +28,53 @@ bool Nonnegative(std::optional<double> value) {
     return value && std::isfinite(*value) && *value >= 0;
 }
 
+bool ValidMetadata(const EstimatorObservation& row) {
+    const auto& instrument = row.instrument;
+    return !instrument.option_id.empty() && SafeText(instrument.option_id) && SafeText(instrument.symbol) &&
+           SafeText(instrument.underlying_id) && std::isfinite(instrument.strike) && instrument.strike > 0 &&
+           (instrument.right == 'C' || instrument.right == 'P') && !row.status.empty() && SafeText(row.status);
+}
 
 struct Seen {
     EstimatorObservation observation;
     std::uint64_t id = 0, time = 0;
+
+    void Checkpoint(checkpoint::Archive& archive) {
+        archive.Field("id", id);
+        archive.Field("time", time);
+        auto& row = observation;
+        auto& instrument = row.instrument;
+        archive.Field("option_id", instrument.option_id);
+        archive.Field("symbol", instrument.symbol);
+        archive.Field("underlying_id", instrument.underlying_id);
+        archive.Field("expiry", instrument.expiry);
+        archive.Field("strike", instrument.strike);
+        archive.Field("right", instrument.right);
+        archive.Field("expiry_ns", instrument.expiry_ns);
+        archive.Field("option_bid", row.option_bid);
+        archive.Field("option_ask", row.option_ask);
+        archive.Field("forward_mid", row.forward_mid);
+        archive.Field("time_to_expiry", row.time_to_expiry);
+        archive.Field("iv_bid", row.iv_bid);
+        archive.Field("iv_mid", row.iv_mid);
+        archive.Field("iv_ask", row.iv_ask);
+        archive.Field("option_quote_ns", row.option_quote_ns);
+        archive.Field("underlying_quote_ns", row.underlying_quote_ns);
+        archive.Field("valid_until_ns", row.valid_until_ns);
+        archive.Field("status", row.status);
+        archive.Require(id && time <= archive.Time() && ValidMetadata(row), "invalid IV observation");
+    }
+};
+
+struct Origin {
+    Seen seen;
+    estimator::SourceTimes times;
+    std::size_t references = 0;
+
+    void Checkpoint(checkpoint::Archive& archive) {
+        archive.Field("seen", seen);
+        journal_io::CheckpointTimes(archive, times);
+    }
 };
 
 struct InstrumentState {
@@ -38,12 +82,24 @@ struct InstrumentState {
     Seen latest;
     std::vector<std::unique_ptr<estimator::IvView>> models;
     bool metadata_written = false;
+
+    void Checkpoint(checkpoint::Archive& archive) {
+        archive.Field("latest", latest);
+        if (archive.Loading()) instrument = latest.observation.instrument;
+    }
 };
 
 struct Pending {
     std::uint64_t id, target, origin_id;
     std::string option_id;
     double predicted, baseline;
+
+    void Checkpoint(checkpoint::Archive& archive) {
+        archive.Field("forecast_id", id);
+        archive.Field("origin_id", origin_id);
+        archive.Field("predicted", predicted);
+        // Target, option and baseline are recovered from the bucket and origin.
+    }
 };
 
 }  // namespace
@@ -55,6 +111,7 @@ struct EstimatorJournal::Impl {
     std::ofstream instruments, observations, forecasts, scores;
     std::map<std::string, InstrumentState> states;
     std::map<std::uint64_t, std::vector<Pending>> pending;
+    std::map<std::uint64_t, Origin> origins;
     journal_io::Bindings<estimator::IvView> bound;
     estimator::Evaluator evaluator;
     std::optional<std::uint64_t> last_sample;
@@ -130,6 +187,8 @@ struct EstimatorJournal::Impl {
                 if (match) WriteScore(forecast.id, "scored", forecast.baseline, candidate, *match,
                                       forecast.predicted, forecast.origin_id);
                 else WriteScore(forecast.id, match.error(), forecast.baseline, candidate);
+                if (!bound.empty() && --origins.at(forecast.origin_id).references == 0)
+                    origins.erase(forecast.origin_id);
             }
         }
         pending.erase(pending.begin(), end);
@@ -199,14 +258,12 @@ struct EstimatorJournal::Impl {
                     const auto evaluation = evaluator.Request(model, horizon, row);
                     const auto prediction = evaluation.Issued();
                     const auto next_id = ++forecast_id;
-                    forecasts << next_id << '\t' << id << '\t' << settings.models[i].id << "\t1\t" << now << '\t'
-                              << evaluation.target << '\t' << horizon << '\t' << origin.id << '\t';
-                    Number(forecasts, prediction);
-                    forecasts << '\t' << evaluation.status;
-                    journal_io::WriteEvaluation(forecasts, evaluation, times);
+                    journal_io::WriteForecast(forecasts, next_id, id, settings.models[i].id,
+                                              horizon, origin.id, evaluation, times);
                     const auto baseline = row.status == "ok" ? row.iv_mid : std::nullopt;
                     if (prediction) {
                         pending[evaluation.target].push_back({next_id, evaluation.target, origin.id, id, *prediction, *baseline});
+                        if (external) ++origins.try_emplace(origin.id, origin, times).first->second.references;
                     } else {
                         WriteScore(next_id, evaluation.ScoreStatus(), baseline);
                     }
@@ -297,6 +354,70 @@ Status EstimatorJournal::Bind(const std::string& id, const estimator::IvView& mo
     return {};
 }
 
+std::optional<std::uint64_t> EstimatorJournal::LastSample() const { return impl_->last_sample; }
+
+const EstimatorInstrument& EstimatorJournal::Instrument(const std::string& id) const {
+    return impl_->states.at(id).instrument;
+}
+
+void EstimatorJournal::Checkpoint(checkpoint::Archive& archive) {
+    auto& out = *impl_;
+    archive.Require(out.begun && !out.finished && out.Check(), "IV journal is not open");
+    journal_io::CheckpointClock(archive, out.settings, out.last_sample, out.evaluator,
+                                out.observation_id, out.forecast_id);
+    archive.Field("options", out.states);
+    archive.Require(out.states.size() == out.bound.size(), "incompatible IV journal bindings");
+    for (const auto& [id, state] : out.states) {
+        archive.Require(out.bound.contains(id) && state.instrument.option_id == id &&
+                        state.latest.time <= *out.last_sample && state.latest.id <= out.observation_id &&
+                        out.ObservationStatus(state.latest.observation, state.latest.time) == state.latest.observation.status,
+                        "invalid IV journal state for " + id);
+    }
+    archive.Field("origins", out.origins);
+    // Keep Finish safe even on a failed restore. Install pending scores only
+    // after checking all references and replaying the rows they depend on.
+    decltype(out.pending) restored;
+    archive.Field("pending", archive.Loading() ? restored : out.pending);
+    if (!archive.Loading()) return;
+
+    out.clock = {*out.last_sample};
+    std::map<std::uint64_t, const Seen*> observations;
+    std::map<std::uint64_t, journal_io::Issued> forecasts;
+    for (auto& [target, group] : restored) {
+        archive.Require(!group.empty(), "empty IV target");
+        for (auto& pending : group) {
+            const auto it = out.origins.find(pending.origin_id);
+            archive.Require(it != out.origins.end(), "unknown IV forecast origin");
+            auto& origin = it->second;
+            const auto& seen = origin.seen;
+            const auto& row = seen.observation;
+            const auto& id = row.instrument.option_id;
+            archive.Require(out.states.contains(id) && pending.origin_id == seen.id &&
+                            seen.id <= out.observation_id && seen.time <= out.states.at(id).latest.time &&
+                            out.ObservationStatus(row, seen.time) == "ok" && pending.id && pending.id <= out.forecast_id,
+                            "invalid IV forecast origin");
+            pending.option_id = id;
+            pending.target = target;
+            pending.baseline = *row.iv_mid;
+            ++origin.references;
+            const auto& latest = out.states.at(id).latest;
+            observations.emplace(seen.id, &seen);
+            observations.emplace(latest.id, &latest);
+            archive.Require(forecasts.emplace(pending.id, journal_io::Issued{id, seen.id, seen.time, target,
+                pending.predicted, origin.times, {}}).second, "duplicate IV forecast");
+        }
+    }
+    for (const auto& origin : out.origins | std::views::values)
+        archive.Require(origin.references > 0, "orphan IV forecast origin");
+    for (auto& state : out.states | std::views::values)
+        if (!state.instrument.underlying_id.empty()) out.WriteInstrument(state);
+    for (const auto* row : observations | std::views::values) out.WriteObservation(*row);
+    for (const auto& [id, issued] : forecasts)
+        issued.Write(archive, out.forecasts, id, out.settings, *out.last_sample);
+    archive.Require(out.Check().has_value(), "cannot restore IV journal");
+    out.pending = std::move(restored);
+}
+
 Status EstimatorJournal::OnSample(std::uint64_t now_ns, std::span<const EstimatorObservation> observations) {
     auto& out = *impl_;
     if (!out.begun || out.finished) return out.Fail("estimator journal is not open");
@@ -305,9 +426,7 @@ Status EstimatorJournal::OnSample(std::uint64_t now_ns, std::span<const Estimato
     std::map<std::string, EstimatorObservation> ordered;
     for (const auto& row : observations) {
         const auto& instrument = row.instrument;
-        if (instrument.option_id.empty() || !SafeText(instrument.option_id) || !SafeText(instrument.symbol) ||
-            !SafeText(instrument.underlying_id) || !SafeText(row.status) || row.status.empty() ||
-            !std::isfinite(instrument.strike) || instrument.strike <= 0 || (instrument.right != 'C' && instrument.right != 'P'))
+        if (!ValidMetadata(row))
             return out.Fail("invalid estimator instrument metadata or observation status");
         if (!ordered.emplace(instrument.option_id, row).second)
             return out.Fail("duplicate estimator observation: " + instrument.option_id);
@@ -345,6 +464,7 @@ Status EstimatorJournal::Finish(std::uint64_t now_ns) {
             out.WriteScore(forecast.id, "unfinished_horizon", forecast.baseline);
     }
     out.pending.clear();
+    out.origins.clear();
     for (auto& [id, state] : out.states) out.WriteInstrument(state);
     for (auto* stream : {&out.instruments, &out.observations, &out.forecasts, &out.scores}) stream->close();
     out.finished = true;

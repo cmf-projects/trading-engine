@@ -1,4 +1,5 @@
 #include "estimator/model.hpp"
+#include "estimator/checkpoint.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -33,10 +34,17 @@ void CheckStream(const char* kind) {
                                         .reversion_half_life_seconds = 30};
     Timestamp now{};
     te::IvEstimator reference(settings);
-    auto engine = MakeIvEstimator(settings, [&] { return now; });
-    const Iv& view = *engine;
-    CHECK(view.Requirements().iv_mid && !view.Requirements().log_return);
-    CheckCold(view);
+    const auto clock = [&] { return now; };
+    auto engine = MakeIvEstimator(settings, clock);
+    const auto resume = [&] {
+        auto snapshot = te::checkpoint::Archive::Create(now.ns);
+        engine->Checkpoint(snapshot);
+        auto input = te::checkpoint::Archive::Parse(snapshot.Dump());
+        engine = MakeIvEstimator(settings, clock);
+        engine->Checkpoint(input);
+    };
+    CHECK(engine->Requirements().iv_mid && !engine->Requirements().log_return);
+    CheckCold(*engine);
 
     auto sample = [&](Duration time, double iv) {
         const auto observed = At(time);
@@ -44,6 +52,9 @@ void CheckStream(const char* kind) {
         CHECK(engine->Observe({observed, iv, {}, {}}));
         CHECK(reference.Observe(observed.ns, iv));
         now = At(time + 1ns);
+        resume();
+        CHECK(!engine->Observe({observed, iv, {}, {}}));
+        const auto& view = *engine;
         CHECK(view.Ready() == reference.Forecast(1).has_value());
         for (const int seconds : {1, 60, std::numeric_limits<int>::max(), 1}) {
             const auto horizon = std::chrono::seconds{seconds};
@@ -58,13 +69,13 @@ void CheckStream(const char* kind) {
     };
 
     sample(0s, 0.21);
-    CHECK(!view.Ready());
+    CHECK(!engine->Ready());
     sample(10s, 0.33);
-    CHECK(view.Ready() == (settings.kind != "mean_reversion"));
+    CHECK(engine->Ready() == (settings.kind != "mean_reversion"));
     sample(12s + 1ns, 0.28);
-    CHECK(view.Ready());
+    CHECK(engine->Ready());
     const auto last = At(12s + 1ns);
-    const auto before = view.Forecast(1min);
+    const auto before = engine->Forecast(1min);
     CHECK(!engine->Observe({now, {}, {}, {}}));
     CHECK(!engine->Observe({last, 0.8, {}, {}}));
     CHECK(!engine->Observe({At(5s), 0.8, {}, {}}));
@@ -74,26 +85,28 @@ void CheckStream(const char* kind) {
         CHECK(!engine->Observe({now, bad, {}, {}}));
 
     now = At(59s);
-    const auto shifted = view.ForecastAt(now, 1min);
+    const auto shifted = engine->ForecastAt(now, 1min);
     CHECK(shifted.origin == now && shifted.target == At(119s) && shifted.last_observation == last);
     CHECK(shifted.prediction == std::unexpected(ForecastError::UnsupportedOrigin));
-    const auto after = view.Forecast(1min);
+    const auto after = engine->Forecast(1min);
     CHECK(after.now == now && after.origin == last && after.last_observation == last);
     CHECK(after.prediction.value().iv == before.prediction.value().iv);
     sample(60s, 0.15);
     sample(120s, 0.23);
-    CHECK(view.Ready() == (settings.kind != "rolling"));
+    CHECK(engine->Ready() == (settings.kind != "rolling"));
     sample(130s, 0.17);
-    CHECK(view.Ready());
+    CHECK(engine->Ready());
 
     engine->OnGap({GapReason::StaleQuote, At(130s), At(140s)});
     reference.Reset();
-    CheckCold(view);
+    now = At(140s);
+    resume();
+    CheckCold(*engine);
     sample(150s, 0.2);
     sample(160s, 0.3);
     sample(170s, 0.4);
     engine->Reset();
-    CheckCold(view);
+    CheckCold(*engine);
 }
 
 void CheckBoundaries() {
