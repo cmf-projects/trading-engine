@@ -1,3 +1,4 @@
+#include "strategy/gamma_scalping/option_spread.hpp"
 #include "strategy/gamma_scalping/vector_filter.hpp"
 #include "strategy/gamma_scalping/vol_misprice.hpp"
 
@@ -3430,6 +3431,110 @@ void TestAdaptivePortfolioIvAndDeltaRisk() {
     }
 }
 
+void TestAdaptivePortfolioMissingIv() {
+    auto strategy = MakeStrategy();
+    constexpr int date = 20260615;
+    strategy.expiry_date = date;
+    strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+    strategy.entry.entry_allocation = te::EntryAllocation::Portfolio;
+    strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+    strategy.entry.portfolio_adaptive_exit = true;
+    strategy.entry.hedge_cost.enabled = true;
+    strategy.entry.adaptive_exit_min_gain = .0001;
+    strategy.entry.adaptive_exit_error_multiplier = 0;
+    strategy.entry.adaptive_iv_forecast = true;
+    strategy.entry.holding_seconds = 3600;
+    te::SmileSettings settings;
+    settings.approximation = "svi";
+    settings.greeks_mode = "svi";
+    strategy.InitializeSmile(settings);
+    te::MarketTimeSettings clock;
+    clock.open_minute = 9 * 60;
+    clock.close_minute = 17 * 60;
+    strategy.clock.Configure(clock);
+
+    te::Book future, put;
+    std::array<te::Book, 9> calls;
+    std::vector<te::Leg> legs{{&future, kTick, te::LegKind::Future, date, 0},
+                              {&put, kTick, te::LegKind::Put, date, 104}};
+    for (int i = 0; i < 9; ++i) legs.push_back({&calls[i], kTick, te::LegKind::Call, date, 84. + 4 * i});
+    const auto chain = te::BuildChain(legs, true);
+    constexpr auto minute = 60 * te::kNanosecondsPerSecond;
+    const auto start = strategy.clock.Expiry(20260309) + 12 * 60 * minute;
+    const auto next_session_hour = strategy.clock.Expiry(20260310) + 10 * 60 * minute;
+    const auto refresh = [&](int i, bool gap = false) {
+        const auto now = start + i * minute;
+        const double f = i < 80 && i % 2 != 0 ? 100.2 : 100;
+        strategy.expiry = strategy.clock.Tenor(date, now);
+        // After warmup lower IV so that a working reversion forecast has positive PnL.
+        const te::RawSvi shape{i < 80 ? .007 : .0065, .015, -.3, .02, .14};
+        const auto price = [&](te::OptionRight side, double k) {
+            const double iv = shape.impliedVolatility(std::log(k / f), strategy.expiry);
+            return te::PriceGreeks(side, {f, k, iv, strategy.expiry, 1}).price;
+        };
+        future = MakeBook(f, f);
+        for (int j = 0; j < 9; ++j) {
+            const double px = price(te::OptionRight::Call, 84 + 4 * j);
+            calls[j] = MakeBook(px, px);
+            calls[j].component_id = "C" + std::to_string(j);
+            calls[j].bid_time_ns = calls[j].ask_time_ns = now;
+        }
+        // Keep the put mid and the preferred OTM call for SVI. Only the put bid
+        // falls below intrinsic, so the two-sided IV filter rejects the quote.
+        const double mid = price(te::OptionRight::Put, 104);
+        put = gap ? MakeBook(3.99, 2 * mid - 3.99) : MakeBook(mid, mid);
+        put.component_id = "P";
+        future.bid_time_ns = future.ask_time_ns = put.bid_time_ns = put.ask_time_ns = now;
+        return te::Market{chain, now};
+    };
+    for (int i = 0; i < 80; ++i) (void)strategy.OnTick(refresh(i), {});
+
+    const te::Position held{.option = 1, .future = 1, .first_long_fill_ns = start + 79 * minute,
+                            .option_legs = {{"P", 1}}};
+    const auto review = [&](te::VolMisprice& slot, const te::Market& market, bool gap) {
+        const auto restricted = slot.restricted_ticks;
+        const auto target = slot.OnTick(market, held);
+        CHECK(target.option_orders.empty() && target.future == held.future);
+        CHECK(slot.restricted_ticks == restricted && std::isfinite(slot.fair_vol) && slot.fair_vol > 0);
+        const auto touch = te::OptionSpreadAt(put, kTick, market.time_ns, slot.svi_max_quote_age_ns);
+        CHECK(touch.mid && Near(*touch.mid, 6.091, 1e-12));
+        CHECK(touch.bid && te::ImpliedVol(te::OptionRight::Put, 100, 104, slot.expiry, *touch.bid).has_value() == !gap);
+        const auto& filter = slot.svi_expiries.at(date).filters.at({104, te::OptionRight::Put});
+        CHECK(filter.bid_time == market.time_ns && filter.usable == !gap && std::isfinite(filter.level));
+        const auto quotes = slot.GammaQuotes(market);
+        const auto q = std::ranges::find(quotes, &put, &te::GammaQuote::book);
+        CHECK(q != quotes.end() && q->greeks.mode == "svi" && q->greeks.value && std::isfinite(q->iv));
+        if (q != quotes.end() && q->greeks.value) {
+            CHECK(std::isfinite(q->greeks.value->theta) && std::isfinite(q->greeks.value->vega) &&
+                  q->greeks.value->vega > 0);
+            CHECK(slot.hedge_greeks.value && slot.hedge_greeks.fallback == "none" &&
+                  Near(slot.hedge_greeks.delta(), q->greeks.delta(), 1e-12) &&
+                  Near(slot.hedge_greeks.gamma(), q->greeks.gamma(), 1e-12));
+        }
+        CHECK(slot.exit_decision);
+        if (!slot.exit_decision) return;
+        const auto& d = *slot.exit_decision;
+        if (gap && slot.entry.adaptive_iv_forecast) {
+            CHECK(slot.portfolio_status == "hold_forecast_unavailable" && d.reason == slot.portfolio_status);
+            CHECK(!d.pnl && std::isnan(d.remaining_seconds) && d.forecast_rv && std::isnan(*d.forecast_rv));
+        } else {
+            CHECK(slot.portfolio_status == "hold" && d.reason == "hold_pnl");
+            CHECK(d.forecast_rv && std::isfinite(*d.forecast_rv) && *d.forecast_rv > 0);
+            CHECK(d.remaining_seconds == (next_session_hour - market.time_ns) / te::kNanosecondsPerSecond);
+            CHECK(d.forecast_error_cost == 0 && std::isfinite(d.ConservativeGain()));
+            CHECK(slot.entry.adaptive_exit_min_gain && d.ConservativeGain() > *slot.entry.adaptive_exit_min_gain);
+            CHECK(d.pnl && (slot.entry.adaptive_iv_forecast ? d.pnl->iv_pnl > 0 : d.pnl->iv_pnl == 0));
+        }
+    };
+    review(strategy, refresh(80), false);
+    const auto missing = refresh(81, true);
+    auto control = strategy;
+    control.entry.adaptive_iv_forecast = false;
+    review(strategy, missing, true);
+    review(control, missing, true);
+    review(strategy, refresh(82), false);
+}
+
 void TestPortfolioExitOnInvalidSmile() {
     auto strategy = MakeStrategy();
     strategy.strike = 0;
@@ -3550,6 +3655,7 @@ int main() {
     TestPortfolioAdaptiveExit();
     TestAdaptivePortfolioOptionSession();
     TestAdaptivePortfolioIvAndDeltaRisk();
+    TestAdaptivePortfolioMissingIv();
     TestPortfolioExitOnInvalidSmile();
     TestFlatScanPicksRicherStrike();
     TestOpenPositionDoesNotSwitchStrike();
