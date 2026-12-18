@@ -269,6 +269,7 @@ te_bench(kalman_bench te_vector_filter)
 te_bench(gamma_cost_bench te_strategy)
 te_bench(hedge_cost_bench te_strategy)
 te_bench(hedge_forecast_bench te_strategy)
+te_bench(rv_cost_bench te_app PkgConfig::JSON_C)
 find_package(Python3 3.11 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME estimator_report
@@ -280,6 +281,9 @@ if(Python3_Interpreter_FOUND)
             $<TARGET_FILE:fit_rv> $<TARGET_FILE:estimator_rv_learning_test>)
   add_test(NAME rv_report
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/rv_report_test.py)
+  add_test(NAME rv_cost
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/rv_cost_test.py
+            $<TARGET_FILE:rv_cost_bench>)
   add_test(NAME compare_hedge_replay
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_hedge_replay_test.py
             $<TARGET_FILE:hedge_forecast_bench> $<TARGET_FILE:feed_exit_test>)
