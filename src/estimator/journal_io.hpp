@@ -38,6 +38,59 @@ inline void Number(std::ostream& out, std::optional<double> value) {
     if (value && std::isfinite(*value)) out << *value;
 }
 
+inline std::size_t OutputCount(const EstimatorSettings& settings) {
+    return settings.ensemble ? 1 : settings.models.size();
+}
+
+inline const std::string& OutputId(const EstimatorSettings& settings, std::size_t index) {
+    return settings.ensemble ? settings.ensemble->id : settings.models[index].id;
+}
+
+template<class Parameters>
+void WriteModels(std::ostream& out, const EstimatorSettings& settings, Parameters parameters) {
+    out << "\"models\": [";
+    if (settings.ensemble) {
+        out << "\n    {\"id\": " << Json(settings.ensemble->id)
+            << ", \"kind\": \"ensemble\", \"model_revision\": 1, \"aggregation\": \"weighted_mean\""
+               ", \"availability\": \"require_all\", \"members\": [";
+    }
+    const char* separator = "";
+    for (const auto& model : settings.models) {
+        out << separator << "\n    {\"id\": " << Json(model.id) << ", \"kind\": " << Json(model.kind)
+            << ", \"model_revision\": 1";
+        if (settings.ensemble) out << ", \"weight\": " << settings.ensemble->weights.at(model.id);
+        parameters(model);
+        out << '}';
+        separator = ",";
+    }
+    if (settings.ensemble) out << "\n    ]}";
+    out << "\n  ]";
+}
+
+inline constexpr auto kMemberColumns =
+    "forecast_id\tmember_id\tweight\trequest_ts_ns\tmodel_now_ts_ns\tlast_observation_ts_ns"
+    "\tmodel_origin_ts_ns\tmodel_target_ts_ns\tmodel_status\tmodel_prediction\n";
+
+// Only new requests produce diagnostics. Replayed pending forecasts already
+// have their member rows in the segment where the ensemble ran.
+inline bool WriteMembers(std::ostream& out, std::uint64_t id, const EnsembleSettings& ensemble,
+                         const estimator::Evaluation& result) {
+    if (result.members.size() != ensemble.weights.size()) return false;
+    for (const auto& member : result.members) {
+        const auto weight = ensemble.weights.find(member.id);
+        if (weight == ensemble.weights.end()) return false;
+        out << id << '\t' << member.id << '\t' << weight->second << '\t' << result.request << '\t' << member.now.ns;
+        for (const auto stamp : {member.last, member.origin, member.target}) {
+            out << '\t';
+            if (stamp) out << stamp->ns;
+        }
+        out << '\t' << member.status << '\t';
+        Number(out, member.value);
+        out << '\n';
+    }
+    return true;
+}
+
 inline std::optional<double> Age(std::uint64_t now, std::optional<std::uint64_t> stamp) {
     if (!stamp || *stamp > now) return {};
     return static_cast<double>(now - *stamp) / 1'000'000.0;
@@ -129,7 +182,7 @@ struct Issued {
                         "pending forecast has future source data");
         const estimator::Evaluation result{time, target, origin, origin, estimator::Timestamp{target},
                                            predicted, "ok", "accepted", "ok", compute_time};
-        WriteForecast(out, id, instrument, settings.models.front().id, *horizon, observation, result, times);
+        WriteForecast(out, id, instrument, OutputId(settings, 0), *horizon, observation, result, times);
     }
 };
 
@@ -142,7 +195,7 @@ inline void CheckpointTimes(checkpoint::Archive& archive, estimator::SourceTimes
 inline void CheckpointClock(checkpoint::Archive& archive, const EstimatorSettings& settings,
                             std::optional<std::uint64_t>& sample, estimator::Evaluator& evaluator,
                             std::uint64_t& observation, std::uint64_t& forecast) {
-    archive.Require(settings.models.size() == 1 && (!archive.Loading() || !sample),
+    archive.Require(OutputCount(settings) == 1 && (!archive.Loading() || !sample),
                     "expected one bound model and a fresh journal on restore");
     archive.Field("last_sample_ns", sample);
     evaluator.Checkpoint(archive, sample, settings.forecast_seconds);

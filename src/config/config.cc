@@ -201,19 +201,38 @@ toml::array EstimatorArray(const std::vector<T>& values) {
     return array;
 }
 
+EnsembleSettings ReadEnsemble(const toml::table& estimator) {
+    const auto* table = estimator["ensemble"].as_table();
+    if (!table) throw std::runtime_error("estimator.ensemble must be a table");
+    EstimatorKeys(*table, {"id", "weights"}, "estimator.ensemble");
+    const auto* id = (*table)["id"].as_string();
+    if (!id) throw std::runtime_error("estimator.ensemble.id must be a string");
+    const auto* weights = (*table)["weights"].as_table();
+    if (!weights) throw std::runtime_error("estimator.ensemble.weights must be a table");
+    EnsembleSettings result{id->get(), {}};
+    for (const auto& [model, node] : *weights) {
+        const auto weight = node.value<double>();
+        if (!node.is_number() || !weight)
+            throw std::runtime_error("estimator.ensemble.weights." + std::string(model.str()) + " must be a number");
+        result.weights.emplace(model.str(), *weight);
+    }
+    return result;
+}
+
 void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
     if (!root.contains("estimator")) return;
     const auto* table = root["estimator"].as_table();
     if (!table) throw std::runtime_error("estimator must be a table");
     EstimatorKeys(*table, {"enabled", "sample_seconds", "forecast_seconds", "max_quote_age_seconds",
                            "horizons_seconds", "models", "model_id", "target", "start", "learning",
-                           "checkpoint_in", "checkpoint_out"}, "estimator");
+                           "checkpoint_in", "checkpoint_out", "ensemble"}, "estimator");
     settings.start = OptionalString(*table, "start", settings.start);
     settings.learning = OptionalString(*table, "learning", settings.learning);
     settings.checkpoint_in = OptionalString(*table, "checkpoint_in", {});
     settings.checkpoint_out = OptionalString(*table, "checkpoint_out", {});
     settings.target = OptionalString(*table, "target", settings.target);
     if (table->contains("model_id")) settings.model_id = RequiredString(*table, "model_id");
+    if (table->contains("ensemble")) settings.ensemble = ReadEnsemble(*table);
     if (settings.target == "rv") {
         settings.models = {
             {.id = "rolling_60m", .kind = "rolling", .min_observations = 15},
@@ -367,6 +386,11 @@ toml::table EstimatorTable(const EstimatorSettings& settings) {
         {"forecast_seconds", settings.forecast_seconds}, {"max_quote_age_seconds", settings.max_quote_age_seconds},
         {"horizons_seconds", EstimatorArray(settings.horizons_seconds)}, {"models", std::move(models)}};
     if (settings.model_id) table.insert("model_id", *settings.model_id);
+    if (settings.ensemble) {
+        toml::table weights;
+        for (const auto& [id, weight] : settings.ensemble->weights) weights.insert(id, weight);
+        table.insert("ensemble", toml::table{{"id", settings.ensemble->id}, {"weights", std::move(weights)}});
+    }
     table.insert("start", settings.start);
     table.insert("learning", settings.learning);
     if (!settings.checkpoint_in.empty()) table.insert("checkpoint_in", settings.checkpoint_in);
@@ -390,11 +414,13 @@ void ReadRun(const toml::table& root, Config& cfg) {
     if (cfg.run_task != "strategy" && cfg.run_task != "estimator")
         throw std::runtime_error("run.task must be strategy or estimator");
     ReadEstimator(root, cfg.estimator);
+    if (cfg.run_task != "estimator" && cfg.estimator.ensemble)
+        throw std::runtime_error("estimator.ensemble requires run.task = estimator");
     if (cfg.run_task != "estimator" && (!cfg.estimator.checkpoint_in.empty() || !cfg.estimator.checkpoint_out.empty()))
         throw std::runtime_error("estimator checkpoints require run.task = estimator");
     if (cfg.run_task == "estimator") {
         cfg.estimator.enabled = true;
-        if (!cfg.estimator.model_id) {
+        if (!cfg.estimator.model_id && !cfg.estimator.ensemble) {
             if (!root["estimator"]["models"])
                 cfg.estimator.model_id = cfg.estimator.target == "rv" ? "rolling_60m" : "persistence";
             else if (cfg.estimator.models.size() == 1)

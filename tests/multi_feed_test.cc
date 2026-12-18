@@ -263,14 +263,17 @@ void CheckFailedModelReload(const std::filesystem::path& root) {
             "incorrect slot outcomes after failed initialization");
 }
 
-void CheckEstimatorResume(const std::filesystem::path& root) {
+void CheckEstimatorResume(const std::filesystem::path& root, bool ensemble = false) {
     auto cfg = MakeConfig(root, "checkpoint").slots.front();
     cfg.run_task = "estimator";
     auto& settings = cfg.estimator;
     settings.enabled = true;
     settings.target = "rv";
     settings.models = {{.id = "roll", .kind = "rolling", .window_seconds = 2, .min_observations = 1}};
-    settings.model_id = "roll";
+    if (ensemble) {
+        settings.models.push_back({.id = "ema", .kind = "ewma", .min_observations = 1});
+        settings.ensemble = te::EnsembleSettings{"mix", {{"roll", 1}, {"ema", 2}}};
+    } else settings.model_id = "roll";
     settings.sample_seconds = settings.forecast_seconds = 1;
     settings.horizons_seconds = {1};
     te::MarketTime clock;
@@ -370,6 +373,18 @@ void CheckEstimatorResume(const std::filesystem::path& root) {
     reject(Mode::Future, "future");
     reject(Mode::Foreign, "contracts");
     reject(Mode::DelayedForeign, "contracts");
+    if (ensemble) {
+        ++settings.models.back().half_life_seconds;
+        reject(Mode::BeforeOpen, "incompatible");
+        --settings.models.back().half_life_seconds;
+        settings.ensemble->weights["ema"] = 4;
+        reject(Mode::BeforeOpen, "incompatible");
+        settings.ensemble->weights = {{"roll", 1}, {"other", 2}};
+        settings.models.back().id = "other";
+        reject(Mode::BeforeOpen, "incompatible");
+        settings.models.back().id = "ema";
+        settings.ensemble->weights = {{"roll", 1}, {"ema", 2}};
+    }
     const auto alias = dir.parent_path() / "config.toml";
     std::filesystem::remove(alias);
     std::filesystem::create_hard_link(file, alias);
@@ -446,7 +461,10 @@ int main() {
     const auto* path = mkdtemp(pattern);
     if (!path) return 1;
     try {
+        CheckEstimatorResume(path, true);
         CheckEstimatorResume(path);
+        Require(!std::filesystem::exists(std::filesystem::path(path) / "checkpoint/7/estimator/members.tsv"),
+                "ensemble diagnostics survived a single-model rerun");
         CheckWorkerEquivalence(path);
         CheckWorkerFailure(path);
         CheckFailedModelReload(path);

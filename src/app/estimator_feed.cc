@@ -1,6 +1,7 @@
 #include "app/estimator_feed.hpp"
 
 #include "estimator/checkpoint.hpp"
+#include "estimator/ensemble.hpp"
 #include "estimator/model.hpp"
 #include "estimator/rv_model.hpp"
 #include "strategy/gamma_scalping/black76.hpp"
@@ -110,8 +111,14 @@ EstimatorObservation Observe(const Leg& leg, const ExpiryNode* expiry, const Mar
 } // namespace
 
 Status EstimatorFeed::Begin(const Config& cfg) {
-    if (cfg.run_task == "estimator" && cfg.estimator.models.size() != 1)
+    if (cfg.estimator.ensemble) {
+        if (cfg.run_task != "estimator") return std::unexpected("ensemble requires a research slot");
+        if (auto status = ValidateEstimatorSettings(cfg.estimator); !status) return status;
+        if (cfg.estimator.ensemble->weights.size() != cfg.estimator.models.size())
+            return std::unexpected("ensemble slot requires only selected models, use LoadPopulationConfig");
+    } else if (cfg.run_task == "estimator" && cfg.estimator.models.size() != 1) {
         return std::unexpected("research slot requires one selected estimator model");
+    }
     const bool enabled = cfg.estimator.enabled || cfg.run_task == "estimator";
     if (enabled) inputs_.emplace(cfg);
     const auto directory = std::filesystem::path(cfg.dump_dir.empty() ? "dump" : cfg.dump_dir) / cfg.population_id /
@@ -123,7 +130,7 @@ Status EstimatorFeed::Begin(const Config& cfg) {
         return std::unexpected("inspect estimator output directory " + directory.string() + ": " + error.message());
     // Match the session dump's repeat-run convention while holding its lock.
     // Remove only our known outputs; do not recursively remove user files.
-    for (const auto name : {"manifest.json", "instruments.tsv", "observations.tsv", "forecasts.tsv", "scores.tsv",
+    for (const auto name : {"manifest.json", "instruments.tsv", "observations.tsv", "forecasts.tsv", "scores.tsv", "members.tsv",
                             "metrics_by_option.tsv", "metrics_by_future.tsv"}) {
         const auto file = directory / name;
         error.clear();
@@ -169,10 +176,12 @@ Status EstimatorInputs::Attach(const std::string& id, Group<Model>& group, Journ
     // point. The arriving tick may be later than several RV sample times.
     const auto clock = [this] { return estimator::Timestamp{previous_sample_ns_.value()}; };
     if constexpr (std::same_as<Model, Iv>) {
-        group.owned = estimator::MakeIvEstimator(settings_.models.front(), clock);
+        group.owned = settings_.ensemble ? estimator::MakeIvEnsemble(settings_, clock)
+                                        : estimator::MakeIvEstimator(settings_.models.front(), clock);
         group.requested = group.owned->Requirements().iv_mid;
     } else {
-        group.owned = estimator::MakeRvEstimator(settings_.models.front(), settings_.sample_seconds, id, clock);
+        group.owned = settings_.ensemble ? estimator::MakeRvEnsemble(settings_, id, clock)
+                                        : estimator::MakeRvEstimator(settings_.models.front(), settings_.sample_seconds, id, clock);
         group.requested = group.owned->Requirements().log_return;
     }
     const auto& times = group.models[group.owned.get()];
@@ -183,6 +192,7 @@ Status EstimatorInputs::Attach(const std::string& id, Group<Model>& group, Journ
 
 const ObservationTimes& EstimatorInputs::Bind(const std::string& id, Iv& model) {
     if (last_tick_ns_ || id.empty() || settings_.target != "iv" || model.Requirements().log_return ||
+        model.Requirements().spread ||
         !bound_.insert(&model).second)
         throw std::invalid_argument("invalid IV input binding");
     auto& group = iv_[id];
@@ -349,15 +359,22 @@ Status EstimatorInputs::SampleRv(std::uint64_t now, std::uint64_t interval, RvJo
                 row->prepared_log_return = ret;
             }
             group.previous_mid = valid ? row->mid : std::nullopt;
+            std::optional<double> spread;
             for (auto& [model, times] : group.models) {
-                const bool requested = model->Requirements().log_return;
+                const auto requirements = model->Requirements();
+                const bool requested = requirements.log_return;
                 if (gap) model->OnGap(*gap);
                 else if (requested && !ret && previous_sample_ns_) {
                     model->OnGap({estimator::GapReason::MissingData, {*previous_sample_ns_}, {now}});
                 }
                 if (!valid || (requested && !ret)) continue;
+                if (requirements.spread && !spread) {
+                    const auto& contract = future_contracts_.at(id).value();
+                    spread = contract.ask - contract.bid;
+                    ++computations_.spread;
+                }
                 const estimator::RvObservation obs{{now}, requested ? ret : std::nullopt,
-                    estimator::Timestamp{*row->quote_ns}};
+                    estimator::Timestamp{*row->quote_ns}, requirements.spread ? spread : std::nullopt};
                 if (model->Observe(obs)) times = {obs.time, {}, obs.future_quote};
             }
         }
@@ -400,9 +417,13 @@ void EstimatorInputs::ReadFutures(const SlotBooks& books, std::uint64_t now, boo
             }
         }
         if (!it->second || now >= it->second->last_trade_ns) continue;
-        const auto& contract = *it->second;
+        auto& contract = *it->second;
         const auto quote = Prices(&book, contract.tick);
         const auto mid = quote.valid(true) ? std::optional(std::midpoint(*quote.bid, *quote.ask)) : std::nullopt;
+        if (mid) {
+            contract.bid = *quote.bid;
+            contract.ask = *quote.ask;
+        }
         visible_futures_.push_back({.future_id = book.component_id, .expiry = contract.expiry,
             .last_trade_ns = contract.last_trade_ns, .mid = mid, .quote_ns = QuoteTime(&book),
             .status = FutureTimestamp(&book, now) ? "future_quote" : "ok"});

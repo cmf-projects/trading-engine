@@ -177,8 +177,7 @@ struct PopulationConfig {
     std::shared_ptr<const PopulationConfigSource> source{};
 };
 
-// Resolves estimator.model_id after inheritance, including for single-slot
-// configs. Each run.task = "estimator" slot must select exactly one model.
+// Resolves the model or ensemble after inheritance, including for single-slot configs.
 [[nodiscard]] PopulationConfig LoadPopulationConfig(const std::string& path);
 // Also called by RunFeed for programmatically constructed populations.
 void ValidateEstimatorPaths(const std::vector<Config>& slots);

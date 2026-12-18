@@ -79,7 +79,8 @@ void ValidateSettings(const toml::table& table, const std::string& path, const s
         {"", {"strategy", "hedge_cost", "smile", "estimator", "md_lag_ns", "delta_ns", "impact_lambda"}},
         {"estimator", {"enabled", "target", "sample_seconds", "forecast_seconds", "max_quote_age_seconds",
                        "horizons_seconds", "models", "model_id", "start", "learning",
-                       "checkpoint_in", "checkpoint_out"}},
+                       "checkpoint_in", "checkpoint_out", "ensemble"}},
+        {"estimator.ensemble", {"id", "weights"}},
         {"strategy", {"entry_mode", "entry_allocation", "staged_entry", "exit_mode", "holding_seconds",
             "portfolio_management", "portfolio_rolling_exit", "portfolio_adaptive_exit", "portfolio_adaptive_entry",
             "portfolio_allow_replacement", "portfolio_liquidate_from_ns",
@@ -142,11 +143,13 @@ void PositiveDecimal(const std::string& text, const std::string& field) {
 Config ParseSlot(const toml::table& table, bool strict = false) {
     auto cfg = detail::ParseConfig(table, strict);
     auto& settings = cfg.estimator;
-    if (settings.model_id) {
-        // ParseConfig has already checked membership and uniqueness.
+    // ParseConfig has already checked membership and uniqueness.
+    if (settings.ensemble) {
+        std::erase_if(settings.models, [&](const auto& model) { return !settings.ensemble->weights.contains(model.id); });
+    } else if (settings.model_id) {
         std::erase_if(settings.models, [&](const auto& model) { return model.id != *settings.model_id; });
     } else if (cfg.run_task == "estimator") {
-        throw std::runtime_error("multiple estimator.models: set estimator.model_id or use one "
+        throw std::runtime_error("multiple estimator.models: set estimator.model_id, define estimator.ensemble or use one "
                                  "strategies.<group>.variants.<name> per model with a distinct slot_id");
     }
     return cfg;

@@ -7,6 +7,9 @@
 #include <expected>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace te::checkpoint { class Archive; }
 
@@ -40,12 +43,14 @@ struct RvObservation {
     Timestamp time;
     std::optional<double> log_return;
     std::optional<Timestamp> future_quote;
+    std::optional<double> spread{};  // Ask minus bid in futures price units.
 };
 
 // Observation time is always required.
 struct FeatureRequirements {
     bool iv_mid = false;
     bool log_return = false;
+    bool spread = false;
 };
 
 enum class GapReason { MissingData, StaleQuote, SessionBreak, Overnight, Weekend, TradingHalt };
@@ -67,6 +72,8 @@ struct ForecastResult {
     std::optional<Timestamp> last_observation, origin, target;
     // Success always carries a value, including exact zero. Errors never do.
     std::expected<Prediction, ForecastError> prediction = std::unexpected(ForecastError::Warmup);
+    // The parent carries the only aggregate prediction. Keep diagnostics from the same call.
+    std::vector<std::pair<std::string, ForecastResult<Prediction>>> members{};
 };
 
 template<class Observation, class Prediction>

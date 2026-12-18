@@ -2,6 +2,7 @@
 #include "app/estimator_feed.hpp"
 #include "estimator/adapter.hpp"
 #include "estimator/checkpoint.hpp"
+#include "estimator/ensemble.hpp"
 #include "estimator/model.hpp"
 #include "estimator/rv_model.hpp"
 #include "log/log.hpp"
@@ -403,10 +404,11 @@ struct Probe {
     using Prediction = typename Input::Prediction;
     Trace<Input>& trace;
     bool request = true;
+    bool spread = false;
 
     FeatureRequirements Requirements() const {
         if constexpr (std::same_as<Input, IvObservation>) return {.iv_mid = request};
-        return {.log_return = request};
+        return {.log_return = request, .spread = spread};
     }
     bool Observe(const Input& obs) { trace.observations.push_back(obs); return true; }
     void OnGap(const GapEvent& gap) { trace.gaps.push_back(gap); }
@@ -472,10 +474,11 @@ void CompareSegments(const std::filesystem::path& full, const std::filesystem::p
     }
 }
 
-void CheckpointReplay(const std::filesystem::path& root, const std::string& target) {
+void CheckpointReplay(const std::filesystem::path& root, const std::string& target, bool ensemble = false) {
     using te::checkpoint::Archive;
     const bool rv = target == "rv";
-    auto cfg = Config(root, "checkpoint-" + target);
+    const auto name = target + (ensemble ? "-mix" : "");
+    auto cfg = Config(root, "checkpoint-" + name);
     cfg.estimator.target = target;
     cfg.estimator.max_quote_age_seconds = 45;
     cfg.estimator.horizons_seconds = {60, 120};
@@ -484,6 +487,10 @@ void CheckpointReplay(const std::filesystem::path& root, const std::string& targ
     if (!rv) cfg.estimator.horizons_seconds.push_back(30);
     cfg.estimator.forecast_seconds = 120;
     cfg.estimator.models = {{.id = target, .kind = rv ? "fast_slow" : "mean_reversion", .min_observations = 2}};
+    if (ensemble) {
+        cfg.estimator.models.push_back({.id = "ema", .kind = "ewma", .min_observations = 1});
+        cfg.estimator.ensemble = te::EnsembleSettings{"mix", {{target, 2}, {"ema", 3}}};
+    }
     const auto start = te::CalendarDays(20260611) * 86400 * kSecond + 36000 * kSecond;
     const auto time = [start](int seconds) { return start + seconds * kSecond; };
     const auto directory = [&] { return root / cfg.population_id / "1" / "estimator"; };
@@ -522,9 +529,17 @@ void CheckpointReplay(const std::filesystem::path& root, const std::string& targ
     Require(Read(full / "forecasts.tsv").contains("\tok\taccepted\t") &&
             Read(full / "observations.tsv").contains("\tstale_quote") &&
             Read(full / "scores.tsv").contains("\tscored\t"), "incomplete checkpoint test tape");
+    if (ensemble) {
+        const auto manifest = Read(full / "manifest.json");
+        auto unfiltered = cfg;
+        unfiltered.estimator.models.push_back({.id = "extra", .kind = "ewma"});
+        te::EstimatorFeed invalid;
+        Require(!invalid.Begin(unfiltered) && Read(full / "manifest.json") == manifest,
+                "unfiltered ensemble catalog must be rejected before clearing the previous journal");
+    }
     // Warmup, outstanding targets off-grid, ready state, stale gap and recovery.
     for (int split : {60, 150, 240, 300, 360}) {
-        cfg.population_id = target + "-before-" + std::to_string(split);
+        cfg.population_id = name + "-before-" + std::to_string(split);
         const auto first = directory();
         te::EstimatorFeed before;
         auto source = cfg;
@@ -535,7 +550,7 @@ void CheckpointReplay(const std::filesystem::path& root, const std::string& targ
         before.Checkpoint(output, books);
         const auto saved = output.Dump();
         Require(before.Finish(time(split)).has_value(), "first finish");
-        cfg.population_id = target + "-after-" + std::to_string(split);
+        cfg.population_id = name + "-after-" + std::to_string(split);
         te::EstimatorFeed after;
         auto continuation = cfg;
         continuation.estimator.start = "resume";
@@ -555,7 +570,7 @@ void CheckpointReplay(const std::filesystem::path& root, const std::string& targ
         CompareSegments(full, first, directory());
 
         if (split != 150) continue;
-        cfg.population_id = target + "-foreign";
+        cfg.population_id = name + "-foreign";
         te::EstimatorFeed foreign;
         Require(foreign.Begin(cfg).has_value(), "foreign begin");
         auto invalid = Archive::Parse(saved);
@@ -628,6 +643,42 @@ void IvInputs(const std::filesystem::path& root) {
     stale.books[0].ask_time_ns.reset();
     Require(inputs.OnTick(stale, next) && a.gaps.size() == 2 && a.gaps.back().reason == GapReason::StaleQuote,
             "stale quote must take precedence over missing data");
+}
+
+void SharedRvFeatures(const std::filesystem::path& root) {
+    auto cfg = Config(root, "shared-rv-features");
+    cfg.estimator.target = "rv";
+    cfg.estimator.max_quote_age_seconds = 60;
+    Trace<RvObservation> a, b, control;
+    const auto clock = [] { return Timestamp{60 * kSecond}; };
+    using Adapter = EstimatorAdapter<Probe<RvObservation>, decltype(clock)>;
+    std::vector<EnsembleMember<RvObservation>> members;
+    members.push_back({"ret", 1, std::make_unique<Adapter>(Probe<RvObservation>{a}, clock)});
+    members.push_back({"both", 2, std::make_unique<Adapter>(Probe<RvObservation>{b, true, true}, clock)});
+    auto mix = MakeRvEnsemble(std::move(members), clock);
+    te::EstimatorInputs inputs(cfg), standalone(cfg);
+    EstimatorAdapter only_return(Probe<RvObservation>{control}, clock);
+    inputs.Bind(kFuture, *mix);
+    standalone.Bind(kFuture, only_return);
+    for (auto* stream : {&inputs, &standalone}) {
+        auto prior = Snapshot(0, 100);
+        prior.books.front().asks.front().price.whole = 102;
+        // The arriving book has zero spread. The crossed sample must use the previous book.
+        Require(stream->OnTick(prior, 0) && stream->OnTick(Snapshot(90 * kSecond, 120), 90 * kSecond),
+                "RV ensemble sampling failed");
+    }
+    for (auto horizon : {1min, 2min}) {
+        const auto result = mix->Forecast(horizon);
+        Require(result.prediction && result.members.size() == 2, "missing ensemble forecasts");
+    }
+    Require(a.observations.size() == 1 && b.observations.size() == 1 && control.observations.size() == 1,
+            "wrong number of updates per model");
+    Require(a.observations[0].log_return == 0. && b.observations[0].log_return == 0. &&
+            !a.observations[0].spread && b.observations[0].spread == 2. && !control.observations[0].spread,
+            "wrong spread or return in typed observation");
+    Require(inputs.computations().log_return == 1 && inputs.computations().spread == 1 &&
+            standalone.computations().log_return == 1 && !standalone.computations().spread,
+            "duplicate or unrequested RV features");
 }
 
 void RvInputs(const std::filesystem::path& root) {
@@ -791,6 +842,9 @@ int main() {
         CompanionJournalPreservesOrders(root);
         CheckpointReplay(root, "iv");
         CheckpointReplay(root, "rv");
+        CheckpointReplay(root, "iv", true);
+        CheckpointReplay(root, "rv", true);
+        SharedRvFeatures(root);
         IvInputs(root);
         RvInputs(root);
         CalendarGaps(root);

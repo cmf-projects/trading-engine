@@ -66,6 +66,7 @@ target_compile_options(te_estimator_settings PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(te_estimator
   src/estimator/checkpoint.cc
+  src/estimator/ensemble.cc
   src/estimator/evaluator.cc
   src/estimator/journal.cc
   src/estimator/model.cc
@@ -216,6 +217,7 @@ function(te_bench target)
 endfunction()
 
 te_test(estimator_contract)
+te_test(estimator_ensemble te_estimator)
 target_include_directories(estimator_contract_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 te_test(estimator_iv_adapter te_estimator)
 te_test(estimator_rv_adapter te_estimator)

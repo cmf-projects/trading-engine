@@ -76,7 +76,7 @@ struct Origin {
 struct RvJournal::Impl {
     EstimatorSettings settings;
     std::filesystem::path directory;
-    std::ofstream instruments, observations, forecasts, scores;
+    std::ofstream instruments, observations, forecasts, scores, members;
     std::map<std::string, Future> futures;
     std::map<std::uint64_t, Origin> origins;
     journal_io::Bindings<estimator::RvView> bound;
@@ -94,7 +94,7 @@ struct RvJournal::Impl {
 
     Status Check() {
         if (!failure.empty()) return std::unexpected(failure);
-        if (!instruments || !observations || !forecasts || !scores)
+        if (!instruments || !observations || !forecasts || !scores || !members)
             return Fail("cannot write RV journal in " + directory.string());
         return {};
     }
@@ -129,12 +129,16 @@ struct RvJournal::Impl {
         for (const int horizon : settings.horizons_seconds) {
             if (now > std::numeric_limits<std::uint64_t>::max() - horizon * kNanosecondsPerSecond)
                 return Fail("RV forecast timestamp overflow");
-            for (std::size_t i = 0; i < settings.models.size(); ++i) {
+            for (std::size_t i = 0; i < journal_io::OutputCount(settings); ++i) {
                 const auto& model = external ? external->model : *future.models[i];
-                const auto evaluation = evaluator.Request(model, horizon, row, settings.models[i], valid, ret.has_value());
+                const std::span models(settings.models);
+                const auto evaluation = evaluator.Request(model, horizon, row,
+                    settings.ensemble ? models : models.subspan(i, 1), valid, ret.has_value());
                 const auto predicted = evaluation.Issued();
                 const auto id = ++forecast_id;
-                journal_io::WriteForecast(forecasts, id, row.future_id, settings.models[i].id,
+                if (settings.ensemble && !journal_io::WriteMembers(members, id, *settings.ensemble, evaluation))
+                    return Fail("invalid RV ensemble diagnostics");
+                journal_io::WriteForecast(forecasts, id, row.future_id, journal_io::OutputId(settings, i),
                                           horizon, observation_id, evaluation, times);
                 if (predicted) {
                     future.targets.Track(evaluation.target, id, *predicted);
@@ -201,11 +205,9 @@ struct RvJournal::Impl {
                << ",\n  \"max_quote_age_seconds\": " << settings.max_quote_age_seconds
                << ",\n  \"horizons_seconds\": ";
         JsonArray(output, settings.horizons_seconds);
-        output << ",\n  \"models\": [";
-        const char* separator = "";
-        for (const auto& model : settings.models) {
-            output << separator << "\n    {\"id\": " << Json(model.id) << ", \"kind\": " << Json(model.kind)
-                   << ", \"model_revision\": 1, \"min_observations\": " << model.min_observations
+        output << ",\n  ";
+        journal_io::WriteModels(output, settings, [&](const auto& model) {
+            output << ", \"min_observations\": " << model.min_observations
                    << ", \"gap_state\": " << Json(model.kind == "fast_slow" ? "hold" : "reset");
             if (model.kind == "ewma") output << ", \"half_life_seconds\": " << model.half_life_seconds;
             if (model.kind == "rolling") output << ", \"window_seconds\": " << model.window_seconds;
@@ -264,10 +266,8 @@ struct RvJournal::Impl {
             } else if (UsesRvQuasiLikelihood(model.kind) || model.kind == "har") {
                 output << ", \"parameter_source\": \"fixed_config\"";
             }
-            output << '}';
-            separator = ",";
-        }
-        output << "\n  ],\n  \"provenance\": " << Json(provenance) << "\n}\n";
+        });
+        output << ",\n  \"provenance\": " << Json(provenance) << "\n}\n";
         output.close();
         if (!output) return std::unexpected("cannot write RV manifest: " + (directory / "manifest.json").string());
         return {};
@@ -282,23 +282,28 @@ Status RvJournal::Begin(const std::string& directory, const EstimatorSettings& s
     if (out.begun) return out.Fail("RV journal already begun");
     if (settings.target != "rv") return out.Fail("RV journal requires estimator target rv");
     if (auto validated = ValidateEstimatorSettings(settings); !validated) return validated;
+    if (settings.ensemble && settings.ensemble->weights.size() != settings.models.size())
+        return out.Fail("RV journal requires only selected ensemble models");
     out.directory = directory;
     out.settings = settings;
     std::error_code error;
     std::filesystem::create_directories(out.directory, error);
     if (error) return out.Fail("cannot create RV journal in " + directory + ": " + error.message());
     try {
-        for (const auto name : {"manifest.json", "instruments.tsv", "observations.tsv", "forecasts.tsv", "scores.tsv"}) {
+        for (const auto name : {"manifest.json", "instruments.tsv", "observations.tsv", "forecasts.tsv", "scores.tsv", "members.tsv"}) {
             if (std::filesystem::exists(std::filesystem::symlink_status(out.directory / name)))
                 return out.Fail("RV journal already exists: " + (out.directory / name).string());
         }
         for (const auto& [name, stream] : {std::pair{"instruments.tsv", &out.instruments},
                                           {"observations.tsv", &out.observations},
-                                          {"forecasts.tsv", &out.forecasts}, {"scores.tsv", &out.scores}}) {
+                                          {"forecasts.tsv", &out.forecasts}, {"scores.tsv", &out.scores},
+                                          {"members.tsv", &out.members}}) {
+            if (stream == &out.members && !settings.ensemble) continue;
             stream->open(out.directory / name);
             stream->imbue(std::locale::classic());
             *stream << std::setprecision(17);
         }
+        if (settings.ensemble) out.members << journal_io::kMemberColumns;
         out.instruments << "future_id\texpiry\tlast_trade_ns\n";
         out.observations << "observation_id\tts_ns\tfuture_id\tmid\tquote_age_ms\tvalid_until_ns\tstatus\tlog_return\n";
         out.forecasts << "forecast_id\tfuture_id\testimator_id\tmodel_revision\torigin_ts_ns\ttarget_ts_ns"
@@ -316,7 +321,7 @@ Status RvJournal::Begin(const std::string& directory, const EstimatorSettings& s
 Status RvJournal::Bind(const std::string& id, const estimator::RvView& model,
                        estimator::ReadSourceTimes times) {
     auto& out = *impl_;
-    if (!out.begun || out.finished || out.settings.models.size() != 1 ||
+    if (!out.begun || out.finished || journal_io::OutputCount(out.settings) != 1 ||
         (out.bound.empty() && !out.futures.empty()) ||
         !out.bound.Bind(id, model, std::move(times)))
         return out.Fail("invalid RV journal binding: " + id);
@@ -410,6 +415,7 @@ Status RvJournal::OnSample(std::uint64_t now, std::span<const RvObservation> obs
         auto& future = it->second;
         if (inserted) {
             if (out.bound.empty()) {
+                if (out.settings.ensemble) return out.Fail("RV ensemble requires a bound estimator");
                 for (const auto& model : out.settings.models)
                     future.models.push_back(estimator::MakeRvEstimator(model, out.settings.sample_seconds, id,
                         [&out] { return out.clock; }));
@@ -441,6 +447,7 @@ Status RvJournal::Finish() {
     if (out.finished) return out.Check();
     for (auto& [id, future] : out.futures) future.targets.Close("unfinished_horizon", out.Writer());
     for (auto* stream : {&out.instruments, &out.observations, &out.forecasts, &out.scores}) stream->close();
+    if (out.settings.ensemble) out.members.close();
     out.finished = true;
     return out.Check();
 }

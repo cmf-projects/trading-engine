@@ -108,7 +108,7 @@ struct Pending {
 struct EstimatorJournal::Impl {
     EstimatorSettings settings;
     std::filesystem::path directory;
-    std::ofstream instruments, observations, forecasts, scores;
+    std::ofstream instruments, observations, forecasts, scores, members;
     std::map<std::string, InstrumentState> states;
     std::map<std::uint64_t, std::vector<Pending>> pending;
     std::map<std::uint64_t, Origin> origins;
@@ -126,7 +126,7 @@ struct EstimatorJournal::Impl {
     }
     Status Check() {
         if (!failure.empty()) return std::unexpected(failure);
-        if (!instruments || !observations || !forecasts || !scores)
+        if (!instruments || !observations || !forecasts || !scores || !members)
             return Fail("cannot write estimator journal in " + directory.string());
         return {};
     }
@@ -208,6 +208,7 @@ struct EstimatorJournal::Impl {
         if (inserted) {
             state.instrument = instrument;
             if (bound.empty()) {
+                if (settings.ensemble) return Fail("IV ensemble requires a bound estimator");
                 for (const auto& config : settings.models)
                     state.models.push_back(estimator::MakeIvEstimator(config, [this] { return clock; }));
             } else if (!bound.contains(instrument.option_id)) {
@@ -249,7 +250,7 @@ struct EstimatorJournal::Impl {
             const auto* external = bound.empty() ? nullptr : &bound.at(id);
             const auto times = external ? external->times() : estimator::SourceTimes{
                 clock, journal_io::Stamp(row.option_quote_ns), journal_io::Stamp(row.underlying_quote_ns)};
-            for (std::size_t i = 0; i < settings.models.size(); ++i) {
+            for (std::size_t i = 0; i < journal_io::OutputCount(settings); ++i) {
                 const auto& model = external ? external->model : *state.models[i];
                 for (const int horizon : settings.horizons_seconds) {
                     const auto delta = static_cast<std::uint64_t>(horizon) * kSecond;
@@ -258,7 +259,9 @@ struct EstimatorJournal::Impl {
                     const auto evaluation = evaluator.Request(model, horizon, row);
                     const auto prediction = evaluation.Issued();
                     const auto next_id = ++forecast_id;
-                    journal_io::WriteForecast(forecasts, next_id, id, settings.models[i].id,
+                    if (settings.ensemble && !journal_io::WriteMembers(members, next_id, *settings.ensemble, evaluation))
+                        return Fail("invalid IV ensemble diagnostics");
+                    journal_io::WriteForecast(forecasts, next_id, id, journal_io::OutputId(settings, i),
                                               horizon, origin.id, evaluation, times);
                     const auto baseline = row.status == "ok" ? row.iv_mid : std::nullopt;
                     if (prediction) {
@@ -282,22 +285,27 @@ Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSett
     if (out.begun) return out.Fail("estimator journal already begun");
     if (settings.target != "iv") return out.Fail("IV journal requires estimator target iv");
     if (auto status = ValidateEstimatorSettings(settings); !status) return status;
+    if (settings.ensemble && settings.ensemble->weights.size() != settings.models.size())
+        return out.Fail("IV journal requires only selected ensemble models");
     out.directory = directory;
     out.settings = settings;
     try {
         std::filesystem::create_directories(out.directory);
-        for (const auto* name : {"instruments.tsv", "observations.tsv", "forecasts.tsv", "scores.tsv", "manifest.json"}) {
-            if (std::filesystem::exists(out.directory / name))
+        for (const auto* name : {"instruments.tsv", "observations.tsv", "forecasts.tsv", "scores.tsv", "members.tsv", "manifest.json"}) {
+            if (std::filesystem::exists(std::filesystem::symlink_status(out.directory / name)))
                 return out.Fail("estimator journal already exists: " + (out.directory / name).string());
         }
         for (const auto& [name, stream] : {std::pair{"instruments.tsv", &out.instruments},
                                           {"observations.tsv", &out.observations},
-                                          {"forecasts.tsv", &out.forecasts}, {"scores.tsv", &out.scores}}) {
+                                          {"forecasts.tsv", &out.forecasts}, {"scores.tsv", &out.scores},
+                                          {"members.tsv", &out.members}}) {
+            if (stream == &out.members && !settings.ensemble) continue;
             stream->open(out.directory / name, std::ios::out);
             stream->imbue(std::locale::classic());
             *stream << std::setprecision(17);
         }
         if (auto status = out.Check(); !status) return status;
+        if (settings.ensemble) out.members << journal_io::kMemberColumns;
         out.instruments << "option_id\tsymbol\tunderlying_id\texpiry\tstrike\tright\texpiry_ns\n";
         out.observations << "observation_id\tts_ns\toption_id\tunderlying_id\toption_bid\toption_ask\tforward_mid\ttime_to_expiry"
                             "\tiv_bid\tiv_mid\tiv_ask\toption_quote_age_ms\tunderlying_quote_age_ms\tvalid_until_ns\tstatus\n";
@@ -306,6 +314,8 @@ Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSett
         out.scores << "forecast_id\ttarget_observation_id\tactual_iv\terror_iv\tabs_error_iv"
                       "\tbaseline_predicted_iv\tbaseline_abs_error_iv\tscore_status\treused_origin\tfact_ts_ns\tfact_available_ts_ns\n";
         std::ofstream manifest(out.directory / "manifest.json");
+        manifest.imbue(std::locale::classic());
+        manifest << std::setprecision(17);
         const bool has_mean_reversion = std::ranges::any_of(settings.models, [](const auto& model) {
             return model.kind == "mean_reversion";
         });
@@ -322,19 +332,15 @@ Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSett
             if (i) manifest << ", ";
             manifest << settings.horizons_seconds[i];
         }
-        manifest << "],\n  \"models\": [";
-        for (std::size_t i = 0; i < settings.models.size(); ++i) {
-            if (i) manifest << ',';
-            const auto& model = settings.models[i];
-            manifest << "\n    {\"id\": " << Json(model.id) << ", \"kind\": " << Json(model.kind)
-                     << ", \"model_revision\": 1, \"gap_state\": \"reset\", \"window_seconds\": " << model.window_seconds
+        manifest << "],\n  ";
+        journal_io::WriteModels(manifest, settings, [&](const auto& model) {
+            manifest << ", \"gap_state\": \"reset\", \"window_seconds\": " << model.window_seconds
                      << ", \"half_life_seconds\": " << model.half_life_seconds
                      << ", \"min_observations\": " << model.min_observations;
             if (model.kind == "mean_reversion")
                 manifest << ", \"reversion_half_life_seconds\": " << model.reversion_half_life_seconds;
-            manifest << '}';
-        }
-        manifest << "\n  ],\n  \"provenance\": " << Json(provenance) << "\n}\n";
+        });
+        manifest << ",\n  \"provenance\": " << Json(provenance) << "\n}\n";
         manifest.close();
         if (!manifest) return out.Fail("cannot write estimator manifest: " + (out.directory / "manifest.json").string());
         out.begun = true;
@@ -347,7 +353,7 @@ Status EstimatorJournal::Begin(const std::string& directory, const EstimatorSett
 Status EstimatorJournal::Bind(const std::string& id, const estimator::IvView& model,
                               estimator::ReadSourceTimes times) {
     auto& out = *impl_;
-    if (!out.begun || out.finished || out.settings.models.size() != 1 ||
+    if (!out.begun || out.finished || journal_io::OutputCount(out.settings) != 1 ||
         (out.bound.empty() && !out.states.empty()) ||
         !out.bound.Bind(id, model, std::move(times)))
         return out.Fail("invalid IV journal binding: " + id);
@@ -467,6 +473,7 @@ Status EstimatorJournal::Finish(std::uint64_t now_ns) {
     out.origins.clear();
     for (auto& [id, state] : out.states) out.WriteInstrument(state);
     for (auto* stream : {&out.instruments, &out.observations, &out.forecasts, &out.scores}) stream->close();
+    if (out.settings.ensemble) out.members.close();
     out.finished = true;
     return out.Check();
 }

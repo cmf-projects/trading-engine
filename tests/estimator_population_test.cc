@@ -3,6 +3,7 @@
 #include "book/chain.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <set>
 
@@ -28,7 +29,8 @@ std::vector<BusBookUpdate> Snapshot(int minute) {
 
 using Run = std::map<std::string, Journal>;
 
-Run Replay(const Path& root, const std::string& id, const std::vector<std::string>& variants, bool delayed = false) {
+Run Replay(const Path& root, const std::string& id, const std::vector<std::string>& variants, bool delayed = false,
+           int first_tick = 0, int end_tick = kTicks) {
     te::PopulationConfig population;
     population.multi = variants.size() > 1;
     population.workers = variants.size();
@@ -53,6 +55,21 @@ Run Replay(const Path& root, const std::string& id, const std::vector<std::strin
         cfg.estimator.horizons_seconds = {60, 120};
         cfg.estimator.max_quote_age_seconds = 10;
         cfg.estimator.models = {{.id = variant, .kind = variant == "rv" ? "rolling" : "ewma", .min_observations = 2}};
+        if (variant == "ewma" || variant == "har" || variant == "mix") {
+            cfg.estimator.models = {
+                {.id = "ewma", .kind = "ewma", .min_observations = 1},
+                {.id = "har", .kind = "har", .har_windows_seconds = {60, 120, 180},
+                 .har_coefficients = {{60, {1e-8, .2, .3, .5}}, {120, {2e-8, .4, .3, .3}}}}};
+            if (variant == "mix") {
+                cfg.estimator.ensemble = te::EnsembleSettings{"mix", {{"ewma", 2}, {"har", 3}}};
+                const auto checkpoint = (root / "mix.json").string();
+                if (end_tick < kTicks) cfg.estimator.checkpoint_out = checkpoint;
+                if (first_tick) {
+                    cfg.estimator.start = "resume";
+                    cfg.estimator.checkpoint_in = checkpoint;
+                }
+            } else cfg.estimator.model_id = variant;
+        }
         population.slots.push_back(cfg);
     }
     const auto config = root / (id + ".toml");
@@ -73,7 +90,7 @@ Run Replay(const Path& root, const std::string& id, const std::vector<std::strin
         }
         Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(MakeBusOpenOk(id, open.slots.size()))), "OpenAck");
         const auto start = (te::CalendarDays(20260611) * 1440 + 600) * kMinute;
-        for (int i = 0; i < kTicks; ++i) {
+        for (int i = first_tick; i < end_tick; ++i) {
             BusTick tick{};
             tick.pop_ts_ns = start + i * kMinute;
             for (const auto& slot : open.slots) {
@@ -89,16 +106,17 @@ Run Replay(const Path& root, const std::string& id, const std::vector<std::strin
     };
     const auto& first = population.slots.front();
     const auto result = te::test::RunFeedFixture(population, first.uds_path, id, serve);
-    Require(result.ok && result.ticks == kTicks && !result.orders && !result.trades, "research run " + id + result.error);
+    Require(result.ok && result.ticks == end_tick - first_tick && !result.orders && !result.trades, "research run " + id + result.error);
     Run run;
     for (const auto& cfg : population.slots)
-        run.emplace(cfg.estimator.models.at(0).id, Read(root / id / std::to_string(cfg.slot_id) / "estimator"));
+        run.emplace(cfg.estimator.ensemble ? cfg.estimator.ensemble->id : cfg.estimator.models.at(0).id,
+                    Read(root / id / std::to_string(cfg.slot_id) / "estimator"));
     return run;
 }
 
-void CheckCoverage(const Journal& journal, bool iv) {
-    Require(journal.instruments.size() == 2 && journal.observations.size() == 2 * kTicks &&
-            journal.forecasts.size() == 4 * kTicks && journal.scores.size() == journal.forecasts.size(),
+void CheckCoverage(const Journal& journal, bool iv, std::size_t ticks = kTicks) {
+    Require(journal.instruments.size() == 2 && journal.observations.size() == 2 * ticks &&
+            journal.forecasts.size() == 4 * ticks && journal.scores.size() == journal.forecasts.size(),
             "incomplete standalone journal");
     std::set<std::pair<std::string, std::string>> scored;
     bool warmup = false, stale = false, unfinished = false;
@@ -162,6 +180,68 @@ void Controls(const Journal& journal) {
     ExpectMismatch(journal, copy, "different values at score");
 }
 
+void CheckEnsemble(const Path& root) {
+    // HAR warms up again at minute nine. Allow its two-minute target to close.
+    constexpr int ticks = kTicks + 1;
+    const auto slots = Replay(root, "ensemble", {"ewma", "har", "mix"}, false, 0, ticks);
+    const auto& mix = slots.at("mix");
+    const auto single = Replay(root, "ensemble-alone", {"mix"}, false, 0, ticks).at("mix");
+    Compare(mix, single);
+    CheckCoverage(mix, false, ticks);
+    const auto ewma = IndexRows(slots.at("ewma"));
+    const auto har = IndexRows(slots.at("har"));
+    const auto combined = IndexRows(mix);
+    Require(ewma.size() == combined.size() && har.size() == combined.size(), "incomplete ensemble population");
+    std::size_t accepted = 0, warming = 0;
+    for (const auto& [key, row] : combined) {
+        if (!key.starts_with("forecast\t")) continue;
+        const auto& a = ewma.at(key).at("predicted_variance");
+        const auto& b = har.at(key).at("predicted_variance");
+        const auto& result = row.at("predicted_variance");
+        Require(row.at("estimator_id") == "mix", "member leaked into ensemble journal");
+        if (a.empty() || b.empty()) {
+            Require(result.empty(), "forecast issued with a missing member");
+            if (!a.empty() && b.empty()) ++warming;
+        } else {
+            const auto manual = (2 * std::stod(a) + 3 * std::stod(b)) / 5;
+            Require(std::abs(std::stod(result) - manual) < 1e-18, "weighted RV forecast mismatch");
+            ++accepted;
+        }
+    }
+    Require(accepted && warming, "missing common or partial availability");
+    const auto diagnostics = ReadRows(root / "ensemble/3/estimator/members.tsv");
+    Require(diagnostics.size() == mix.forecasts.size() * 2 &&
+            !std::filesystem::exists(root / "ensemble/1/estimator/members.tsv"), "member output not isolated");
+    // A missing aggregate may still have a ready EWMA. Check each member
+    // against its own slot, including requests during the second warmup.
+    Index members;
+    for (const auto& row : diagnostics)
+        Require(members.emplace(row.at("forecast_id") + "\t" + row.at("member_id"), row).second,
+                "duplicate member diagnostic");
+    for (const auto& row : mix.forecasts) {
+        const auto key = "forecast\t" + row.at("future_id") + '\t' + row.at("origin_ts_ns") + '\t' +
+                         row.at("horizon_seconds") + '\t' + row.at("target_ts_ns");
+        for (const auto* model : {&ewma.at(key), &har.at(key)}) {
+            const auto& member = members.at(row.at("forecast_id") + "\t" + model->at("estimator_id"));
+            for (const auto field : {"model_status", "model_prediction"})
+                Require(member.at(field) == model->at(field), "member diagnostic differs from standalone");
+        }
+    }
+    const auto prefix = Replay(root, "mix-prefix", {"mix"}, false, 0, 4);
+    const auto suffix = Replay(root, "mix-suffix", {"mix"}, false, 4, ticks);
+    auto resumed = ReadRows(root / "mix-prefix/1/estimator/members.tsv");
+    const auto tail = ReadRows(root / "mix-suffix/1/estimator/members.tsv");
+    resumed.insert(resumed.end(), tail.begin(), tail.end());
+    Require(resumed == diagnostics, "resumed member diagnostics differ from continuous run");
+    auto joined = IndexRows(prefix.at("mix"));
+    for (const auto& [key, row] : IndexRows(suffix.at("mix"))) {
+        if (joined.contains(key) && key.starts_with("score\t"))
+            Require(joined.at(key).at("score_status") == "unfinished_horizon", "duplicate ensemble score");
+        joined.insert_or_assign(key, row);
+    }
+    Require(joined == combined, "resumed EWMA + HAR differs from continuous run");
+}
+
 void CheckPopulation(const Path& root) {
     const auto iv = Replay(root, "single-iv", {"iv"}).at("iv");
     const auto rv = Replay(root, "single-rv", {"rv"}).at("rv");
@@ -191,6 +271,7 @@ int main(int argc, char** argv) {
         const Path root = argc == 2 ? Path(argv[1]) : Path("/tmp") / ("te-est-pop-" + std::to_string(getpid()));
         Require(std::filesystem::create_directory(root), "output directory already exists");
         CheckPopulation(root);
+        CheckEnsemble(root);
         std::filesystem::remove(root / "venue.sock");
         if (argc == 1) std::filesystem::remove_all(root);
         std::cout << "ok\n";

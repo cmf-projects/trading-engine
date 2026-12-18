@@ -6,6 +6,7 @@
 #include "estimator/rv_journal.hpp"
 
 #include <cmath>
+#include <utility>
 
 namespace te::estimator {
 namespace {
@@ -27,24 +28,32 @@ std::string_view Name(ForecastError error) {
 }
 
 template<class Prediction>
-Evaluation Check(std::uint64_t request, std::uint64_t target, const ForecastResult<Prediction>& result,
+std::pair<std::string_view, std::optional<double>> Scalar(const ForecastResult<Prediction>& result) {
+    if (!result.prediction) return {Name(result.prediction.error()), {}};
+    double value;
+    if constexpr (std::same_as<Prediction, IvPrediction>) value = result.prediction->iv;
+    else value = result.prediction->variance;
+    return {std::isfinite(value) && value >= 0 ? "ok" : "numerical_error", value};
+}
+
+template<class Prediction>
+Evaluation Check(std::uint64_t request, std::uint64_t target, ForecastResult<Prediction> result,
                  std::string_view restriction) {
-    std::optional<double> value;
-    std::string_view model_status = "ok";
-    if (result.prediction) {
-        if constexpr (std::same_as<Prediction, IvPrediction>) value = result.prediction->iv;
-        else value = result.prediction->variance;
-        if (!std::isfinite(*value) || *value < 0) model_status = "numerical_error";
-    } else {
-        model_status = Name(result.prediction.error());
-    }
+    const auto [model_status, value] = Scalar(result);
     // A held or out-of-sync state cannot be scored against another interval.
     if (restriction.empty() && value && (result.now.ns != request || result.last_observation != Timestamp{request} ||
         result.origin != Timestamp{request} || result.target != Timestamp{target}))
         restriction = "interval_mismatch";
-    return {request, target, result.last_observation, result.origin, result.target, value, model_status,
-            !restriction.empty() ? restriction : model_status == "ok" ? "accepted" : "model_refusal",
-            restriction.empty() ? model_status : restriction, {}};
+    Evaluation evaluation{request, target, result.last_observation, result.origin, result.target, value, model_status,
+                          !restriction.empty() ? restriction : model_status == "ok" ? "accepted" : "model_refusal",
+                          restriction.empty() ? model_status : restriction, {}};
+    evaluation.members.reserve(result.members.size());
+    for (auto& [id, member] : result.members) {
+        const auto [status, prediction] = Scalar(member);
+        evaluation.members.push_back({std::move(id), member.now, member.last_observation, member.origin,
+                                      member.target, status, prediction});
+    }
+    return evaluation;
 }
 
 }  // namespace
@@ -93,20 +102,31 @@ Evaluation Evaluator::Request(const IvView& model, int seconds, const EstimatorO
 
 Evaluation Evaluator::Request(const RvView& model, int seconds, const te::RvObservation& row,
                               const EstimatorModelSettings& settings, bool valid, bool has_return) const {
+    return Request(model, seconds, row, std::span(&settings, 1), valid, has_return);
+}
+
+Evaluation Evaluator::Request(const RvView& model, int seconds, const te::RvObservation& row,
+                              std::span<const EstimatorModelSettings> models, bool valid, bool has_return) const {
     const auto now = request_.value();
     const auto target = now + seconds * kNanosecondsPerSecond;
     // Keep legacy coverage statuses, including the first price after a gap.
     std::string_view restriction;
-    if (settings.training && settings.training->future_id != row.future_id) restriction = "outside_training_scope";
-    else if (settings.training && now < settings.training->until_ns) restriction = "pre_training_cutoff";
-    else if (target >= row.last_trade_ns) restriction = "expired_before_target";
+    if (target >= row.last_trade_ns) restriction = "expired_before_target";
     else if (target >= row.valid_until_ns) restriction = "session_closed_before_target";
     else if (!valid) restriction = "invalid_observation";
     else if (!has_return) restriction = "warmup";
+    for (const auto& settings : models) {
+        if (!settings.training) continue;
+        if (settings.training->future_id != row.future_id) {
+            restriction = "outside_training_scope";
+            break;
+        }
+        if (now < settings.training->until_ns) restriction = "pre_training_cutoff";
+    }
     const auto start = std::chrono::steady_clock::now();
-    const auto result = model.Forecast(std::chrono::seconds{seconds});
+    auto result = model.Forecast(std::chrono::seconds{seconds});
     const auto elapsed = std::chrono::steady_clock::now() - start;
-    auto evaluation = Check(now, target, result, restriction);
+    auto evaluation = Check(now, target, std::move(result), restriction);
     evaluation.compute_time = std::chrono::duration_cast<Duration>(elapsed);
     return evaluation;
 }
