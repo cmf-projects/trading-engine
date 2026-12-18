@@ -1,6 +1,7 @@
 """Compare futures RV estimators on common scored intervals of the replay."""
 
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 import csv
 from dataclasses import dataclass
@@ -10,7 +11,10 @@ from pathlib import Path
 from statistics import fmean
 import sys
 
-from estimator_report import NS, horizon_seconds, indexed, integer, nonnegative, read_rows
+from estimator_report import (
+    COMPARISON_COLUMNS, NS, ComparisonPoint, add_comparison_arguments, compare_slots, horizon_seconds, indexed,
+    integer, nonnegative, number, read_rows,
+)
 
 
 REQUIRED = {
@@ -19,6 +23,14 @@ REQUIRED = {
                   "horizon_seconds", "predicted_variance", "status", "forecast_compute_ns"},
     "scores": {"forecast_id", "actual_variance", "score_status"},
 }
+COMPARISON_REQUIRED = {
+    "instruments": REQUIRED["instruments"],
+    "observations": {"observation_id", "future_id", "ts_ns", "valid_until_ns", "status", "log_return",
+                     "quote_age_ms"},
+    "forecasts": (REQUIRED["forecasts"] - {"forecast_compute_ns"}) | COMPARISON_COLUMNS | {"origin_observation_id"},
+    "scores": REQUIRED["scores"] | {"target_observation_id", "fact_ts_ns", "fact_available_ts_ns"},
+}
+ISSUED_SCORES = {"scored", "gap_in_target", "unfinished_horizon"}
 FIELDS = [
     "future_id", "estimator_id", "horizon_seconds", "n_forecasts", "n_issued", "n_scored", "valid_fraction",
     "n_common", "mae_variance", "rmse_variance", "bias_variance", "n_common_qlike", "qlike",
@@ -40,6 +52,14 @@ class Forecast:
         return loss if math.isfinite(loss) else None
 
 
+def forecast_scores(directory, required):
+    forecasts = indexed(read_rows(directory, "forecasts", required), "forecast_id", "forecasts")
+    scores = indexed(read_rows(directory, "scores", required), "forecast_id", "scores")
+    if scores.keys() != forecasts.keys():
+        raise ValueError("scores and forecasts must have the same forecast IDs")
+    return forecasts, scores
+
+
 def load_groups(directory, future_id=None, horizon=None, estimators=None, from_ns=None, until_ns=None):
     with (directory / "manifest.json").open(encoding="utf-8") as stream:
         manifest = json.load(stream)
@@ -49,10 +69,7 @@ def load_groups(directory, future_id=None, horizon=None, estimators=None, from_n
     instruments = indexed(read_rows(directory, "instruments", REQUIRED), "future_id", "instruments")
     if future_id is not None and future_id not in instruments:
         raise ValueError(f"unknown future_id: {future_id}")
-    forecasts = indexed(read_rows(directory, "forecasts", REQUIRED), "forecast_id", "forecasts")
-    scores = indexed(read_rows(directory, "scores", REQUIRED), "forecast_id", "scores")
-    if scores.keys() != forecasts.keys():
-        raise ValueError("scores and forecasts must have the same forecast IDs")
+    forecasts, scores = forecast_scores(directory, REQUIRED)
     available = [model["id"] for model in manifest["models"]]
     models = list(dict.fromkeys(estimators or available))
     if unknown := set(models) - set(available):
@@ -122,10 +139,130 @@ def metrics(models, groups):
             }
 
 
+def rv_resume_bound(observations, forecasts):
+    # Only origins of pending, issued forecasts are replayed. Every target
+    # and every rejected request is strictly after the checkpoint.
+    bound = min((integer(row["target_ts_ns"], "target_ts_ns") for row in forecasts.values()), default=0)
+    issued = set()
+    for row in forecasts.values():
+        if row["status"] == "ok":
+            issued.add(row["origin_observation_id"])
+        else:
+            bound = min(bound, integer(row["origin_ts_ns"], "origin_ts_ns"))
+    for oid, row in observations.items():
+        if oid not in issued:
+            bound = min(bound, row["ts_ns"])
+    return bound
+
+
+def rv_observations(directory, contracts, max_age_ms, sample_ns, resumed, forecasts):
+    observations = indexed(read_rows(directory, "observations", COMPARISON_REQUIRED), "observation_id", "observations")
+    for row in observations.values():
+        row["ts_ns"] = integer(row["ts_ns"], "observation ts_ns")
+    bound = rv_resume_bound(observations, forecasts) if resumed else 0
+    latest, gaps = {}, defaultdict(list)
+    for row in sorted(observations.values(), key=lambda obs: obs["ts_ns"]):
+        future = row["future_id"]
+        if future not in contracts:
+            raise ValueError(f"unknown future in observations: {future}")
+        stamp = row["ts_ns"]
+        prior = latest.get(future)
+        step = stamp - prior["ts_ns"] if prior else sample_ns
+        if not step:
+            raise ValueError(f"duplicate observation for {future} at {stamp}")
+        row["valid_until_ns"] = integer(row["valid_until_ns"], "valid_until_ns")
+        age = nonnegative(row["quote_age_ms"])
+        row["valid_return"] = (row["status"] == "ok" and stamp < row["valid_until_ns"]
+                               and number(row["log_return"]) is not None
+                               and age is not None and age <= max_age_ms)
+        # A checkpoint can omit whole grid steps, but every break that
+        # closes pending forecasts is written before RvTargets::Advance.
+        if not row["valid_return"]:
+            gaps[future].append(stamp)
+        if step % sample_ns:
+            row["last_missing_ns"] = stamp
+        elif step > sample_ns and stamp - sample_ns >= bound:
+            row["last_missing_ns"] = stamp - sample_ns
+        else:
+            row["last_missing_ns"] = prior["last_missing_ns"] if prior else None
+        latest[future] = row
+    # OnSample advances pending targets even for a missing future.
+    feed_end = max((row["ts_ns"] for row in latest.values()), default=0)
+    return observations, feed_end, gaps
+
+
+def rv_points(directory, manifest, *, resumed=False):
+    """Resolve local journal references before comparing physical RV intervals."""
+    sample = integer(manifest["sample_seconds"], "sample_seconds", 1)
+    instruments = indexed(read_rows(directory, "instruments", COMPARISON_REQUIRED), "future_id", "instruments")
+    contracts = {future: (future, integer(row["expiry"], "expiry", 1),
+                          integer(row["last_trade_ns"], "last_trade_ns", 1))
+                 for future, row in instruments.items()}
+    forecasts, scores = forecast_scores(directory, COMPARISON_REQUIRED)
+    observations, feed_end, gaps = rv_observations(
+        directory, contracts, manifest["max_quote_age_seconds"] * 1000, sample * NS, resumed, forecasts)
+    for fid, row in forecasts.items():
+        future = row["future_id"]
+        origin = integer(row["origin_ts_ns"], "origin_ts_ns")
+        target = integer(row["target_ts_ns"], "target_ts_ns")
+        horizon = integer(row["horizon_seconds"], "horizon_seconds", 1)
+        if horizon % sample:
+            raise ValueError(f"forecast {fid}: horizon off the RV sample grid")
+        start = observations.get(row["origin_observation_id"])
+        if not start or start["future_id"] != future or start["ts_ns"] != origin:
+            raise ValueError(f"forecast {fid}: invalid RV origin observation")
+        contract = contracts[future]
+        close = min(start["valid_until_ns"], contract[2])
+        if origin >= close:
+            raise ValueError(f"forecast {fid}: RV origin outside futures session")
+        predicted = nonnegative(row["predicted_variance"])
+        score = scores[fid]
+        status = score["score_status"]
+        if row["status"] == "ok":
+            if predicted is None or status not in ISSUED_SCORES:
+                raise ValueError(f"forecast {fid}: inconsistent issued RV forecast or score status")
+            if not start["valid_return"] or target >= close:
+                raise ValueError(f"forecast {fid}: invalid RV return or target outside futures session")
+        else:
+            expected = "model_not_ready" if row["status"] == "warmup" else row["status"]
+            if row["predicted_variance"] or status != expected or status in ISSUED_SCORES:
+                raise ValueError(f"forecast {fid}: inconsistent rejected RV forecast or score status")
+
+        stamps = gaps[future]
+        i = bisect_right(stamps, origin)
+        has_gap = i < len(stamps) and stamps[i] <= target
+        actual = fact = None
+        if status == "scored":
+            actual = nonnegative(score["actual_variance"])
+            if actual is None:
+                raise ValueError(f"forecast {fid}: invalid actual_variance")
+            end = observations.get(score["target_observation_id"])
+            if (not end or end["future_id"] != future or end["ts_ns"] != target or not end["valid_return"]
+                    or end["valid_until_ns"] != start["valid_until_ns"]):
+                raise ValueError(f"forecast {fid}: invalid RV target observation")
+            missing = end["last_missing_ns"]
+            if has_gap or (missing is not None and missing > origin):
+                raise ValueError(f"forecast {fid}: gap in scored RV interval at {stamps[i] if has_gap else missing}")
+            stamp = integer(score["fact_ts_ns"], "fact_ts_ns")
+            available = integer(score["fact_available_ts_ns"], "fact_available_ts_ns")
+            if stamp != target or available != target:
+                raise ValueError(f"forecast {fid}: RV fact times must match target")
+            fact = (stamp, available, start["valid_until_ns"])
+        elif any(score[field] for field in ("actual_variance", "target_observation_id", "fact_ts_ns",
+                                             "fact_available_ts_ns")):
+            raise ValueError(f"forecast {fid}: unexpected RV fact for {status}")
+        elif status == "unfinished_horizon" and (has_gap or feed_end >= target):
+            raise ValueError(f"forecast {fid}: unfinished_horizon after RV interval closed")
+        elif status == "gap_in_target" and not has_gap:
+            raise ValueError(f"forecast {fid}: gap_in_target without a recorded RV gap")
+        yield ComparisonPoint(contract, origin, horizon, target, row, score, predicted, actual, fact)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", required=True, type=Path)
-    parser.add_argument("--output", type=Path, help="TSV path, default: metrics_by_future.tsv in the journal")
+    add_comparison_arguments(parser)
+    parser.add_argument("--output", type=Path,
+                        help="TSV path (default: metrics_by_future.tsv in the journal or rv_comparison.tsv for --compare)")
     parser.add_argument("--future-id")
     parser.add_argument("--horizon", type=horizon_seconds)
     parser.add_argument("--estimators", nargs="+")
@@ -136,6 +273,10 @@ def main():
     args = parser.parse_args()
     if args.from_ns is not None and args.until_ns is not None and args.from_ns >= args.until_ns:
         parser.error("--from-ns must be earlier than --until-ns")
+    if args.compare is not None:
+        return compare_slots(args, "rv", rv_points)
+    if args.age_bounds is not None:
+        parser.error("--age-bounds requires --compare")
     output = args.output or args.run / "metrics_by_future.tsv"
     try:
         models, groups = load_groups(args.run, args.future_id, args.horizon, args.estimators, args.from_ns, args.until_ns)
