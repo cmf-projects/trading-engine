@@ -64,7 +64,7 @@ public:
     // has no such signal. Missing quotes alone never imply a halt.
     [[nodiscard]] std::expected<void, std::string> OnTick(const SlotBooks&, std::uint64_t now_ns,
                                                           bool confirmed_halt = false);
-    struct Computations { std::size_t iv_mid = 0, log_return = 0; };
+    struct Computations { std::size_t iv_mid = 0, log_return = 0, spread = 0; };
     [[nodiscard]] Computations computations() const { return computations_; }
 
 private:
@@ -74,6 +74,8 @@ private:
         int expiry;
         double tick;
         std::uint64_t last_trade_ns;
+        // Prices from the visible snapshot, including for crossed grid points.
+        double bid = 0, ask = 0;
     };
     template<class Model>
     struct Group {

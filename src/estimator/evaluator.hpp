@@ -4,6 +4,8 @@
 
 #include <functional>
 #include <map>
+#include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -25,6 +27,14 @@ struct SourceTimes {
 };
 using ReadSourceTimes = std::function<SourceTimes()>;
 
+struct MemberEvaluation {
+    std::string id;
+    Timestamp now;
+    std::optional<Timestamp> last, origin, target;
+    std::string_view status;
+    std::optional<double> value;
+};
+
 // The requested interval is retained for coverage even on rejected requests.
 // The model's actual timestamps and value are never replaced by that interval.
 struct Evaluation {
@@ -33,6 +43,7 @@ struct Evaluation {
     std::optional<double> value;
     std::string_view model_status, consumer_status, status;
     std::optional<Duration> compute_time;
+    std::vector<MemberEvaluation> members{};
 
     [[nodiscard]] std::optional<double> Issued() const {
         return status == "ok" ? value : std::nullopt;
@@ -58,6 +69,8 @@ public:
     [[nodiscard]] Evaluation Request(const IvView&, int horizon_seconds, const EstimatorObservation&) const;
     [[nodiscard]] Evaluation Request(const RvView&, int horizon_seconds, const te::RvObservation&,
                                      const EstimatorModelSettings&, bool valid, bool has_return) const;
+    [[nodiscard]] Evaluation Request(const RvView&, int horizon_seconds, const te::RvObservation&,
+                                     std::span<const EstimatorModelSettings>, bool valid, bool has_return) const;
 
     // The caller supplies the last snapshot at or before target. 'available'
     // is the tick (or Finish) at which we can rule out a better match.

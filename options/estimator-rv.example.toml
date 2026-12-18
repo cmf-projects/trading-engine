@@ -20,13 +20,18 @@ closed_dates = [20260403, 20260406] # Closures configured for the June XEUR hist
 
 [estimator]
 target = "rv"
-# listen selects one model per slot. fit_rv trains all eligible catalog entries.
+# listen selects one model or ensemble per slot. fit_rv trains all eligible catalog entries.
 # For a comparison across slots see estimator-multi.example.toml.
 model_id = "rolling_60m"
 sample_seconds = 60
 forecast_seconds = 60
 max_quote_age_seconds = 120
 horizons_seconds = [300, 900, 1800]
+
+# For an ensemble, comment out model_id above and uncomment the next three lines.
+# [estimator.ensemble]
+# id = "ewma_har"
+# weights = { ewma_30m = 0.4, har_intraday = 0.6 }
 
 [[estimator.models]]
 id = "rolling_60m"

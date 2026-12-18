@@ -125,6 +125,21 @@ std::expected<void, std::string> ValidateEstimatorSettings(const EstimatorSettin
             }
         }
     }
+    if (settings.ensemble) {
+        const auto& ensemble = *settings.ensemble;
+        if (settings.model_id)
+            return std::unexpected("estimator.ensemble and estimator.model_id are mutually exclusive");
+        if (!Identifier(ensemble.id) || names.contains(ensemble.id))
+            return std::unexpected("estimator.ensemble.id must be a nonempty ASCII identifier distinct from all model IDs");
+        if (ensemble.weights.size() < 2)
+            return std::unexpected("estimator.ensemble.weights requires at least two models");
+        for (const auto& [id, weight] : ensemble.weights) {
+            if (!names.contains(id))
+                return std::unexpected("unknown model in estimator.ensemble.weights: " + id);
+            if (!std::isfinite(weight) || weight <= 0)
+                return std::unexpected("estimator.ensemble.weights." + id + " must be finite and positive");
+        }
+    }
     if (settings.model_id && !names.contains(*settings.model_id))
         return std::unexpected("unknown estimator.model_id: " + *settings.model_id);
     return {};

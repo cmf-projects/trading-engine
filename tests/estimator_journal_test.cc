@@ -1,8 +1,11 @@
 #include "estimator/checkpoint.hpp"
+#include "estimator/ensemble.hpp"
 #include "estimator/journal.hpp"
 #include "estimator/model.hpp"
 #include "estimator/rv_journal.hpp"
 #include "estimator/rv_model.hpp"
+
+#include <json-c/json.h>
 
 #include <array>
 #include <chrono>
@@ -12,6 +15,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -762,14 +766,105 @@ void BoundRvPreparedReturns() {
     CHECK(ById(forecasts, "4").at("future_quote_age_ns") == std::to_string(60*S));
 }
 
-void ResumeIvJournal() {
+void PartialEnsembleWarmup() {
+    using namespace te::estimator;
+    Directory directory("ensemble-warmup");
+    auto settings = Settings();
+    settings.models.push_back({.id = "smooth", .kind = "ewma", .min_observations = 2});
+    settings.ensemble = te::EnsembleSettings{"blend", {{"persistence", 1}, {"smooth", 3}}};
+    Timestamp now{60*S};
+    auto model = MakeIvEnsemble(settings, [&] { return now; });
+    te::EstimatorJournal journal;
+    CHECK(journal.Begin(directory.path.string(), settings));
+    CHECK(journal.Bind("option", *model, [&] { return SourceTimes{now, now, now}; }));
+    CHECK(model->Observe({now, .2, now, now}));
+    Sample(journal, now.ns, Observation(now.ns, .2));
+    CHECK(journal.Finish(now.ns));
+    const auto forecasts = Read(directory, "forecasts.tsv");
+    CHECK(forecasts.size() == 1 && forecasts[0].at("predicted_iv").empty());
+    CHECK(ById(Read(directory, "scores.tsv"), "1").at("score_status") == "model_not_ready");
+    const auto rows = Read(directory, "members.tsv");
+    CHECK(rows.size() == 2);
+    CHECK(rows.at(0).at("model_status") == "ok" && Near(rows.at(0).at("model_prediction"), .2));
+    CHECK(rows.at(1).at("model_status") == "warmup" && rows.at(1).at("model_prediction").empty());
+}
+
+void CheckMemberJournal(const te::EstimatorSettings& settings, const Directory& full,
+                        const Directory& prefix, const Directory& suffix) {
+    if (!settings.ensemble) {
+        CHECK(!std::filesystem::exists(full.path / "members.tsv"));
+        return;
+    }
+    const auto& ensemble = *settings.ensemble;
+    std::unique_ptr<json_object, decltype(&json_object_put)> manifest(
+        json_object_from_file((full.path / "manifest.json").c_str()), json_object_put);
+    auto* models = json_object_object_get(manifest.get(), "models");
+    if (!json_object_is_type(models, json_type_array)) throw std::runtime_error("missing manifest models");
+    CHECK(json_object_array_length(models) == 1);
+    auto* model = json_object_array_get_idx(models, 0);
+    const auto field = [](json_object* value, const char* key) {
+        const auto* text = json_object_get_string(json_object_object_get(value, key));
+        return std::string(text ? text : "");
+    };
+    CHECK(field(model, "id") == ensemble.id && field(model, "kind") == "ensemble");
+    CHECK(field(model, "availability") == "require_all" && field(model, "aggregation") == "weighted_mean");
+    auto* members = json_object_object_get(model, "members");
+    if (!json_object_is_type(members, json_type_array)) throw std::runtime_error("missing manifest members");
+    CHECK(json_object_array_length(members) == settings.models.size());
+    for (std::size_t i = 0; i < settings.models.size(); ++i) {
+        auto* member = json_object_array_get_idx(members, i);
+        const auto& expected = settings.models[i];
+        CHECK(field(member, "id") == expected.id && field(member, "kind") == expected.kind);
+        CHECK(Near(field(member, "weight"), ensemble.weights.at(expected.id)));
+    }
+    // On resume only the parent forecast is replayed. Each request's
+    // original diagnostics must appear in exactly one of the two segments.
+    auto rows = Read(prefix, "members.tsv");
+    const auto tail = Read(suffix, "members.tsv");
+    rows.insert(rows.end(), tail.begin(), tail.end());
+    CHECK(rows == Read(full, "members.tsv"));
+    const auto forecasts = Read(full, "forecasts.tsv");
+    CHECK(rows.size() == forecasts.size() * settings.models.size());
+    std::size_t index = 0;
+    for (const auto& forecast : forecasts) {
+        CHECK(forecast.at("estimator_id") == ensemble.id);
+        double weighted = 0, total = 0;
+        for (const auto& expected : settings.models) {
+            const auto& row = rows.at(index++);
+            CHECK(row.at("forecast_id") == forecast.at("forecast_id"));
+            CHECK(row.at("member_id") == expected.id);
+            CHECK(row.at("request_ts_ns") == forecast.at("request_ts_ns"));
+            CHECK(row.at("model_now_ts_ns") == forecast.at("request_ts_ns"));
+            const double weight = ensemble.weights.at(expected.id);
+            CHECK(Near(row.at("weight"), weight));
+            if (forecast.at("status") != "ok") {
+                CHECK(row.at("model_status") != "ok" && row.at("model_prediction").empty());
+                continue;
+            }
+            CHECK(row.at("model_status") == "ok");
+            CHECK(row.at("model_origin_ts_ns") == forecast.at("origin_ts_ns"));
+            CHECK(row.at("last_observation_ts_ns") == forecast.at("origin_ts_ns"));
+            CHECK(row.at("model_target_ts_ns") == forecast.at("target_ts_ns"));
+            weighted += weight * std::stod(row.at("model_prediction"));
+            total += weight;
+        }
+        if (total) CHECK(Near(forecast.at("model_prediction"), weighted / total));
+    }
+}
+
+void ResumeIvJournal(bool ensemble) {
     using namespace te::estimator;
     Directory full("iv-full"), prefix("iv-prefix"), suffix("iv-resume");
     auto settings = Settings();
     settings.forecast_seconds = 120;
     settings.horizons_seconds = {90, 180, 240};
     Timestamp now{};
-    auto model = MakeIvEstimator(settings.models.front(), [&] { return now; });
+    if (ensemble) {
+        settings.models.push_back({.id = "smooth", .kind = "ewma", .half_life_seconds = 60, .min_observations = 1});
+        settings.ensemble = te::EnsembleSettings{"blend", {{"persistence", 1}, {"smooth", 3}}};
+    }
+    const auto clock = [&] { return now; };
+    auto model = ensemble ? MakeIvEnsemble(settings, clock) : MakeIvEstimator(settings.models.front(), clock);
     SourceTimes times;
     te::EstimatorJournal reference, first, resumed;
     const auto begin = [&](te::EstimatorJournal& journal, const Directory& directory) {
@@ -799,6 +894,7 @@ void ResumeIvJournal() {
     for (int time : {220, 240, 300, 360}) sample(resumed, time);
     CHECK(reference.Finish(now.ns));
     CHECK(resumed.Finish(now.ns));
+    CheckMemberJournal(settings, full, prefix, suffix);
 
     // Targets 90 and 180 are closed. Carry forecasts 3..6, including the
     // target at 210 which uses the non-origin observation at 180.
@@ -819,7 +915,7 @@ void ResumeIvJournal() {
     CHECK(ById(scores, "4").at("fact_available_ts_ns") == std::to_string(220*S));
 }
 
-void ResumeRvJournal() {
+void ResumeRvJournal(bool ensemble) {
     using namespace te::estimator;
     Directory full("rv-full"), prefix("rv-prefix"), suffix("rv-resume");
     auto settings = Settings();
@@ -828,7 +924,13 @@ void ResumeRvJournal() {
     settings.horizons_seconds = {120, 180, 240};
     settings.models = {{.id = "rolling", .kind = "rolling", .window_seconds = 60, .min_observations = 1}};
     Timestamp now{};
-    auto model = MakeRvEstimator(settings.models.front(), 60, "future", [&] { return now; });
+    if (ensemble) {
+        settings.models.push_back({.id = "smooth", .kind = "ewma", .half_life_seconds = 60, .min_observations = 1});
+        settings.ensemble = te::EnsembleSettings{"blend", {{"rolling", 1}, {"smooth", 3}}};
+    }
+    const auto clock = [&] { return now; };
+    auto model = ensemble ? MakeRvEnsemble(settings, "future", clock)
+                          : MakeRvEstimator(settings.models.front(), 60, "future", clock);
     SourceTimes times;
     te::RvJournal reference, first, resumed;
     const auto begin = [&](te::RvJournal& journal, const Directory& directory) {
@@ -862,6 +964,7 @@ void ResumeRvJournal() {
     for (int time : {300, 360, 420}) sample(resumed, time);
     CHECK(reference.Finish());
     CHECK(resumed.Finish());
+    CheckMemberJournal(settings, full, prefix, suffix);
 
     auto actual = Read(suffix, "forecasts.tsv"), expected = Read(full, "forecasts.tsv");
     const auto before = Read(prefix, "forecasts.tsv");
@@ -947,8 +1050,11 @@ int main() {
     IdentityAndCadence();
     BoundIvAndConsumerRefusal();
     BoundRvPreparedReturns();
-    ResumeIvJournal();
-    ResumeRvJournal();
+    PartialEnsembleWarmup();
+    for (bool ensemble : {false, true}) {
+        ResumeIvJournal(ensemble);
+        ResumeRvJournal(ensemble);
+    }
     BadInputsAndIo();
     if (failures) std::cerr << failures << " failures\n";
     return failures ? 1 : 0;

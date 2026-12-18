@@ -51,6 +51,11 @@ struct EstimatorModelSettings {
     }
 };
 
+struct EnsembleSettings {
+    std::string id;
+    std::map<std::string, double> weights;
+};
+
 struct EstimatorSettings {
     bool enabled = false;
     int sample_seconds = 60;
@@ -63,11 +68,12 @@ struct EstimatorSettings {
         {.id = "rolling_60m", .kind = "rolling"},
     };
     std::string target = "iv";
-    // The catalog stays intact for fit_rv. A selected slot holds only this model.
+    // fit_rv retains the catalog. Executable slots keep only the selected models.
     std::optional<std::string> model_id{};
     std::string start = "cold";
     std::string learning = "frozen";
     std::string checkpoint_in{}, checkpoint_out{};
+    std::optional<EnsembleSettings> ensemble{};
 };
 
 [[nodiscard]] constexpr bool UsesRvQuasiLikelihood(std::string_view kind) {

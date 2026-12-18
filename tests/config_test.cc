@@ -677,6 +677,10 @@ void TestPopulationValidation() {
            {"estimator.model_id", "variants", "slot_id"});
     reject(research + catalog + variant, {"estimator.model_id", "slot_id=4"});
     reject(research + catalog + variant + "estimator.model_id='absent'", {"model_id", "absent", "slot_id=4"});
+    reject(research + "[estimator]\nmodel_id='a'\n" + catalog + variant +
+           "estimator.ensemble={id='mix',weights={a=1,b=2}}", {"ensemble", "model_id", "slot_id=4"});
+    reject(research + catalog + variant + "estimator.ensemble={id='mix',weights={a=1,c=2}}",
+           {"ensemble.weights", "slot_id=4"});
     reject(research + catalog + variant + "estimator.model_id='b'\nestimator.sample_seconds=7",
            {"forecast_seconds", "slot_id=4"});
     reject(research + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='h'\nkind='har'\n"
@@ -980,6 +984,16 @@ estimator.model_id='fast'
         CHECK(catalog.estimator.models.size() > 1 && slot.estimator.models.size() == 1);
         CHECK(slot.estimator.models.front().id == catalog.estimator.model_id);
     }
+    std::ifstream input(options / "estimator-rv.example.toml");
+    std::ostringstream enabled;
+    for (std::string line; std::getline(input, line);) {
+        if (line.starts_with("model_id = ")) continue;
+        if (line.starts_with("# [estimator.ensemble]") || line.starts_with("# id = ") ||
+            line.starts_with("# weights = ")) line.erase(0, 2);
+        enabled << line << '\n';
+    }
+    const auto mix = PopulationFrom(enabled.str()).slots.front().estimator;
+    CHECK(mix.ensemble && mix.ensemble->id == "ewma_har" && mix.models.size() == 2);
     const auto example = te::LoadPopulationConfig((options / "estimator-multi.example.toml").string());
     CHECK(example.multi && example.slots.size() == 2);
     for (const auto& slot : example.slots) {
@@ -988,6 +1002,73 @@ estimator.model_id='fast'
         CHECK(loaded.estimator.model_id == slot.estimator.model_id);
         CHECK(loaded.estimator.models.front().GapPolicyName() == (slot.slot_id == 1 ? "reset" : "hold"));
     }
+}
+
+void TestEnsembleSelection() {
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='p'\n";
+    const auto research = single + "[run]\ntask='estimator'\n";
+    const std::string defaults = "[estimator.ensemble]\nid='mix'\nweights={persistence=1,ewma_30m=2}\n";
+    const auto iv = PopulationFrom(research + defaults).slots.front().estimator;
+    CHECK(iv.enabled && !iv.model_id && iv.ensemble && iv.ensemble->id == "mix");
+    CHECK(iv.models.size() == 2 && iv.models.front().id == "persistence" && iv.models.back().id == "ewma_30m");
+    ExpectThrow(single + defaults, "run.task");
+    ExpectThrow(research + "[estimator]\nmodel_id='persistence'\n" + defaults, "model_id");
+    ExpectThrow(research + "[estimator]\nensemble=1", "estimator.ensemble");
+    ExpectThrow(research + defaults + "extra=2", "ensemble.extra");
+    const auto ensemble = research + "[estimator.ensemble]\n";
+    const std::string weights = "weights={persistence=1,ewma_30m=2}";
+    ExpectThrow(ensemble + weights, "ensemble.id");
+    for (const auto id : {"''", "'bad name'", "'rolling_60m'", "1"})
+        ExpectThrow(ensemble + "id=" + id + "\n" + weights, "ensemble.id");
+    const auto mix = ensemble + "id='mix'\n";
+    ExpectThrow(mix, "ensemble.weights");
+    for (const auto invalid : {"[]", "{}", "{persistence=1}", "{persistence=1,absent=2}"})
+        ExpectThrow(mix + "weights=" + invalid, "ensemble.weights");
+    for (const auto invalid : {"0", "-1", "inf", "nan", "true", "'2'", "[2]"})
+        ExpectThrow(mix + "weights={persistence=1,ewma_30m=" + invalid + "}", "ensemble.weights.ewma_30m");
+
+    const std::string catalog = R"toml(
+[estimator]
+target='rv'
+horizons_seconds=[300]
+[[estimator.models]]
+id='har'
+kind='har'
+har_windows_seconds=[60,120,180]
+har_coefficients={300=[0,0,0,1]}
+[[estimator.models]]
+id='unused'
+kind='rolling'
+[[estimator.models]]
+id='ewma.1'
+kind='ewma'
+half_life_seconds=240
+)toml";
+    const std::string choice = "id='forecast.rv'\nweights={'ewma.1'=2.5,har=4}\n";
+    const auto full = te::LoadConfig(WriteTemp(research + catalog + "[estimator.ensemble]\n" + choice));
+    const auto saved = EffectiveText(full);
+    CHECK(te::LoadConfig(WriteTemp(saved)).estimator.models.size() == 3);
+    const auto slot = PopulationFrom(saved);
+    const auto rv = PopulationFrom(PopulationText(slot)).slots.front().estimator;
+    CHECK(!rv.model_id && rv.ensemble && rv.ensemble->id == "forecast.rv");
+    CHECK(rv.ensemble->weights.at("ewma.1") == 2.5 && rv.ensemble->weights.at("har") == 4);
+    CHECK(rv.models.size() == 2 && rv.models[0].id == "har" && rv.models[1].id == "ewma.1");
+    CHECK(rv.models[0].har_coefficients.at(300).back() == 1 && rv.models[1].half_life_seconds == 240);
+
+    auto multi = PopulationFrom(shared + "[run]\ntask='estimator'\nmode='frozen'\ndump_dir='d'\n" + catalog +
+        "[strategies.compare.variants.single]\nslot_id=1\nestimator.model_id='har'\n"
+        "[strategies.blend.estimator.ensemble]\n" + choice +
+        "[strategies.blend.variants.base]\nslot_id=2\n"
+        "[strategies.blend.variants.adjusted]\nslot_id=3\nestimator.ensemble.weights.har=8\n");
+    const auto replay = PopulationFrom(PopulationText(multi));
+    CHECK(replay.slots.size() == 3 && replay.slots[0].estimator.model_id == "har");
+    CHECK(!replay.slots[0].estimator.ensemble && replay.slots[1].estimator.ensemble->weights == rv.ensemble->weights);
+    CHECK(replay.slots[2].estimator.ensemble->weights.at("har") == 8);
+    CHECK(replay.slots[2].estimator.ensemble->weights.at("ewma.1") == 2.5);
+    multi.slots[1].estimator.ensemble->weights.at("har") = 7;
+    const auto edited = PopulationFrom(PopulationText(multi));
+    CHECK(edited.slots[1].estimator.ensemble->weights.at("har") == 7);
+    CHECK(edited.slots[1].estimator.models.size() == 2 && edited.slots[2].estimator.ensemble->weights.at("har") == 8);
 }
 
 void TestMissingFile() {
@@ -1007,6 +1088,7 @@ int main() {
     TestReadsBothKeys();
     TestEstimatorConfig();
     TestEstimatorSelection();
+    TestEnsembleSelection();
     TestConfigRoundTrip();
     TestKalmanObservationVarianceFloor();
     TestSmileReductionPolicy();
