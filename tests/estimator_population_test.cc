@@ -198,6 +198,15 @@ void CheckEnsemble(const Path& root) {
     // HAR warms up again at minute nine. Allow its two-minute target to close.
     constexpr int ticks = kTicks + 1;
     const auto slots = Replay(root, "ensemble", {"ewma", "har", "mix"}, false, 0, ticks);
+    const auto permuted = Replay(root, "ensemble-permuted", {"mix", "ewma", "har"}, false, 0, ticks);
+    for (const auto* name : {"ewma", "har", "mix"}) {
+        const auto& journal = slots.at(name);
+        Compare(journal, permuted.at(name));
+        for (const auto* status : {"gap_in_target", "unfinished_horizon"})
+            Require(std::ranges::any_of(journal.scores, [&](const Row& row) {
+                return row.at("score_status") == status;
+            }), std::string(name) + " missing " + status);
+    }
     const auto& mix = slots.at("mix");
     const auto single = Replay(root, "ensemble-alone", {"mix"}, false, 0, ticks).at("mix");
     Compare(mix, single);
@@ -206,6 +215,26 @@ void CheckEnsemble(const Path& root) {
     const auto har = IndexRows(slots.at("har"));
     const auto combined = IndexRows(mix);
     Require(ewma.size() == combined.size() && har.size() == combined.size(), "incomplete ensemble population");
+    const auto diagnostics = ReadRows(root / "ensemble/3/estimator/members.tsv");
+    Require(diagnostics.size() == mix.forecasts.size() * 2 &&
+            !std::filesystem::exists(root / "ensemble/1/estimator/members.tsv"), "member output not isolated");
+    // Resolve local forecast IDs before comparing diagnostics across runs.
+    const auto index_members = [](const Journal& journal, const Rows& rows) {
+        std::map<std::string, std::string> keys;
+        for (const auto& row : journal.forecasts)
+            keys.emplace(row.at("forecast_id"), "forecast\t" + row.at("future_id") + '\t' + row.at("origin_ts_ns") +
+                         '\t' + row.at("horizon_seconds") + '\t' + row.at("target_ts_ns"));
+        Index members;
+        for (auto row : rows) {
+            const auto key = keys.at(row.at("forecast_id")) + '\t' + row.at("member_id");
+            row.erase("forecast_id");
+            Require(members.emplace(key, row).second, "duplicate member diagnostic");
+        }
+        return members;
+    };
+    const auto members = index_members(mix, diagnostics);
+    const auto reordered = ReadRows(root / "ensemble-permuted/1/estimator/members.tsv");
+    Require(members == index_members(permuted.at("mix"), reordered), "member diagnostics changed with slot order");
     std::size_t accepted = 0, warming = 0;
     for (const auto& [key, row] : combined) {
         if (!key.starts_with("forecast\t")) continue;
@@ -221,26 +250,15 @@ void CheckEnsemble(const Path& root) {
             Require(std::abs(std::stod(result) - manual) < 1e-18, "weighted RV forecast mismatch");
             ++accepted;
         }
-    }
-    Require(accepted && warming, "missing common or partial availability");
-    const auto diagnostics = ReadRows(root / "ensemble/3/estimator/members.tsv");
-    Require(diagnostics.size() == mix.forecasts.size() * 2 &&
-            !std::filesystem::exists(root / "ensemble/1/estimator/members.tsv"), "member output not isolated");
-    // A missing aggregate may still have a ready EWMA. Check each member
-    // against its own slot, including requests during the second warmup.
-    Index members;
-    for (const auto& row : diagnostics)
-        Require(members.emplace(row.at("forecast_id") + "\t" + row.at("member_id"), row).second,
-                "duplicate member diagnostic");
-    for (const auto& row : mix.forecasts) {
-        const auto key = "forecast\t" + row.at("future_id") + '\t' + row.at("origin_ts_ns") + '\t' +
-                         row.at("horizon_seconds") + '\t' + row.at("target_ts_ns");
+        // A missing aggregate may still have a ready EWMA. Check each member
+        // against its own slot, including requests during the second warmup.
         for (const auto* model : {&ewma.at(key), &har.at(key)}) {
-            const auto& member = members.at(row.at("forecast_id") + "\t" + model->at("estimator_id"));
+            const auto& member = members.at(key + '\t' + model->at("estimator_id"));
             for (const auto field : {"model_status", "model_prediction"})
                 Require(member.at(field) == model->at(field), "member diagnostic differs from standalone");
         }
     }
+    Require(accepted && warming, "missing common or partial availability");
     const auto prefix = Replay(root, "mix-prefix", {"mix"}, false, 0, 4);
     const auto suffix = Replay(root, "mix-suffix", {"mix"}, false, 4, ticks);
     auto resumed = ReadRows(root / "mix-prefix/1/estimator/members.tsv");
