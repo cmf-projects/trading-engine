@@ -22,7 +22,7 @@ struct EstimatorModelSettings {
     std::string kind = "persistence";
     int window_seconds = 3600;
     int half_life_seconds = 1800;
-    int min_observations = 2;
+    int min_observations = kind == "surface_persistence" ? 1 : 2;
     int reversion_half_life_seconds = 1800;
     double garch_omega = 0;
     double garch_alpha = 0;
@@ -74,6 +74,7 @@ struct EstimatorSettings {
     std::string learning = "frozen";
     std::string checkpoint_in{}, checkpoint_out{};
     std::optional<EnsembleSettings> ensemble{};
+    std::vector<double> surface_k{-0.10, -0.05, 0, 0.05, 0.10};
 };
 
 [[nodiscard]] constexpr bool UsesRvQuasiLikelihood(std::string_view kind) {

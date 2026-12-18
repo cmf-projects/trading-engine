@@ -225,7 +225,7 @@ void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
     if (!table) throw std::runtime_error("estimator must be a table");
     EstimatorKeys(*table, {"enabled", "sample_seconds", "forecast_seconds", "max_quote_age_seconds",
                            "horizons_seconds", "models", "model_id", "target", "start", "learning",
-                           "checkpoint_in", "checkpoint_out", "ensemble"}, "estimator");
+                           "checkpoint_in", "checkpoint_out", "ensemble", "surface_k"}, "estimator");
     settings.start = OptionalString(*table, "start", settings.start);
     settings.learning = OptionalString(*table, "learning", settings.learning);
     settings.checkpoint_in = OptionalString(*table, "checkpoint_in", {});
@@ -233,7 +233,13 @@ void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
     settings.target = OptionalString(*table, "target", settings.target);
     if (table->contains("model_id")) settings.model_id = RequiredString(*table, "model_id");
     if (table->contains("ensemble")) settings.ensemble = ReadEnsemble(*table);
-    if (settings.target == "rv") {
+    if (table->contains("surface_k")) {
+        if (settings.target != "surface") throw std::runtime_error("estimator.surface_k requires target = surface");
+        settings.surface_k = EstimatorArray<double>((*table)["surface_k"], "surface_k");
+    }
+    if (settings.target == "surface") {
+        settings.models = {{.id = "surface_persistence", .kind = "surface_persistence"}};
+    } else if (settings.target == "rv") {
         settings.models = {
             {.id = "rolling_60m", .kind = "rolling", .min_observations = 15},
             {.id = "ewma_30m", .kind = "ewma", .min_observations = 15},
@@ -280,9 +286,7 @@ void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
                     throw std::runtime_error(std::string("estimator.models.") + key + " must be a finite number");
                 return *value;
             };
-            EstimatorModelSettings value;
-            value.id = RequiredString(*model, "id");
-            value.kind = RequiredString(*model, "kind");
+            EstimatorModelSettings value{.id = RequiredString(*model, "id"), .kind = RequiredString(*model, "kind")};
             if (model->contains("gap_policy") && RequiredString(*model, "gap_policy") != value.GapPolicyName())
                 throw std::runtime_error("estimator model " + value.id + " requires gap_policy = " +
                                          std::string(value.GapPolicyName()));
@@ -385,6 +389,7 @@ toml::table EstimatorTable(const EstimatorSettings& settings) {
         {"sample_seconds", settings.sample_seconds},
         {"forecast_seconds", settings.forecast_seconds}, {"max_quote_age_seconds", settings.max_quote_age_seconds},
         {"horizons_seconds", EstimatorArray(settings.horizons_seconds)}, {"models", std::move(models)}};
+    if (settings.target == "surface") table.insert("surface_k", EstimatorArray(settings.surface_k));
     if (settings.model_id) table.insert("model_id", *settings.model_id);
     if (settings.ensemble) {
         toml::table weights;
@@ -414,6 +419,8 @@ void ReadRun(const toml::table& root, Config& cfg) {
     if (cfg.run_task != "strategy" && cfg.run_task != "estimator")
         throw std::runtime_error("run.task must be strategy or estimator");
     ReadEstimator(root, cfg.estimator);
+    if (cfg.run_task != "estimator" && cfg.estimator.target == "surface")
+        throw std::runtime_error("target = surface requires run.task = estimator");
     if (cfg.run_task != "estimator" && cfg.estimator.ensemble)
         throw std::runtime_error("estimator.ensemble requires run.task = estimator");
     if (cfg.run_task != "estimator" && (!cfg.estimator.checkpoint_in.empty() || !cfg.estimator.checkpoint_out.empty()))
@@ -421,9 +428,7 @@ void ReadRun(const toml::table& root, Config& cfg) {
     if (cfg.run_task == "estimator") {
         cfg.estimator.enabled = true;
         if (!cfg.estimator.model_id && !cfg.estimator.ensemble) {
-            if (!root["estimator"]["models"])
-                cfg.estimator.model_id = cfg.estimator.target == "rv" ? "rolling_60m" : "persistence";
-            else if (cfg.estimator.models.size() == 1)
+            if (!root["estimator"]["models"] || cfg.estimator.models.size() == 1)
                 cfg.estimator.model_id = cfg.estimator.models.front().id;
         }
     }

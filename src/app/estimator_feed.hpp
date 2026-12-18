@@ -5,9 +5,12 @@
 #include "estimator/contract.hpp"
 #include "estimator/journal.hpp"
 #include "estimator/rv_journal.hpp"
+#include "estimator/surface.hpp"
+#include "estimator/surface_journal.hpp"
 
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -92,7 +95,8 @@ private:
     template<class Model, class Journal>
     void CheckpointGroups(checkpoint::Archive&, const SlotBooks&,
                           std::unordered_map<std::string, Group<Model>>&, Journal&);
-    Status Tick(const SlotBooks&, std::uint64_t, bool halt, EstimatorJournal*, RvJournal*);
+    Status Tick(const SlotBooks&, std::uint64_t, bool halt, EstimatorJournal*, RvJournal*, SurfaceJournal*);
+    Status SampleSurface(std::uint64_t, std::vector<EstimatorObservation>&, SurfaceJournal&);
     Status OnRvTick(const SlotBooks&, std::uint64_t, bool halt, RvJournal*);
     void ReadFutures(const SlotBooks&, std::uint64_t now, bool all);
     Status SampleRv(std::uint64_t now, std::uint64_t interval, RvJournal*);
@@ -109,6 +113,12 @@ private:
     std::unordered_set<const void*> bound_;
     std::unordered_map<std::string, Group<Iv>> iv_;
     std::unordered_map<std::string, Group<Rv>> rv_;
+    struct Slice {
+        std::uint64_t expiry_ns;
+        std::unique_ptr<estimator::SurfaceView> model;
+    };
+    using SliceKey = std::pair<std::string, int>;  // Bound future and option expiry.
+    std::map<SliceKey, Slice> surface_;
     Computations computations_;
     std::unordered_map<std::string, std::optional<FutureContract>> future_contracts_;
     std::vector<RvObservation> visible_futures_;
@@ -133,6 +143,7 @@ private:
     std::optional<EstimatorInputs> inputs_;
     EstimatorJournal journal_;
     std::optional<RvJournal> rv_journal_;
+    std::optional<SurfaceJournal> surface_journal_;
     bool begun_ = false;
 };
 

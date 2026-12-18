@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <numeric>
 #include <ranges>
 #include <set>
@@ -19,6 +20,18 @@ bool Identifier(const std::string& value) {
 }  // namespace
 
 std::expected<void, std::string> ValidateEstimatorSettings(const EstimatorSettings& settings) {
+    const bool surface = settings.target == "surface";
+    if (surface) {
+        if (settings.ensemble)
+            return std::unexpected("surface does not support estimator.ensemble");
+        if (settings.start != "cold" || settings.learning != "frozen" ||
+            !settings.checkpoint_in.empty() || !settings.checkpoint_out.empty())
+            return std::unexpected("surface requires estimator.start = cold and estimator.learning = frozen without checkpoints");
+        const auto& grid = settings.surface_k;
+        if (grid.empty() || !std::ranges::all_of(grid, [](double k) { return std::isfinite(k); }) ||
+            std::ranges::adjacent_find(grid, std::greater_equal{}) != grid.end())
+            return std::unexpected("estimator.surface_k must be nonempty, finite and strictly increasing");
+    }
     if (settings.start != "cold" && settings.start != "resume")
         return std::unexpected("estimator.start must be cold or resume");
     if (settings.learning == "adaptive")
@@ -38,8 +51,8 @@ std::expected<void, std::string> ValidateEstimatorSettings(const EstimatorSettin
     if (settings.horizons_seconds.empty() || settings.models.empty())
         return std::unexpected("estimator requires horizons and models");
     const bool rv = settings.target == "rv";
-    if (!rv && settings.target != "iv")
-        return std::unexpected("estimator target must be iv or rv");
+    if (!rv && !surface && settings.target != "iv")
+        return std::unexpected("estimator target must be iv, rv or surface");
     std::set<int> horizons;
     for (const int horizon : settings.horizons_seconds) {
         if (horizon <= 0 || !horizons.insert(horizon).second)
@@ -54,8 +67,10 @@ std::expected<void, std::string> ValidateEstimatorSettings(const EstimatorSettin
         const bool common = model.kind == "ewma" || model.kind == "rolling";
         const bool target_model = rv ? UsesRvQuasiLikelihood(model.kind) || model.kind == "har" || model.kind == "fast_slow"
                                      : model.kind == "persistence" || model.kind == "mean_reversion";
-        if (!common && !target_model)
+        if (surface ? model.kind != "surface_persistence" : !common && !target_model)
             return std::unexpected("unknown estimator model kind for target " + settings.target + ": " + model.kind);
+        if (surface && model.min_observations != 1)
+            return std::unexpected("surface_persistence requires min_observations = 1");
         if (model.min_observations <= 0 || model.window_seconds <= 0 || model.half_life_seconds <= 0)
             return std::unexpected("estimator model parameters must be positive");
         if (model.reversion_half_life_seconds <= 0)

@@ -457,6 +457,61 @@ JournalRows Rows(const std::filesystem::path& path) {
     return rows;
 }
 
+void SurfaceFeed(const std::filesystem::path& root) {
+    auto cfg = Config(root, "surface-feed");
+    cfg.estimator.target = "surface";
+    cfg.estimator.models = {{.id = "surface", .kind = "surface_persistence", .min_observations = 1}};
+    cfg.estimator.surface_k = {-0.05, 0, 0.05};
+    cfg.estimator.max_quote_age_seconds = 30;
+    te::EstimatorFeed feed;
+    Require(feed.Begin(cfg).has_value(), "surface begin");
+    const auto start = te::CalendarDays(20260611) * kSecond * 86400 + 36000 * kSecond;
+    const auto original = "FCEU_20260616";
+    for (int i = 0; i <= 5; ++i) {
+        const auto now = start + i * 60 * kSecond;
+        // The exact-maturity future arrives after the option has been pinned.
+        auto books = Snapshot(i == 5 ? now - 31 * kSecond : now, 100, i == 2 ? kFuture : original);
+        if (i == 1) books = {};
+        Require(feed.OnTick(books, now).has_value(), "surface tick");
+    }
+    Require(feed.Finish(start + 300 * kSecond).has_value(), "surface finish");
+    const auto dir = root / cfg.population_id / std::to_string(cfg.slot_id) / "estimator";
+    const auto instruments = Read(dir / "instruments.tsv");
+    Require(instruments.contains(original) && !instruments.contains(kFuture), "surface future replaced");
+    const auto obs = Rows(dir / "observations.tsv");
+    Require(obs.size() == 18 && obs.at(1).ends_with("\toutside_range") && obs.at(2).ends_with("\tok") &&
+            obs.at(5).ends_with("\tmissing_instrument") && obs.at(8).ends_with("\tmissing_instrument") &&
+            obs.at(11).ends_with("\tok") && obs.at(17).ends_with("\tstale_quote"), "surface gaps or recovery");
+    const auto scores = Rows(dir / "scores.tsv");
+    Require(scores.at(2).contains("\tmissing_target_node\t") && scores.at(11).contains("\tscored\t") &&
+            scores.at(14).contains("\tmissing_target_node\t"), "surface used missing or stale fact");
+    cfg.estimator.checkpoint_out = "unsupported.json";
+    te::EstimatorFeed invalid;
+    Require(!invalid.Begin(cfg) && Rows(dir / "scores.tsv") == scores, "invalid config erased surface scores");
+
+    cfg.estimator.checkpoint_out.clear();
+    cfg.estimator.max_quote_age_seconds = 120;
+    cfg.population_id = "surface-open";
+    cfg.market_time.open_minute = 10 * 60;
+    cfg.market_time.close_minute = 17 * 60;
+    te::EstimatorFeed opening;
+    Require(opening.Begin(cfg).has_value(), "surface session begin");
+    for (int i = 0; i < 3; ++i) {
+        const auto now = start + i * 60 * kSecond;
+        auto books = Snapshot(now, 100);
+        for (auto& book : books.books) {
+            if ((i == 0 && book.component_id != kFuture) || (i == 1 && book.component_id == kFuture))
+                book.bid_time_ns = start - 60 * kSecond;
+        }
+        Require(opening.OnTick(books, now).has_value(), "surface opening tick");
+    }
+    Require(opening.Finish(start + 120 * kSecond).has_value(), "surface session finish");
+    const auto recorded = Rows(root / cfg.population_id / std::to_string(cfg.slot_id) / "estimator/forecasts.tsv");
+    Require(recorded.at(2).ends_with("\tprevious_session_quote") &&
+            recorded.at(5).ends_with("\tprevious_session_quote") && recorded.at(8).ends_with("\tok"),
+            "surface used quotes from before the session or failed to recover");
+}
+
 void CompareSegments(const std::filesystem::path& full, const std::filesystem::path& first,
                      const std::filesystem::path& second) {
     for (const std::string name : {"observations.tsv", "forecasts.tsv", "scores.tsv"}) {
@@ -835,6 +890,7 @@ int main() {
     try {
         std::filesystem::create_directories(root);
         Replay(root);
+        SurfaceFeed(root);
         IsolatedIvSlots(root);
         RvGridUsesOnlyVisibleQuotes(root);
         RvGapRecovery(root);

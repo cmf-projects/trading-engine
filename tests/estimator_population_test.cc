@@ -16,21 +16,32 @@ using Path = std::filesystem::path;
 constexpr std::uint64_t kMinute = 60'000'000'000;
 constexpr int kTicks = 11;
 
-std::vector<BusBookUpdate> Snapshot(int minute) {
+enum class Tape { Basic, MultiStrike };
+
+std::vector<BusBookUpdate> Snapshot(int minute, Tape tape) {
     if (minute < 0 || minute == 5) return {};  // Leave the previous quotes stale.
     const auto quote = [](const char* id, BusPrice price) {
         return BusBookUpdate{id, BusBookPatchKind::Keyframe, {{price, 5}}, {{price, 5}}};
     };
-    return {quote("FCEU_20260615", {100, 2 * minute}),
-            quote("FCEU_20260616", {95, minute * 7}),
-            quote("EUCO_20260615_C_100", {1, minute * 4}),
-            quote("EUCO_20260615_P_100", {2, minute * 3})};
+    std::vector<BusBookUpdate> books{
+        quote("FCEU_20260615", {100, 2 * minute}),
+        quote("FCEU_20260616", {95, minute * 7}),
+        quote("EUCO_20260615_C_100", {1, minute * 4}),
+        quote("EUCO_20260615_P_100", {2, minute * 3})};
+    if (tape == Tape::MultiStrike) {
+        books.push_back(quote("EUCO_20260615_P_90", {0, 20}));
+        books.push_back(quote("EUCO_20260615_C_110", {0, 30}));
+        books.push_back(quote("EUCO_20260616_P_85", {0, 40}));
+        books.push_back(quote("EUCO_20260616_C_95", {2, minute * 3}));
+        books.push_back(quote("EUCO_20260616_C_105", {0, 25}));
+    }
+    return books;
 }
 
 using Run = std::map<std::string, Journal>;
 
 Run Replay(const Path& root, const std::string& id, const std::vector<std::string>& variants, bool delayed = false,
-           int first_tick = 0, int end_tick = kTicks) {
+           int first_tick = 0, int end_tick = kTicks, Tape tape = Tape::Basic) {
     te::PopulationConfig population;
     population.multi = variants.size() > 1;
     population.workers = variants.size();
@@ -55,7 +66,10 @@ Run Replay(const Path& root, const std::string& id, const std::vector<std::strin
         cfg.estimator.horizons_seconds = {60, 120};
         cfg.estimator.max_quote_age_seconds = 10;
         cfg.estimator.models = {{.id = variant, .kind = variant == "rv" ? "rolling" : "ewma", .min_observations = 2}};
-        if (variant == "ewma" || variant == "har" || variant == "mix") {
+        if (variant == "surface") {
+            cfg.estimator.target = "surface";
+            cfg.estimator.models = {{.id = variant, .kind = "surface_persistence", .min_observations = 1}};
+        } else if (variant == "ewma" || variant == "har" || variant == "mix") {
             cfg.estimator.models = {
                 {.id = "ewma", .kind = "ewma", .min_observations = 1},
                 {.id = "har", .kind = "har", .har_windows_seconds = {60, 120, 180},
@@ -96,7 +110,7 @@ Run Replay(const Path& root, const std::string& id, const std::vector<std::strin
             for (const auto& slot : open.slots) {
                 auto& frame = tick.slots.emplace_back();
                 frame.slot_id = slot.slot_id;
-                frame.books = Snapshot(i - static_cast<int>(slot.md_lag_ns / kMinute));
+                frame.books = Snapshot(i - static_cast<int>(slot.md_lag_ns / kMinute), tape);
                 frame.n_books = frame.books.size();
             }
             Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)) && receive() == BusMsgType::Advance,
@@ -242,6 +256,53 @@ void CheckEnsemble(const Path& root) {
     Require(joined == combined, "resumed EWMA + HAR differs from continuous run");
 }
 
+void CheckSurface(const Path& root) {
+    const auto replay = [&](const std::string& id, const std::vector<std::string>& variants) {
+        return Replay(root, id, variants, false, 0, kTicks, Tape::MultiStrike);
+    };
+    const auto single = replay("surface-alone", {"surface"}).at("surface");
+    const auto reference = replay("surface-control", {"iv", "rv"});
+    const auto population = replay("surface-pop", {"iv", "surface", "rv"});
+    const auto permuted = replay("surface-first", {"surface", "rv", "iv"});
+    for (const auto* run : {&population, &permuted}) {
+        Compare(reference.at("iv"), run->at("iv"));
+        Compare(reference.at("rv"), run->at("rv"));
+        const auto& slot = run->at("surface");
+        Require(slot.manifest == single.manifest && slot.instruments == single.instruments &&
+                slot.observations == single.observations && slot.forecasts == single.forecasts &&
+                slot.scores == single.scores, "surface changed with population order");
+    }
+    constexpr int nodes = 2 * 5;  // Two option expiries and five k coordinates.
+    Require(single.instruments.size() == 2 && single.observations.size() == nodes * kTicks &&
+            single.forecasts.size() == nodes * kTicks * 2 && single.scores.size() == single.forecasts.size(),
+            "incomplete surface tape");
+    std::map<std::string, Row> observations, forecasts;
+    for (const auto& row : single.observations)
+        Require(observations.emplace(row.at("observation_id"), row).second, "duplicate surface observation");
+    for (const auto& row : single.forecasts) {
+        const auto& origin = observations.at(row.at("origin_observation_id"));
+        Require(forecasts.emplace(row.at("forecast_id"), row).second &&
+                row.at("underlying_id") == origin.at("underlying_id") && row.at("expiry") == origin.at("expiry") &&
+                row.at("k") == origin.at("k") && row.at("predicted_iv") == origin.at("iv"),
+                "surface persistence changed a node or its basis");
+    }
+    std::set<std::pair<std::string, std::string>> scored;
+    bool missing = false, outside = false;
+    for (const auto& row : single.scores) {
+        const auto& forecast = forecasts.at(row.at("forecast_id"));
+        const auto& status = row.at("score_status");
+        missing |= status == "missing_target_node";
+        outside |= status == "outside_range";
+        if (status != "scored") continue;
+        const auto& target = observations.at(row.at("target_observation_id"));
+        Require(target.at("ts_ns") == forecast.at("target_ts_ns") && target.at("k") == forecast.at("k") &&
+                target.at("expiry") == forecast.at("expiry") && target.at("underlying_id") == forecast.at("underlying_id") &&
+                target.at("iv") == row.at("actual_iv"), "different surface target");
+        scored.emplace(target.at("underlying_id"), forecast.at("horizon_seconds"));
+    }
+    Require(scored.size() == 4 && missing && outside, "missing surface coverage, gap or out-of-range node");
+}
+
 void CheckPopulation(const Path& root) {
     const auto iv = Replay(root, "single-iv", {"iv"}).at("iv");
     const auto rv = Replay(root, "single-rv", {"rv"}).at("rv");
@@ -272,6 +333,7 @@ int main(int argc, char** argv) {
         Require(std::filesystem::create_directory(root), "output directory already exists");
         CheckPopulation(root);
         CheckEnsemble(root);
+        CheckSurface(root);
         std::filesystem::remove(root / "venue.sock");
         if (argc == 1) std::filesystem::remove_all(root);
         std::cout << "ok\n";

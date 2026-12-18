@@ -1,0 +1,32 @@
+# Start population_venue from backtest-engine first. Dataset paths are relative to its working directory.
+# CONFIG=options/estimator-surface.example.toml ./build/listen
+uds_path = "/tmp/cmf-population.sock"
+population_id = "surface-estimator"
+fut_dataset = "data-xeur/june/fut/20260309"
+opt_dataset = "data-xeur/june/opt/20260309"
+class_code = "XEUR"
+sec_code = "FCEU"
+tick_size = "0.0001"
+step_ns = 1000000000
+
+[run]
+task = "estimator"
+mode = "frozen"
+dump_dir = "dump"
+workers = 1
+
+[estimator]
+target = "surface"
+model_id = "surface_persistence"
+start = "cold"
+learning = "frozen"
+sample_seconds = 60
+forecast_seconds = 60
+max_quote_age_seconds = 120
+horizons_seconds = [300, 900, 1800] # Calendar seconds.
+surface_k = [-0.10, -0.05, 0.0, 0.05, 0.10] # ln(strike / futures mid) at each option expiry.
+
+[[estimator.models]]
+id = "surface_persistence"
+kind = "surface_persistence"
+gap_policy = "reset"
