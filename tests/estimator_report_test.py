@@ -21,6 +21,43 @@ NS = 1_000_000_000
 START = 1_780_000_000_000_000_007
 
 
+def slot_manifest(kind, model, **overrides):
+    iv = kind == "iv"
+    tags = "raw_iv_model=Black76\ndiscount=1" if iv else "raw_rv_price=two_sided_futures_mid"
+    provenance = f"""source_revision=test
+{tags}
+fut_dataset = 'future'
+opt_dataset = 'option'
+class_code = 'TQBR'
+sec_code = 'SBER'
+tick_size = '0.01'
+md_lag_ns = 0
+delta_ns = 30000000
+step_ns = 60000000000
+[market_time]
+timezone = 'UTC'
+open_minute = 0
+close_minute = 1440
+weekdays_only = false
+closed_dates = []
+[run]
+task = 'estimator'
+[estimator]
+target = '{kind}'
+"""
+    rules = (dict(iv_units="fraction", horizon_clock="calendar_seconds",
+                  target_matching="latest observation at or before target; sample and both quote ages bounded",
+                  invalid_observation_policy="reset model warmup; do not reuse previous valid quote") if iv else
+             dict(units="squared_log_return",
+                  grid="fixed calendar seconds from first feed tick; visible quotes as of grid time",
+                  session_policy="both endpoints and all returns inside one futures session",
+                  gap_policy="invalidate targets crossing a missing return; state policy recorded per model"))
+    return dict(schema_version=1, target="same_option_future_iv" if iv else "future_integrated_variance",
+                timestamp_units="unix_nanoseconds", sample_seconds=60, forecast_seconds=60,
+                max_quote_age_seconds=120, horizons_seconds=[60, 120], models=[{"id": model}],
+                provenance=provenance, **rules) | overrides
+
+
 def write_tsv(path, rows):
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, list(rows[0]), delimiter="\t", lineterminator="\n")
@@ -313,6 +350,340 @@ class ReportTests(unittest.TestCase):
             a, _ = report.compute_metrics(run["points"], run["models"])
         self.assertEqual(a["n_forecasts"], 3)
         self.assertEqual(a["score_status_counts"]["unscored"], 1)
+
+
+def iv_slot(directory, *, offset=0, crossed=False):
+    """Two scored requests and two refusals, or the crossed targets from 6.5."""
+    directory.mkdir(exist_ok=True)
+    instruments, observations, _, _ = fixture(directory)
+    if crossed:
+        seconds, horizon = (0, 120, 210, 330), 90
+        candidates, predictions = (1, 3, 3, 4), (".20", ".24", ".22", ".23")
+        manifest = slot_manifest("iv", "a", sample_seconds=30, forecast_seconds=30,
+                                 horizons_seconds=[90], max_quote_age_seconds=90)
+    else:
+        seconds, horizon = (0, 60, 120, 180), 60
+        candidates, predictions = (2, 3, None, None), (".23", ".25", "", "")
+        manifest = slot_manifest("iv", "a")
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    for i, row in enumerate(observations):
+        row.update(underlying_id="F", ts_ns=START + offset + seconds[i] * NS,
+                   option_quote_age_ms=0 if crossed else 45000,
+                   underlying_quote_age_ms=.000001 if crossed and i == 2 else 0)
+    forecasts, scores = [], []
+    for i, (row, candidate, predicted) in enumerate(zip(observations, candidates, predictions)):
+        origin = row["ts_ns"]
+        target = origin + horizon * NS
+        model = "stale" if not predicted and i == 2 else "ok"
+        consumer = "accepted" if predicted else "model_refusal" if model == "stale" else "interval_mismatch"
+        status = model if consumer != "interval_mismatch" else consumer
+        age = 0 if predicted else 30 * NS
+        forecasts.append(dict(forecast_id=i + 1, option_id="O", estimator_id="a", model_revision=1,
+                              origin_ts_ns=origin, target_ts_ns=target, horizon_seconds=horizon,
+                              origin_observation_id=i + 1, predicted_iv=predicted, status=status,
+                              request_ts_ns=origin, last_observation_ts_ns=origin - age,
+                              model_origin_ts_ns=origin - age, model_target_ts_ns=target - age,
+                              observation_age_ns=age, model_status=model, consumer_status=consumer,
+                              model_prediction=(predicted or ".23") if model == "ok" else ""))
+        matched = candidate is not None and not (crossed and i == 2)
+        observation = observations[candidate - 1] if matched else None
+        scores.append(dict(forecast_id=i + 1, target_observation_id=candidate or "",
+                           baseline_predicted_iv=row["iv_mid"], actual_iv=observation["iv_mid"] if matched else "",
+                           score_status="scored" if matched else "missing_target_quote" if candidate else status,
+                           reused_origin=int(candidate == i + 1) if matched else "",
+                           fact_ts_ns=observation["ts_ns"] if matched else "",
+                           fact_available_ts_ns=observations[1]["ts_ns"] if crossed and i == 0 else target if matched else ""))
+    for name, rows in (("observations", observations), ("forecasts", forecasts), ("scores", scores)):
+        write_tsv(directory / f"{name}.tsv", rows)
+    return instruments, observations, forecasts, scores
+
+
+class IvComparisonTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.a, self.b, self.output = root / "1", root / "2", root / "comparison.tsv"
+        iv_slot(self.a)
+        self.tables = iv_slot(self.b)
+
+    def compare(self, *args, error=None, third=None):
+        slots = [self.a, self.b] + ([third] if third else [])
+        result = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/estimator_report.py"),
+                                 "--compare", *slots, "--output", self.output, *args],
+                                text=True, capture_output=True)
+        if error:
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertRegex(result.stderr, error)
+            self.assertNotIn("Traceback", result.stderr)
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.output.open(newline="") as stream:
+            return list(csv.DictReader(stream, delimiter="\t"))
+
+    @staticmethod
+    def buckets(rows, slot="1"):
+        return {r["age_bucket"]: r for r in rows if r["slot"] == slot and r["session"] == "all"}
+
+    def test_scored_errors_and_separate_refusals(self):
+        rows = self.compare()
+        self.assertEqual({(r["slot"], r["estimator_id"]) for r in rows}, {("1", "a"), ("2", "a")})
+        self.assertEqual({r["session"] for r in rows}, {"all", "2026-05-28"})
+        groups = self.buckets(rows)
+        total, scored, refusals = groups["all"], groups["0"], groups["(0,30]"]
+        self.assertEqual([total[k] for k in ("n_forecasts", "n_available", "n_issued", "n_scored", "n_common")],
+                         ["4", "3", "2", "2", "2"])
+        self.assertEqual([float(total[k]) for k in ("available_fraction", "issued_fraction", "valid_fraction")],
+                         [.75, .5, .5])
+        self.assertEqual(scored["n_common"], "2")
+        self.assertAlmostEqual(float(scored["mae_iv_pp"]), 2)
+        self.assertAlmostEqual(float(scored["rmse_iv_pp"]), 5 ** .5)
+        self.assertAlmostEqual(float(scored["bias_iv_pp"]), 1)
+        self.assertEqual([refusals[k] for k in ("n_forecasts", "n_available", "n_model_refusals",
+                                                 "n_consumer_refusals", "n_scored", "n_common")],
+                         ["2", "1", "1", "1", "0", "0"])
+        self.assertEqual(json.loads(refusals["model_refusals"]), {"stale": 1})
+        self.assertEqual(json.loads(refusals["consumer_refusals"]), {"interval_mismatch": 1})
+        for field in ("mae_iv_pp", "rmse_iv_pp", "bias_iv_pp", "baseline_mae_iv_pp", "reused_fraction"):
+            self.assertEqual(refusals[field], "")
+
+    def test_persistence_crossed_targets_and_local_ids(self):
+        iv_slot(self.a, crossed=True)
+        tables = iv_slot(self.b, crossed=True)
+        original = self.compare()
+        for slot in ("1", "2"):
+            row = self.buckets(original, slot)["all"]
+            self.assertEqual([row[k] for k in ("n_forecasts", "n_scored", "n_common", "n_reused", "n_common_no_reuse")],
+                             ["4", "3", "3", "2", "1"])
+            self.assertAlmostEqual(float(row["reused_fraction"]), 2 / 3)
+            self.assertEqual(json.loads(row["score_status_counts"]), {"scored": 3, "missing_target_quote": 1})
+            for name in ("mae_iv_pp", "baseline_mae_iv_pp"):
+                self.assertAlmostEqual(float(row[name]), 2 / 3)
+                self.assertAlmostEqual(float(row[name + "_no_reuse"]), 2)
+        for name, rows in zip(("instruments", "observations", "forecasts", "scores"), tables):
+            for row in rows:
+                if "option_id" in row:
+                    row["option_id"] = "local_option"
+                for field in ("observation_id", "origin_observation_id", "target_observation_id", "forecast_id"):
+                    if row.get(field):
+                        row[field] = 5 - int(row[field])
+            write_tsv(self.b / f"{name}.tsv", rows[::-1])
+        self.assertEqual(self.compare(), original)
+
+    def test_missing_underlying_retains_rejections_and_other_options(self):
+        original = self.compare()
+        instruments, observations, forecasts, scores = self.tables
+        instruments.append(dict(instruments[0], option_id="P", symbol="P", right="P", underlying_id=""))
+        observations.append(dict(observations[0], observation_id=5, option_id="P", underlying_id="",
+                                 iv_bid="", iv_mid="", iv_ask="", forward_mid="", underlying_quote_age_ms="",
+                                 valid_until_ns=0, status="missing_underlying"))
+        forecasts.append(dict(forecasts[0], forecast_id=5, origin_observation_id=5, option_id="P",
+                              predicted_iv="", status="invalid_observation", model_status="missing_data",
+                              model_origin_ts_ns="", model_target_ts_ns="", last_observation_ts_ns="",
+                              observation_age_ns="", consumer_status="invalid_observation", model_prediction=""))
+        scores.append(dict(scores[2], forecast_id=5, baseline_predicted_iv="", score_status="invalid_observation"))
+        for directory in (self.a, self.b):
+            for name, rows in zip(("instruments", "observations", "forecasts", "scores"), self.tables):
+                write_tsv(directory / f"{name}.tsv", rows)
+        together = self.compare()
+        self.assertEqual(self.compare("--option-id", "O"), original)
+        self.assertEqual([r for r in together if r["instrument"] == "O"], original)
+        missing = [r for r in together if r["instrument"] == "P"]
+        for slot in ("1", "2"):
+            total = self.buckets(missing, slot)["all"]
+            self.assertEqual((total["n_forecasts"], total["n_available"], total["n_common"]), ("1", "0", "0"))
+            self.assertEqual(json.loads(total["score_status_counts"]), {"invalid_observation": 1})
+        observations[-1]["status"] = "ok"
+        write_tsv(self.b / "observations.tsv", observations)
+        self.compare(error="underlying")
+
+    def test_crossed_target_requires_first_following_snapshot_or_finish(self):
+        iv_slot(self.a, crossed=True)
+        _, _, _, scores = iv_slot(self.b, crossed=True)
+        scores[0]["fact_available_ts_ns"] = START + 90 * NS
+        write_tsv(self.b / "scores.tsv", scores)
+        self.compare(error="fact times")
+        # A final Finish after the target is valid in the absence of another sample.
+        scores[0]["fact_available_ts_ns"] = START + 120 * NS
+        scores[-1]["fact_available_ts_ns"] = START + 450 * NS
+        for directory in (self.a, self.b):
+            write_tsv(directory / "scores.tsv", scores)
+        self.assertEqual(self.buckets(self.compare())["all"]["n_scored"], "3")
+
+    def test_reached_iv_horizon_cannot_be_unfinished(self):
+        instruments, observations, forecasts, scores = self.tables
+        scores[0].update(score_status="unfinished_horizon", target_observation_id="", actual_iv="",
+                         reused_origin="", fact_ts_ns="", fact_available_ts_ns="")
+        write_tsv(self.b / "scores.tsv", scores)
+        self.compare(error="unfinished IV horizon")
+        # Only the other option is still present when the target is reached.
+        instruments.append(dict(instruments[0], option_id="P", symbol="P", right="P"))
+        observations[1].update(ts_ns=START + 30 * NS, status="missing_instrument", iv_mid="")
+        observations[2].update(ts_ns=START + 60 * NS, option_id="P")
+        for name, rows in zip(("instruments", "observations", "forecasts", "scores"),
+                              (instruments, observations[:3], forecasts[:1], scores[:1])):
+            write_tsv(self.b / f"{name}.tsv", rows)
+        self.compare(error="unfinished IV horizon")
+
+    def test_match_iv_requires_real_reason_for_missing_fact(self):
+        iv_slot(self.a, crossed=True)
+        _, observations, _, scores = iv_slot(self.b, crossed=True)
+        last = scores[-1]
+        last.update(actual_iv="", reused_origin="", fact_ts_ns="", fact_available_ts_ns="")
+        for status in ("missing_target_quote", "session_closed"):
+            last["score_status"] = status
+            write_tsv(self.b / "scores.tsv", scores)
+            self.compare(error="expected scored")
+        observations[-1]["valid_until_ns"] = START + 420 * NS
+        write_tsv(self.b / "observations.tsv", observations)
+        total = self.buckets(self.compare(), "2")["all"]
+        self.assertEqual(json.loads(total["score_status_counts"]),
+                         {"scored": 2, "missing_target_quote": 1, "session_closed": 1})
+        last["score_status"] = "missing_target_quote"
+        write_tsv(self.b / "scores.tsv", scores)
+        self.compare(error="expected session_closed")
+        last["target_observation_id"] = ""
+        write_tsv(self.b / "scores.tsv", scores)
+        self.compare(error="invalid IV target observation")
+
+    def test_age_bounds_and_independent_overall_intersection(self):
+        forecasts = self.tables[2]
+        for row, age in zip(forecasts, (30 * NS + 1, 120 * NS, None, 120 * NS + 1)):
+            row["observation_age_ns"] = age if age is not None else ""
+            row["last_observation_ts_ns"] = row["request_ts_ns"] - age if age is not None else ""
+        write_tsv(self.b / "forecasts.tsv", forecasts)
+        default = self.buckets(self.compare(), "2")
+        for group in ("(30,60]", "(60,120]", "unknown", ">120"):
+            self.assertEqual(default[group]["n_forecasts"], "1")
+            self.assertEqual(default[group]["n_common"], "0")
+            self.assertEqual(default[group]["mae_iv_pp"], "")
+        self.assertEqual(default["all"]["n_common"], "2")
+        custom = self.buckets(self.compare("--age-bounds", "15", "120"), "2")
+        self.assertEqual(custom["(15,120]"]["n_forecasts"], "2")
+        self.assertEqual(custom["all"], default["all"])
+        for row, age in zip(forecasts, (60 * NS, 60 * NS + 1)):
+            row.update(observation_age_ns=age, last_observation_ts_ns=row["request_ts_ns"] - age)
+        for directory in (self.a, self.b):
+            write_tsv(directory / "forecasts.tsv", forecasts)
+        groups = self.buckets(self.compare())
+        self.assertAlmostEqual(float(groups["(30,60]"]["mae_iv_pp"]), 1)
+        self.assertAlmostEqual(float(groups["(60,120]"]["mae_iv_pp"]), 3)
+
+    def test_session_uses_market_date(self):
+        for directory in (self.a, self.b):
+            path = directory / "manifest.json"
+            path.write_text(path.read_text().replace("'UTC'", "'Asia/Tokyo'"))
+        self.assertEqual({row["session"] for row in self.compare()}, {"all", "2026-05-29"})
+
+    def test_reject_duplicate_coordinates_and_invalid_bounds(self):
+        self.compare("--age-bounds", "30", "30", error="age-bounds")
+        self.compare("--age-bounds", "0", error="age-bounds")
+        _, _, forecasts, scores = self.tables
+        for name, rows in (("forecasts", forecasts), ("scores", scores)):
+            rows.append(dict(rows[0], forecast_id=9))
+            write_tsv(self.b / f"{name}.tsv", rows)
+        self.compare(error="duplicate")
+
+    def test_nanosecond_shift_leaves_no_common_error(self):
+        iv_slot(self.b, offset=1)
+        for row in self.compare():
+            self.assertEqual(row["n_common"], "0")
+            for name in ("mae_iv_pp", "rmse_iv_pp", "bias_iv_pp", "baseline_mae_iv_pp", "mae_iv_pp_no_reuse"):
+                self.assertEqual(row[name], "")
+
+    def test_reject_different_facts_even_if_another_slot_refused(self):
+        third = self.a.parent / "3"
+        _, _, forecasts, scores = iv_slot(third)
+        forecasts[0].update(status="stale", model_status="stale", consumer_status="model_refusal",
+                            predicted_iv="", model_prediction="")
+        scores[0].update(target_observation_id="", score_status="stale", actual_iv="", reused_origin="",
+                         fact_ts_ns="", fact_available_ts_ns="")
+        write_tsv(third / "forecasts.tsv", forecasts)
+        write_tsv(third / "scores.tsv", scores)
+        result = self.compare(third=third)
+        first, last = (self.buckets(result, slot)["all"] for slot in ("1", "3"))
+        self.assertEqual((first["n_scored"], last["n_scored"]), ("2", "1"))
+        for row in (first, last):
+            self.assertEqual(row["n_common"], "1")
+            self.assertAlmostEqual(float(row["mae_iv_pp"]), 3)
+        _, observations, _, scores = self.tables
+        observations[1]["iv_mid"] = scores[0]["actual_iv"] = scores[1]["baseline_predicted_iv"] = ".241"
+        write_tsv(self.b / "observations.tsv", observations)
+        write_tsv(self.b / "scores.tsv", scores)
+        self.compare(third=third, error="different facts")
+
+    def test_reject_incompatible_conditions(self):
+        manifest = slot_manifest("iv", "a")
+        for old, new in (("'future'", "'other'"), ("md_lag_ns = 0", "md_lag_ns = 1"),
+                         ("delta_ns = 30000000", "delta_ns = 1"), ("open_minute = 0", "open_minute = 5")):
+            with self.subTest(field=old):
+                changed = dict(manifest, provenance=manifest["provenance"].replace(old, new))
+                (self.b / "manifest.json").write_text(json.dumps(changed))
+                self.compare(error="incompatible")
+        (self.b / "manifest.json").write_text(json.dumps(manifest))
+        instruments = self.tables[0]
+        instruments[0]["strike"] = "101"
+        write_tsv(self.b / "instruments.tsv", instruments)
+        self.compare(error="incompatible")
+
+    def test_consumer_restriction_alongside_model_refusal(self):
+        _, _, forecasts, scores = self.tables
+        forecasts[2].update(consumer_status="invalid_observation", status="invalid_observation")
+        scores[2].update(score_status="invalid_observation")
+        write_tsv(self.b / "forecasts.tsv", forecasts)
+        write_tsv(self.b / "scores.tsv", scores)
+        row = self.buckets(self.compare(), "2")["(0,30]"]
+        self.assertEqual(json.loads(row["model_refusals"]), {"stale": 1})
+        self.assertEqual(json.loads(row["consumer_refusals"]), {"interval_mismatch": 1})
+        self.assertEqual(json.loads(row["consumer_status_counts"]), {"invalid_observation": 1, "interval_mismatch": 1})
+        self.assertEqual((row["n_forecasts"], row["n_available"], row["n_issued"]), ("2", "1", "0"))
+
+    def test_reject_inconsistent_request_metadata(self):
+        forecasts = self.tables[2]
+        for field, value, reason in (
+                ("request_ts_ns", START + 1, "request_ts_ns"),
+                ("model_target_ts_ns", START + 60 * NS + 1, "model forecast interval"),
+                ("model_prediction", ".24", "accepted prediction"),
+                ("consumer_status", "model_refusal", "forecast status"),
+                ("observation_age_ns", 1, "observation age")):
+            with self.subTest(field=field):
+                rows = [dict(forecasts[0], **{field: value}), *forecasts[1:]]
+                write_tsv(self.b / "forecasts.tsv", rows)
+                self.compare(error=reason)
+
+    def test_reject_incomplete_or_incompatible_manifest(self):
+        for overrides, reason in (
+                ({"schema_version": True}, "schema"),
+                ({"iv_units": "percent"}, "units"),
+                ({"target_matching": "nearest"}, "target_matching"),
+                ({"horizons_seconds": [120]}, "target time"),
+                ({"models": [{"id": "a"}, {"id": "b"}]}, "one research model"),
+                ({"provenance": ""}, "provenance")):
+            with self.subTest(overrides=overrides):
+                manifest = slot_manifest("iv", "a", **overrides)
+                (self.b / "manifest.json").write_text(json.dumps(manifest))
+                self.compare(error=reason)
+
+    def test_reject_malformed_iv_journals(self):
+        for table, index, field, value, reason in (
+                ("scores", 0, "reused_origin", "1", "reused_origin"),
+                ("scores", 0, "fact_ts_ns", START + 60 * NS - 1, "fact times"),
+                ("scores", 0, "fact_available_ts_ns", START + 60 * NS - 1, "fact times"),
+                ("scores", 0, "fact_available_ts_ns", START + 60 * NS + 1, "fact times"),
+                ("scores", 0, "target_observation_id", 1, "target observation"),
+                ("scores", 0, "baseline_predicted_iv", ".201", "baseline"),
+                ("scores", 0, "actual_iv", "NaN", "fact"),
+                ("scores", 2, "score_status", "scored", "score status"),
+                ("observations", 1, "underlying_quote_age_ms", "120000.000001", "fact"),
+                ("observations", 1, "valid_until_ns", START + 60 * NS, "fact"),
+                ("observations", 1, "underlying_id", "G", "underlying"),
+                ("forecasts", 1, "origin_observation_id", 1, "origin observation")):
+            with self.subTest(field=field):
+                rows = iv_slot(self.b)[("instruments", "observations", "forecasts", "scores").index(table)]
+                rows[index][field] = value
+                write_tsv(self.b / f"{table}.tsv", rows)
+                with self.assertRaisesRegex(ValueError, reason):
+                    list(report.iv_points(self.b, slot_manifest("iv", "a")))
 
 
 if __name__ == "__main__":

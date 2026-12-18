@@ -11,12 +11,15 @@ reported errors are percentage points. Times in the report are explicitly UTC.
 import argparse
 from collections import Counter, defaultdict
 import csv
+from dataclasses import dataclass
+from datetime import datetime
 import html
 import json
 import math
 from pathlib import Path
 import statistics
 import sys
+from zoneinfo import ZoneInfo
 
 
 NS = 1_000_000_000
@@ -97,6 +100,303 @@ def horizon_seconds(value):
         raise argparse.ArgumentTypeError("use a positive duration, e.g. 300, 5m or 1h") from error
 
 
+def load_iv_tables(directory, required=REQUIRED):
+    instruments = indexed(read_rows(directory, "instruments", required), "option_id", "instruments")
+    observations = indexed(read_rows(directory, "observations", required), "observation_id", "observations")
+    forecasts = indexed(read_rows(directory, "forecasts", required), "forecast_id", "forecasts")
+    scores = indexed(read_rows(directory, "scores", required), "forecast_id", "scores")
+    unknown_scores = scores.keys() - forecasts.keys()
+    if unknown_scores:
+        raise ValueError(f"scores reference unknown forecasts: {next(iter(unknown_scores))}")
+    for observation in observations.values():
+        observation["ts_ns"] = integer(observation["ts_ns"], "observation ts_ns")
+        if observation["option_id"] not in instruments:
+            raise ValueError(f"observation references unknown option: {observation['option_id']}")
+        for key in ("iv_mid", "iv_bid", "iv_ask", "option_quote_age_ms", "underlying_quote_age_ms"):
+            observation[key] = nonnegative(observation[key])
+    return instruments, observations, forecasts, scores
+
+
+COMPARISON_COLUMNS = {
+    "request_ts_ns", "last_observation_ts_ns", "observation_age_ns", "model_origin_ts_ns",
+    "model_target_ts_ns", "model_status", "consumer_status", "model_prediction",
+}
+
+
+@dataclass(frozen=True)
+class ComparisonPoint:
+    contract: tuple
+    origin: int
+    horizon: int
+    target: int
+    forecast: dict
+    score: dict
+    predicted: float | None
+    actual: float | None
+    fact: tuple | None
+    baseline: float | None = None
+    reused: bool = False
+
+
+def add_comparison_arguments(parser):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--run", type=Path, help="single estimator journal directory")
+    source.add_argument("--compare", nargs="+", type=Path, metavar="DIR",
+                        help="compare two or more research journals in argument order; --output selects a TSV")
+    parser.add_argument("--age-bounds", nargs="+", type=int, metavar="SECONDS",
+                        help="inclusive positive upper bounds for observation age (default: 30 60 120); zero is separate")
+
+
+def comparison_settings(manifest, kind):
+    """Match the Open inputs and fact policy, ignoring paths of outputs and model-specific parameters."""
+    import tomllib
+    if (type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1 or
+            manifest["timestamp_units"] != "unix_nanoseconds"):
+        raise ValueError("incompatible schema or timestamp units")
+    iv = kind == "iv"
+    target, units = (("same_option_future_iv", "fraction") if iv else
+                     ("future_integrated_variance", "squared_log_return"))
+    if manifest["target"] != target or manifest["iv_units" if iv else "units"] != units:
+        raise ValueError(f"incompatible target or units for {kind}")
+    if len(manifest["models"]) != 1 or not manifest["models"][0]["id"]:
+        raise ValueError("expected one research model or ensemble per slot")
+    rules = (("horizon_clock", "target_matching", "invalid_observation_policy") if iv else
+             ("grid", "session_policy", "gap_policy"))
+    fields = (*rules, "sample_seconds", "forecast_seconds", "max_quote_age_seconds")
+    settings = {name: manifest[name] for name in fields}
+    if not all(settings[name] for name in rules):
+        raise ValueError("missing fact policy")
+    for field in ("sample_seconds", "forecast_seconds", "max_quote_age_seconds"):
+        if type(settings[field]) is not int or settings[field] < (0 if field == "max_quote_age_seconds" else 1):
+            raise ValueError(f"invalid {field}")
+    horizons = manifest["horizons_seconds"]
+    if not isinstance(horizons, list) or not horizons or any(type(h) is not int or h <= 0 for h in horizons):
+        raise ValueError("invalid horizons_seconds")
+    # EstimatorFeed writes unquoted metadata lines followed by effective TOML.
+    source = manifest["provenance"]
+    for tag in (("source_revision", "raw_iv_model", "discount") if iv else ("source_revision", "raw_rv_price")):
+        line, _, source = source.partition("\n")
+        key, _, value = line.partition("=")
+        if key != tag or not value:
+            raise ValueError(f"incompatible provenance: missing {tag}")
+        settings[tag] = value
+    config = tomllib.loads(source)
+    if config["run"]["task"] != "estimator" or config["estimator"]["target"] != kind:
+        raise ValueError("incompatible run.task or estimator.target")
+    for name in ("fut_dataset", "opt_dataset", "class_code", "tick_size", "step_ns", "md_lag_ns",
+                 "delta_ns", "market_time"):
+        settings[name] = config[name]
+    if not settings["fut_dataset"] or not settings["opt_dataset"]:
+        raise ValueError("missing dataset source")
+    for name in ("timezone", "open_minute", "close_minute", "weekdays_only", "closed_dates"):
+        if name not in settings["market_time"]:
+            raise ValueError(f"missing market_time.{name}")
+    start = config["estimator"].get("start", "cold")
+    if start not in ("cold", "resume"):
+        raise ValueError("invalid estimator.start")
+    return settings, start == "resume"
+
+
+def check_request(point, model, horizons):
+    row = point.forecast
+    if (row["estimator_id"] != model or point.horizon not in horizons or
+            point.origin + point.horizon * NS != point.target):
+        raise ValueError("incompatible estimator ID or target time")
+    request = integer(row["request_ts_ns"], "request_ts_ns")
+    if request != point.origin:
+        raise ValueError("request_ts_ns disagrees with journal origin")
+    last = row["last_observation_ts_ns"]
+    age = row["observation_age_ns"]
+    if bool(last) != bool(age) or (last and request - integer(last, "last_observation_ts_ns") !=
+                                  integer(age, "observation_age_ns")):
+        raise ValueError("inconsistent observation age")
+    available = row["model_status"] == "ok"
+    accepted = row["consumer_status"] == "accepted"
+    if not row["model_status"] or not row["consumer_status"] or not row["status"]:
+        raise ValueError("missing forecast status")
+    if available != (nonnegative(row["model_prediction"]) is not None) or (
+            accepted != (row["status"] == "ok") or accepted != (point.predicted is not None)):
+        raise ValueError("inconsistent forecast status or model prediction")
+    if accepted:
+        if not available or float(row["model_prediction"]) != point.predicted:
+            raise ValueError("inconsistent accepted prediction")
+        if (integer(row["model_origin_ts_ns"], "model_origin_ts_ns") != point.origin or
+                integer(row["model_target_ts_ns"], "model_target_ts_ns") != point.target):
+            raise ValueError("incompatible model forecast interval")
+    elif row["consumer_status"] == "model_refusal":
+        if available or row["status"] != row["model_status"]:
+            raise ValueError("inconsistent model refusal")
+    elif row["status"] != row["consumer_status"]:
+        raise ValueError("inconsistent consumer refusal")
+
+
+def age_bucket(row, bounds):
+    if not row["observation_age_ns"]:
+        return "unknown"
+    age = int(row["observation_age_ns"])
+    if age == 0:
+        return "0"
+    lower = 0
+    for upper in bounds:
+        if age <= upper * NS:
+            return f"({lower},{upper}]"
+        lower = upper
+    return f">{lower}"
+
+
+def error_metrics(points, kind):
+    scale, suffix = (100, "iv_pp") if kind == "iv" else (1, "variance")
+    errors = [(p.predicted - p.actual) * scale for p in points]
+    # Squaring an already small variance error can underflow even if its
+    # root mean square is representable. Normalize before squaring.
+    peak = max(map(abs, errors), default=None)
+    rmse = peak * math.sqrt(statistics.fmean((e / peak) ** 2 for e in errors)) if peak else peak
+    return {
+        f"mae_{suffix}": statistics.fmean(map(abs, errors)) if errors else None,
+        f"rmse_{suffix}": rmse,
+        f"bias_{suffix}": statistics.fmean(errors) if errors else None,
+    }
+
+
+def iv_comparison(points):
+    def baseline(sample):
+        return statistics.fmean(abs(p.baseline - p.actual) * 100 for p in sample) if sample else None
+
+    fresh = [p for p in points if not p.reused]
+    return {
+        "baseline_mae_iv_pp": baseline(points),
+        "n_reused": len(points) - len(fresh),
+        "reused_fraction": (len(points) - len(fresh)) / len(points) if points else None,
+        "n_common_no_reuse": len(fresh),
+        **{f"{key}_no_reuse": value for key, value in error_metrics(fresh, "iv").items()},
+        "baseline_mae_iv_pp_no_reuse": baseline(fresh),
+    }
+
+
+def rv_comparison(points, qlike_indices):
+    return {
+        "n_zero_actual": sum(p.actual == 0 for p in points),
+        "n_common_qlike": len(qlike_indices),
+        "qlike": statistics.fmean(math.log(points[i].predicted) + points[i].actual / points[i].predicted
+                                  for i in qlike_indices) if qlike_indices else None,
+    }
+
+
+def comparison_rows(kind, slots, instrument, horizon, session, bucket, samples):
+    # Compute membership once for the whole selection, before reporting any slot.
+    scored = [{key for key, p in sample.items() if p.actual is not None} for sample in samples]
+    common = sorted(set.intersection(*scored))
+    qlike_indices = []
+    if kind == "rv":
+        for i, key in enumerate(common):
+            if all(s[key].predicted > 0 and math.isfinite(s[key].actual / s[key].predicted) for s in samples):
+                qlike_indices.append(i)
+
+    for index, ((directory, model), sample) in enumerate(zip(slots, samples, strict=True)):
+        n = len(sample)
+        model_losses = Counter(p.forecast["model_status"] for p in sample.values()
+                               if p.forecast["model_status"] != "ok")
+        consumer_losses = Counter(p.forecast["consumer_status"] for p in sample.values()
+                                  if p.forecast["model_status"] == "ok" and p.predicted is None)
+        # A consumer restriction can also coincide with a model refusal.
+        consumers = Counter(p.forecast["consumer_status"] for p in sample.values())
+        scores = Counter(p.score["score_status"] for p in sample.values())
+        available = n - model_losses.total()
+        issued = available - consumer_losses.total()
+        checked = len(scored[index])
+        points = [sample[key] for key in common]
+        yield {
+            "slot": index + 1, "journal": str(directory), "estimator_id": model,
+            "instrument": instrument, "horizon_seconds": horizon, "session": session, "age_bucket": bucket,
+            "n_forecasts": n, "n_available": available, "n_issued": issued, "n_scored": checked,
+            "available_fraction": available / n if n else None, "issued_fraction": issued / n if n else None,
+            "valid_fraction": checked / n if n else None,
+            "n_model_refusals": model_losses.total(), "n_consumer_refusals": consumer_losses.total(),
+            "model_refusals": json.dumps(model_losses, sort_keys=True),
+            "consumer_refusals": json.dumps(consumer_losses, sort_keys=True),
+            "consumer_status_counts": json.dumps(consumers, sort_keys=True),
+            "score_status_counts": json.dumps(scores, sort_keys=True),
+            "n_common": len(common),
+            **error_metrics(points, kind),
+            **(iv_comparison(points) if kind == "iv" else rv_comparison(points, qlike_indices)),
+        }
+
+
+def compare_journals(args, kind, load_points):
+    bounds = args.age_bounds or [30, 60, 120]
+    if bounds[0] <= 0 or sorted(set(bounds)) != bounds:
+        raise ValueError("--age-bounds requires strictly increasing positive seconds")
+    if len(args.compare) < 2 or len(set(d.resolve() for d in args.compare)) != len(args.compare):
+        raise ValueError("--compare requires at least two distinct journal directories")
+    if args.estimators:
+        raise ValueError("select slots by directory with --compare, without --estimators")
+    selected = args.option_id if kind == "iv" else args.future_id
+    slots, contracts, facts = [], {}, {}
+    samples = defaultdict(lambda: [{} for _ in args.compare])
+    for index, directory in enumerate(args.compare):
+        try:
+            manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+            settings, resumed = comparison_settings(manifest, kind)
+            if index == 0:
+                reference = settings
+                zone = ZoneInfo(settings["market_time"]["timezone"])
+            elif differences := [name for name in reference if reference[name] != settings[name]]:
+                raise ValueError("incompatible conditions: " + ", ".join(differences))
+            model = manifest["models"][0]["id"]
+            slots.append((directory, model))
+            for p in load_points(directory, manifest, resumed=resumed):
+                instrument = p.contract[0]
+                if (selected is not None and instrument != selected) or (args.horizon and p.horizon != args.horizon):
+                    continue
+                if kind == "rv" and ((args.from_ns is not None and p.origin < args.from_ns) or
+                                     (args.until_ns is not None and p.target >= args.until_ns)):
+                    continue
+                if contracts.setdefault(instrument, p.contract) != p.contract:
+                    raise ValueError(f"incompatible contract for {instrument}")
+                check_request(p, model, manifest["horizons_seconds"])
+                key = (instrument, p.horizon, p.origin, p.target)
+                sample = samples[instrument, p.horizon][index]
+                if p.origin in sample:
+                    raise ValueError(f"duplicate forecast at {key}")
+                sample[p.origin] = p
+                if p.actual is not None:
+                    # Even when a third slot has no score, two conflicting facts are an error.
+                    fact = (p.fact, p.actual, p.baseline, p.reused)
+                    if facts.setdefault(key, fact) != fact:
+                        raise ValueError(f"different facts at {key}")
+        except (KeyError, ValueError, TypeError, IndexError, AttributeError) as error:
+            raise ValueError(f"{directory}: {error}") from error
+    if not samples:
+        raise ValueError("no forecasts for the selected comparison")
+
+    for (instrument, horizon), series in sorted(samples.items()):
+        yield from comparison_rows(kind, slots, instrument, horizon, "all", "all", series)
+        slices = defaultdict(lambda: [{} for _ in slots])
+        for i, sample in enumerate(series):
+            for origin, point in sample.items():
+                day = datetime.fromtimestamp(origin // NS, zone).date().isoformat()
+                slices[day, "all"][i][origin] = point
+                slices["all", age_bucket(point.forecast, bounds)][i][origin] = point
+        for (day, age), subset in sorted(slices.items()):
+            yield from comparison_rows(kind, slots, instrument, horizon, day, age, subset)
+
+
+def compare_slots(args, kind, load_points):
+    output = args.output or Path(f"{kind}_comparison.tsv")
+    try:
+        rows = list(compare_journals(args, kind, load_points))
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]), delimiter="\t", lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+    except (OSError, ValueError, csv.Error, OverflowError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(f"{kind.upper()} comparison: {output} ({len(rows)} rows)")
+    return 0
+
+
 def load_run(directory, option_id=None, horizon=None, estimators=None):
     with (directory / "manifest.json").open(encoding="utf-8") as stream:
         manifest = json.load(stream)
@@ -104,25 +404,13 @@ def load_run(directory, option_id=None, horizon=None, estimators=None):
         raise ValueError("manifest.json must contain an object")
     if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
         raise ValueError("unsupported estimator manifest schema_version; expected 1")
-    instruments = indexed(read_rows(directory, "instruments"), "option_id", "instruments")
-    observations = indexed(read_rows(directory, "observations"), "observation_id", "observations")
-    forecasts = indexed(read_rows(directory, "forecasts"), "forecast_id", "forecasts")
-    scores = indexed(read_rows(directory, "scores"), "forecast_id", "scores")
-    unknown_scores = scores.keys() - forecasts.keys()
-    if unknown_scores:
-        raise ValueError(f"scores reference unknown forecasts: {next(iter(unknown_scores))}")
+    instruments, observations, forecasts, scores = load_iv_tables(directory)
     available_models = sorted({row["estimator_id"] for row in forecasts.values()})
     models = list(dict.fromkeys(estimators or available_models))
     if estimators and set(models) - set(available_models):
         raise ValueError("unknown estimators: " + ", ".join(sorted(set(models) - set(available_models))))
     if option_id is not None and option_id not in instruments:
         raise ValueError(f"unknown option_id: {option_id}")
-    for observation in observations.values():
-        observation["ts_ns"] = integer(observation["ts_ns"], "observation ts_ns")
-        if observation["option_id"] not in instruments:
-            raise ValueError(f"observation references unknown option: {observation['option_id']}")
-        for key in ("iv_mid", "iv_bid", "iv_ask", "option_quote_age_ms", "underlying_quote_age_ms"):
-            observation[key] = nonnegative(observation[key])
     points = []
     seen = set()
     for forecast in forecasts.values():
@@ -183,6 +471,113 @@ def load_run(directory, option_id=None, horizon=None, estimators=None):
     market.sort(key=lambda row: (row["option_id"], row["ts_ns"]))
     return {"manifest": manifest, "instruments": [instruments[key] for key in sorted(selected_options)],
             "observations": market, "points": points, "models": models}
+
+
+def iv_fresh(row, target, max_age):
+    remaining = max_age - (target - row["ts_ns"])
+    close = integer(row["valid_until_ns"], "valid_until_ns")
+    return (row["status"] == "ok" and row["iv_mid"] is not None and (not close or target < close)
+            and all(row[name] is not None and row[name] <= remaining / 1_000_000
+                    for name in ("option_quote_age_ms", "underlying_quote_age_ms")))
+
+
+def iv_points(directory, manifest, *, resumed=False):
+    """Resolve journal-local identifiers and validate the latest IV at each target."""
+    required = {
+        "instruments": REQUIRED["instruments"] | {"expiry_ns"},
+        "observations": REQUIRED["observations"] | {"underlying_id", "valid_until_ns"},
+        "forecasts": REQUIRED["forecasts"] | COMPARISON_COLUMNS,
+        "scores": REQUIRED["scores"] | {"reused_origin", "fact_ts_ns", "fact_available_ts_ns"},
+    }
+    instruments, observations, forecasts, scores = load_iv_tables(directory, required)
+    if scores.keys() != forecasts.keys():
+        raise ValueError("scores and forecasts must have the same forecast IDs")
+    contracts = {}
+    for option, row in instruments.items():
+        strike = nonnegative(row["strike"])
+        if not row["symbol"] or not strike or row["right"] not in ("C", "P"):
+            raise ValueError(f"invalid IV contract metadata for {option}")
+        contracts[option] = (row["symbol"], row["underlying_id"], integer(row["expiry"], "expiry", 1),
+                             strike, row["right"], integer(row["expiry_ns"], "expiry_ns", 1))
+
+    # Invalid snapshots also supersede the previous measurement.
+    previous = None
+    # Settle runs for all options even after one disappeared from the feed.
+    latest = max((row["ts_ns"] for row in observations.values()), default=0)
+    for row in sorted(observations.values(), key=lambda obs: (obs["option_id"], obs["ts_ns"])):
+        option = row["option_id"]
+        underlying = row["underlying_id"]
+        if (row["status"] == "ok" and not underlying) or (underlying and underlying != contracts[option][1]):
+            raise ValueError(f"invalid underlying in IV observation {row['observation_id']}")
+        if previous and previous["option_id"] == option:
+            if previous["ts_ns"] == row["ts_ns"]:
+                raise ValueError(f"duplicate observation for {option} at {row['ts_ns']}")
+            previous["next_ns"] = row["ts_ns"]
+        previous = row
+
+    max_age = manifest["max_quote_age_seconds"] * NS
+    for fid, row in forecasts.items():
+        option = row["option_id"]
+        origin = integer(row["origin_ts_ns"], "origin_ts_ns")
+        target = integer(row["target_ts_ns"], "target_ts_ns")
+        horizon = integer(row["horizon_seconds"], "horizon_seconds", 1)
+        start = observations.get(row["origin_observation_id"])
+        if not start or start["option_id"] != option or start["ts_ns"] != origin:
+            raise ValueError(f"forecast {fid}: invalid IV origin observation")
+        contract = contracts[option]
+        predicted = nonnegative(row["predicted_iv"])
+        score = scores[fid]
+        status = score["score_status"]
+        baseline = nonnegative(score["baseline_predicted_iv"])
+        if row["status"] == "ok":
+            if predicted is None or status not in {"scored", "missing_target_quote", "session_closed",
+                                                   "unfinished_horizon"}:
+                raise ValueError(f"forecast {fid}: inconsistent issued IV forecast or score status")
+            if target >= contract[-1] or not iv_fresh(start, origin, max_age) or baseline != start["iv_mid"]:
+                raise ValueError(f"forecast {fid}: invalid IV expiry, origin observation or baseline")
+        else:
+            expected = "model_not_ready" if row["status"] == "warmup" else row["status"]
+            if row["predicted_iv"] or status != expected:
+                raise ValueError(f"forecast {fid}: inconsistent rejected IV forecast or score status")
+
+        # Settle records the latest candidate even when MatchIv rejects it.
+        candidate = observations.get(score["target_observation_id"])
+        if status == "unfinished_horizon" and latest >= target:
+            raise ValueError(f"forecast {fid}: unfinished IV horizon already reached")
+        if row["status"] == "ok" and status != "unfinished_horizon":
+            if (not candidate or candidate["option_id"] != option or candidate["ts_ns"] > target
+                    or candidate.get("next_ns", target + 1) <= target):
+                raise ValueError(f"forecast {fid}: invalid IV target observation")
+            close = integer(candidate["valid_until_ns"], "valid_until_ns")
+            if close and target >= close:
+                expected = "session_closed"
+            elif iv_fresh(candidate, target, max_age):
+                expected = "scored"
+            else:
+                expected = "missing_target_quote"
+            if status != expected:
+                raise ValueError(f"forecast {fid}: invalid IV fact status {status}, expected {expected}")
+        elif score["target_observation_id"] or status == "scored":
+            raise ValueError(f"forecast {fid}: unexpected IV target observation")
+        actual = fact = None
+        reused = False
+        if status == "scored":
+            actual = nonnegative(score["actual_iv"])
+            if actual != candidate["iv_mid"]:
+                raise ValueError(f"forecast {fid}: invalid IV fact or target observation")
+            stamp = integer(score["fact_ts_ns"], "fact_ts_ns")
+            available = integer(score["fact_available_ts_ns"], "fact_available_ts_ns")
+            # Finish can settle the last horizon without a subsequent snapshot.
+            settled = target if stamp == target else candidate.get("next_ns")
+            if stamp != candidate["ts_ns"] or available < target or (settled is not None and available != settled):
+                raise ValueError(f"forecast {fid}: invalid IV fact times")
+            reused = row["origin_observation_id"] == score["target_observation_id"]
+            if score["reused_origin"] != str(int(reused)):
+                raise ValueError(f"forecast {fid}: inconsistent reused_origin")
+            fact = (actual, stamp, available)
+        elif any(score[field] for field in ("actual_iv", "reused_origin", "fact_ts_ns", "fact_available_ts_ns")):
+            raise ValueError(f"forecast {fid}: unexpected IV fact for {status}")
+        yield ComparisonPoint(contract, origin, horizon, target, row, score, predicted, actual, fact, baseline, reused)
 
 
 def percentile(values, quantile):
@@ -455,12 +850,16 @@ def write_report(path, run, metrics, run_label):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--run", required=True, type=Path, help="directory containing manifest.json and estimator TSV files")
+    add_comparison_arguments(parser)
     parser.add_argument("--option-id", help="exact option_id; default: all options with forecasts")
     parser.add_argument("--horizon", type=horizon_seconds, help="forecast horizon, e.g. 5m, 30m, 1h or seconds")
     parser.add_argument("--estimators", nargs="+", help="model IDs; common cohort uses exactly these models")
-    parser.add_argument("--output", type=Path, help="offline HTML; default: <run>/report/index.html")
+    parser.add_argument("--output", type=Path, help="comparison TSV or offline HTML (default for --run: <run>/report/index.html)")
     args = parser.parse_args(argv)
+    if args.compare is not None:
+        return compare_slots(args, "iv", iv_points)
+    if args.age_bounds is not None:
+        parser.error("--age-bounds requires --compare")
     output = args.output or args.run / "report/index.html"
     try:
         run = load_run(args.run, args.option_id, args.horizon, args.estimators)
