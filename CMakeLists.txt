@@ -274,6 +274,10 @@ find_package(Python3 3.11 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME estimator_report
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/estimator_report_test.py)
+  add_test(NAME estimator_sessions
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/estimator_sessions_test.py)
+  add_test(NAME estimator_experiment
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/estimator_experiment_test.py)
   add_test(NAME rv_fit
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/rv_fit_test.py $<TARGET_FILE:fit_rv>)
   add_test(NAME rv_fit_learning
