@@ -180,6 +180,8 @@ struct PopulationConfig {
 // Resolves estimator.model_id after inheritance, including for single-slot
 // configs. Each run.task = "estimator" slot must select exactly one model.
 [[nodiscard]] PopulationConfig LoadPopulationConfig(const std::string& path);
+// Also called by RunFeed for programmatically constructed populations.
+void ValidateEstimatorPaths(const std::vector<Config>& slots);
 void WritePopulationConfig(std::ostream& out, const PopulationConfig& population);
 
 }  // namespace te

@@ -1,6 +1,7 @@
 #include "estimator/evaluator.hpp"
 
 #include "common/time.hpp"
+#include "estimator/checkpoint.hpp"
 #include "estimator/journal.hpp"
 #include "estimator/rv_journal.hpp"
 
@@ -47,6 +48,33 @@ Evaluation Check(std::uint64_t request, std::uint64_t target, const ForecastResu
 }
 
 }  // namespace
+
+void Evaluator::Checkpoint(checkpoint::Archive& archive, std::optional<std::uint64_t> last_sample,
+                           int forecast_seconds) {
+    archive.Field("last_request_ns", request_);
+    archive.Require(request_.has_value() == last_sample.has_value() &&
+        (!request_ || (*request_ <= *last_sample && *last_sample <= archive.Time() &&
+                       *last_sample - *request_ < forecast_seconds * kNanosecondsPerSecond)),
+        "invalid journal request time");
+}
+
+void RvTargets::Pending::Checkpoint(checkpoint::Archive& archive) {
+    archive.Field("id", id);
+    archive.Field("origin_variance", origin_variance);
+    archive.Field("predicted", predicted);
+}
+
+void RvTargets::Checkpoint(checkpoint::Archive& archive) {
+    archive.Field("variance", variance_);
+    archive.Field("pending", pending_);
+    archive.Require(variance_ >= 0, "invalid RV target variance");
+    for (const auto& [target, forecasts] : pending_) {
+        archive.Require(target > archive.Time() && !forecasts.empty(), "invalid pending RV target");
+        for (const auto& forecast : forecasts)
+            archive.Require(forecast.origin_variance >= 0 && forecast.origin_variance <= variance_ &&
+                            forecast.predicted >= 0, "invalid pending RV forecast");
+    }
+}
 
 bool Evaluator::Due(std::uint64_t now, int forecast_seconds) {
     if (request_ && (now <= *request_ || now - *request_ < forecast_seconds * kNanosecondsPerSecond)) return false;

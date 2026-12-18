@@ -19,6 +19,18 @@ bool Identifier(const std::string& value) {
 }  // namespace
 
 std::expected<void, std::string> ValidateEstimatorSettings(const EstimatorSettings& settings) {
+    if (settings.start != "cold" && settings.start != "resume")
+        return std::unexpected("estimator.start must be cold or resume");
+    if (settings.learning == "adaptive")
+        return std::unexpected("estimator.learning adaptive requires an online adapter unavailable in listen");
+    if (settings.learning != "frozen")
+        return std::unexpected("estimator.learning must be frozen or adaptive");
+    if ((settings.start == "resume") != !settings.checkpoint_in.empty())
+        return std::unexpected("estimator.checkpoint_in is required only for start = resume");
+    if (settings.checkpoint_in.contains('\0') || settings.checkpoint_out.contains('\0'))
+        return std::unexpected("estimator checkpoint paths cannot contain NUL");
+    if (!settings.checkpoint_in.empty() && settings.checkpoint_in == settings.checkpoint_out)
+        return std::unexpected("estimator.checkpoint_in and checkpoint_out must be distinct");
     if (settings.sample_seconds <= 0 || settings.forecast_seconds <= 0 || settings.max_quote_age_seconds < 0)
         return std::unexpected("estimator sampling/forecast seconds must be positive and max quote age nonnegative");
     if (settings.forecast_seconds % settings.sample_seconds != 0)

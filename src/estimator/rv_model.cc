@@ -1,6 +1,7 @@
 #include "estimator/rv_model.hpp"
 
 #include "estimator/adapter.hpp"
+#include "estimator/checkpoint.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -8,6 +9,7 @@
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace te {
@@ -41,6 +43,46 @@ std::array<double, 2> LagWeights(const std::vector<double>& parameters) {
     return weights;
 }
 
+// A recursive filter can overflow on finite input (notably the standardized
+// shock in EGARCH). Preserve its refusal until the model's normal gap reset.
+// The JSON archive and all input/parameter fields still require finite numbers.
+void RecursiveValue(checkpoint::Archive archive, double& value, bool has_observation) {
+    std::string state = std::isfinite(value) ? "finite" : std::isnan(value) ? "nan" :
+                        value < 0 ? "-inf" : "+inf";
+    archive.Field("state", state);
+    if (state == "finite") {
+        archive.Field("value", value);
+        return;
+    }
+    archive.Require(has_observation, "nonfinite filter state before first observation");
+    if (!archive.Loading()) return;
+    if (state == "nan") value = std::numeric_limits<double>::quiet_NaN();
+    else if (state == "+inf") value = std::numeric_limits<double>::infinity();
+    else if (state == "-inf") value = -std::numeric_limits<double>::infinity();
+    else archive.Require(false, "invalid numerical filter state");
+}
+
+void WindowState(checkpoint::Archive archive, RollingVariance& window) {
+    auto state = window.SnapshotCount();
+    archive.Field("squares", state.squares);
+    archive.Field("next", state.next);
+    if (archive.Loading()) archive.Require(window.RestoreCount(state), "invalid RV count window");
+}
+
+void EwmaState(checkpoint::Archive archive, EwmaVolatility& ewma, int min_count, int observed) {
+    auto state = ewma.Snapshot();
+    archive.Field("variance", state.variance);
+    archive.Field("warmup_sum", state.warmup_sum);
+    archive.Field("count", state.count);
+    archive.Field("ready", state.ready);
+    archive.Require(state.variance >= 0 && state.warmup_sum >= 0 && state.count >= 0 &&
+                    state.ready == (state.count >= min_count) &&
+                    (ewma.lambda() == 0 ? state.count == 0 :
+                     std::min(state.count, min_count) == std::min(observed, min_count)),
+                    "invalid RV EWMA history");
+    if (archive.Loading()) ewma.Restore(state);
+}
+
 }  // namespace
 
 HarVarianceWindows::HarVarianceWindows(std::span<const int> windows_seconds, int sample_seconds) {
@@ -50,6 +92,17 @@ HarVarianceWindows::HarVarianceWindows(std::span<const int> windows_seconds, int
 
 void HarVarianceWindows::OnGap() {
     for (std::size_t i = 0; i < windows_.size(); ++i) windows_[i].ConfigureCount(steps_[i]);
+}
+
+void HarVarianceWindows::Checkpoint(checkpoint::Archive& archive, int observed, int min_observations) {
+    WindowState(archive.Object("short"), windows_[0]);
+    WindowState(archive.Object("medium"), windows_[1]);
+    WindowState(archive.Object("long"), windows_[2]);
+    const auto count = windows_.back().count();
+    archive.Require(std::min(count, min_observations) == std::min(observed, steps_.back()),
+                    "inconsistent HAR observation count");
+    for (std::size_t i = 0; i < windows_.size(); ++i)
+        archive.Require(windows_[i].count() == std::min(count, steps_[i]), "inconsistent HAR windows");
 }
 
 void HarVarianceWindows::Observe(double log_return) {
@@ -312,6 +365,63 @@ RvEstimator::RvEstimator(const EstimatorModelSettings& settings, int sample_seco
     OnGap();
 }
 
+void RvEstimator::Checkpoint(checkpoint::Archive& archive, bool has_observation, bool gap) {
+    archive.Field("observed", observed_);
+    archive.Require(observed_ >= 0 && observed_ <= min_observations_ && (observed_ > 0) == has_observation,
+                    "invalid RV warmup count");
+    std::visit([&](auto& model) {
+        using T = std::remove_cvref_t<decltype(model)>;
+        if constexpr (std::same_as<T, Rolling>) {
+            WindowState(archive.Object("rolling"), model.variance);
+            archive.Require(std::min(model.variance.count(), min_observations_) == observed_,
+                            "inconsistent rolling RV count");
+        } else if constexpr (std::same_as<T, Ewma>) {
+            EwmaState(archive.Object("ewma"), model.variance, min_observations_, observed_);
+        } else if constexpr (std::same_as<T, Garch>) {
+            archive.Field("squares", model.squares);
+            RecursiveValue(archive.Object("variance"), model.variances[0], has_observation);
+            RecursiveValue(archive.Object("previous_variance"), model.variances[1], has_observation);
+            for (std::size_t i = 0; i < model.squares.size(); ++i)
+                archive.Require(model.squares[i] >= 0 && (model.variances[i] > 0 || std::isnan(model.variances[i])),
+                                "invalid GARCH state");
+        } else if constexpr (std::same_as<T, Egarch>) {
+            RecursiveValue(archive.Object("log_variance"), model.log_variance, has_observation);
+        } else if constexpr (std::same_as<T, Heston>) {
+            RecursiveValue(archive.Object("estimate"), model.estimate, has_observation);
+            archive.Field("explained", model.explained);
+            archive.Require(model.explained >= 0, "invalid Heston state");
+        } else if constexpr (std::same_as<T, HullWhite>) {
+            RecursiveValue(archive.Object("estimate"), model.estimate, has_observation);
+            archive.Field("relative_error", model.relative_error);
+            archive.Require(model.estimate >= 0 && model.relative_error >= 0, "invalid Hull-White state");
+        } else if constexpr (std::same_as<T, Scott>) {
+            archive.Field("innovation_variance", model.innovation_variance);
+            archive.Require(model.innovation_variance > 0, "invalid Scott innovation variance");
+            std::vector<std::array<double, 3>> moments;
+            for (const auto& term : model.terms)
+                moments.push_back({term.forward, term.backward, term.prediction});
+            archive.Field("moments", moments);
+            archive.Require(moments.size() == model.terms.size(), "invalid Scott term count");
+            for (std::size_t i = 0; i < moments.size(); ++i) {
+                auto& term = model.terms[i];
+                term.forward = moments[i][0];
+                term.backward = moments[i][1];
+                term.prediction = moments[i][2];
+            }
+        } else if constexpr (std::same_as<T, FastSlow>) {
+            WindowState(archive.Object("fast"), model.fast);
+            EwmaState(archive.Object("slow"), model.slow, 1, observed_);
+            archive.Field("current_return", model.current_return);
+            archive.Require(std::min(model.fast.count(), min_observations_) == observed_ &&
+                            model.current_return == (has_observation && !gap), "invalid fast/slow history");
+        } else if constexpr (std::same_as<T, Har>) {
+            model.windows.Checkpoint(archive, observed_, min_observations_);
+        } else {
+            throw std::runtime_error("unsupported RV checkpoint");
+        }
+    }, model_);
+}
+
 void RvEstimator::OnGap() {
     if (!std::holds_alternative<FastSlow>(model_)) observed_ = 0;
     std::visit([](auto& model) {
@@ -344,6 +454,19 @@ std::optional<double> RvEstimator::Forecast(int steps, const HarModel* selected_
 }
 
 namespace estimator {
+
+void HarUpdate::Checkpoint(checkpoint::Archive& archive) {
+    archive.Field("future_id", future_id);
+    archive.Field("sample_seconds", sample_seconds);
+    archive.Field("horizon_seconds", horizon_seconds);
+    archive.Field("available", available);
+    archive.Field("beta", model.beta);
+    archive.Field("ready", model.ready);
+    archive.Require(!future_id.empty() && sample_seconds > 0 && horizon_seconds > 0 &&
+                    horizon_seconds % sample_seconds == 0 && available.ns <= archive.Time() &&
+                    model.ready && model.beta.size() == 4, "invalid HAR update");
+}
+
 namespace {
 
 class RvModel {
@@ -358,22 +481,32 @@ public:
 
     FeatureRequirements Requirements() const { return {.log_return = true}; }
     bool Ready() const { return model_.Ready(); }
-    std::optional<Timestamp> LastObservation() const {
-        if (!last_) return {};
-        return last_->time;
+    std::optional<Timestamp> LastObservation() const { return last_; }
+
+    void Checkpoint(checkpoint::Archive& archive) {
+        archive.Match("kind", settings_.kind);
+        archive.Match("future_id", future_id_);
+        archive.Match("sample_seconds", sample_seconds_);
+        archive.Match("har_updates", static_cast<bool>(updates_));
+        archive.Field("last", last_);
+        archive.Field("gap_until", gap_until_);
+        archive.Require(!last_ || last_->ns <= archive.Time(), "future RV observation");
+        archive.Require(!gap_until_ || (settings_.kind == "fast_slow" && gap_until_->ns <= archive.Time() &&
+                                        (!last_ || *last_ < *gap_until_)), "invalid RV gap");
+        model_.Checkpoint(archive, last_.has_value(), gap_until_.has_value());
     }
 
     bool Observe(const Observation& obs) {
         if (!obs.log_return || !std::isfinite(*obs.log_return) || obs.future_quote > obs.time) return false;
         if (last_) {
-            if (obs.time <= last_->time) return false;
-            const auto elapsed = obs.time.ns - last_->time.ns;
+            if (obs.time <= *last_) return false;
+            const auto elapsed = obs.time.ns - last_->ns;
             const auto step = static_cast<std::uint64_t>(Step().count());
             // Only an explicit gap permits skipping samples on the same grid.
             if (elapsed % step != 0 || (!gap_until_ && elapsed != step) || gap_until_ > obs.time) return false;
         }
         model_.Observe(*obs.log_return);
-        last_ = obs;
+        last_ = obs.time;
         gap_until_.reset();
         return true;
     }
@@ -394,7 +527,7 @@ public:
     }
 
     std::expected<RvPrediction, ForecastError> Forecast(const ForecastRequest& req) const {
-        if (req.origin != last_->time) return std::unexpected(ForecastError::UnsupportedOrigin);
+        if (req.origin != last_) return std::unexpected(ForecastError::UnsupportedOrigin);
         const auto steps = req.horizon / Step();
         if (req.horizon % Step() != Duration::zero() || steps > std::numeric_limits<int>::max())
             return std::unexpected(ForecastError::UnsupportedHorizon);
@@ -433,7 +566,7 @@ private:
     ReadHarUpdate updates_;
     RvEstimator model_;
     bool invalid_decay_;
-    std::optional<Observation> last_;
+    std::optional<Timestamp> last_;
     std::optional<Timestamp> gap_until_;
 };
 

@@ -53,6 +53,7 @@ struct Fact {
 // within a snapshot, so no unbounded history of issued keys is needed.
 class Evaluator {
 public:
+    void Checkpoint(checkpoint::Archive&, std::optional<std::uint64_t> last_sample, int forecast_seconds);
     [[nodiscard]] bool Due(std::uint64_t now, int forecast_seconds);
     [[nodiscard]] Evaluation Request(const IvView&, int horizon_seconds, const EstimatorObservation&) const;
     [[nodiscard]] Evaluation Request(const RvView&, int horizon_seconds, const te::RvObservation&,
@@ -72,6 +73,12 @@ private:
 // invalidates all open windows, independently of the model's gap policy.
 class RvTargets {
 public:
+    void Checkpoint(checkpoint::Archive&);
+    template<class Visit>
+    void ForEachPending(Visit visit) const {
+        for (const auto& [target, forecasts] : pending_)
+            for (const auto& forecast : forecasts) visit(target, forecast.id, forecast.predicted);
+    }
     void Track(std::uint64_t target, std::uint64_t id, double predicted) {
         pending_[target].push_back({id, variance_, predicted});
     }
@@ -108,6 +115,7 @@ private:
         std::uint64_t id;
         long double origin_variance;
         double predicted;
+        void Checkpoint(checkpoint::Archive&);
     };
     long double variance_ = 0;
     std::map<std::uint64_t, std::vector<Pending>> pending_;

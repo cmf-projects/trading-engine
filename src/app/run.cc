@@ -4,6 +4,7 @@
 #include "app/open.hpp"
 #include "app/estimator_feed.hpp"
 #include "app/session_dump.hpp"
+#include "app/slot_checkpoint.hpp"
 #include "consumer/orders.hpp"
 #include "log/hot_log.hpp"
 #include "log/log.hpp"
@@ -439,10 +440,13 @@ void CollectOrders(VolMisprice& strategy, const SlotBooks& slot, OrderState& ord
 
 struct SlotRuntime {
     explicit SlotRuntime(const Config& cfg)
-        : tick_size(std::stod(cfg.tick_size)), dump(cfg, tick_size), estimator_only(cfg.run_task == "estimator") {}
+        : tick_size(std::stod(cfg.tick_size)), dump(cfg, tick_size), checkpoint(cfg),
+          estimator_only(cfg.run_task == "estimator") {}
     double tick_size;
     SessionDump dump;
     EstimatorFeed estimator;
+    SlotCheckpoint checkpoint;
+    bool repeated_boundary = false;
     bool estimator_only = false;
     VolMisprice strategy;
     OrderState orders;
@@ -461,6 +465,7 @@ using Slots = std::map<std::uint32_t, SlotRuntime>;
 
 Status Decide(SlotRuntime& state, std::uint64_t now, int day, const WorkerTeam* forecast_workers) {
     auto& slot = *state.books;
+    if (std::exchange(state.repeated_boundary, false)) return {};
     if (auto status = state.estimator.OnTick(slot, now); !status) return status;
     if (state.estimator_only) return {};
     auto& strategy = state.strategy;
@@ -588,7 +593,13 @@ Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& re
     const auto t0 = std::chrono::steady_clock::now();
 #endif
     if (auto status = MatchTickSlots(slots, tick); !status) return status;
-    result.books.Apply(tick);
+    std::vector<std::uint32_t> repeated;
+    for (auto& [id, state] : slots) {
+        if (!state.checkpoint.NeedsCheck()) continue;
+        state.repeated_boundary = state.checkpoint.CheckFrame(result.books.At(id), tick, *state.frame);
+        if (state.repeated_boundary) repeated.push_back(id);
+    }
+    result.books.Apply(tick, repeated);
     if (result.ticks == 0) {
         // The slot set is fixed after this first validated frame. Individual
         // book vectors can grow while their owning SlotBooks stay in place.
@@ -802,6 +813,12 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         result.error = "population requires at least one slot";
         return result;
     }
+    try {
+        ValidateEstimatorPaths(population.slots);
+    } catch (const std::exception& e) {
+        result.error = e.what();
+        return result;
+    }
     PopulationDump root(population);
     Slots slots;
     for (const auto& cfg : population.slots) {
@@ -829,7 +846,9 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         if (status) {
             status = Attempt([&]() -> Status {
                 if (!state.estimator_only) ConfigureStrategy(state.strategy, cfg);
-                return state.estimator.Begin(cfg);
+                if (auto started = state.estimator.Begin(cfg); !started) return started;
+                state.checkpoint.Restore(state.estimator, result.books);
+                return {};
             });
             state.configured = status.has_value();
         }
@@ -869,6 +888,13 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
             row.error = "at " + std::to_string(now) + ": " + session.error();
         }
         if (state.dump_open) {
+            if (session && state.error.empty()) {
+                auto staged = Attempt([&]() -> Status {
+                    state.checkpoint.Stage(state.estimator, state.books, now);
+                    return {};
+                });
+                if (!staged) AppendError(state.error, staged.error());
+            }
             auto journal = Attempt([&] { return state.estimator.Finish(now); });
             if (!journal) AppendError(state.error, journal.error());
             auto output = Attempt([&] { return state.dump.Finish(
@@ -892,6 +918,15 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         rows.push_back(std::move(row));
     }
     if (auto output = root.Finish(rows); !output) AppendError(result.error, output.error());
+    if (result.error.empty()) {
+        for (auto& [id, state] : slots) {
+            auto published = Attempt([&]() -> Status {
+                state.checkpoint.Publish();
+                return {};
+            });
+            if (!published) AppendError(result.error, "slot " + std::to_string(id) + ": " + published.error());
+        }
+    }
     result.ok = result.error.empty();
     return result;
 }

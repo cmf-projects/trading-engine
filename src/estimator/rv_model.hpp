@@ -18,6 +18,7 @@ namespace te {
 class HarVarianceWindows {
 public:
     HarVarianceWindows(std::span<const int> windows_seconds, int sample_seconds);
+    void Checkpoint(checkpoint::Archive&, int observed, int min_observations);
     void OnGap();
     void Observe(double log_return);
     [[nodiscard]] std::optional<std::array<double, 3>> Features() const;
@@ -33,6 +34,7 @@ class RvEstimator {
 public:
     RvEstimator(const EstimatorModelSettings&, int sample_seconds);
 
+    void Checkpoint(checkpoint::Archive&, bool has_observation, bool gap);
     void OnGap();
     void Observe(double log_return);
     // History only. Scope, training cutoff and horizon are checked at prediction time.
@@ -146,6 +148,7 @@ struct HarUpdate {
     int horizon_seconds;
     Timestamp available;
     HarModel model;
+    void Checkpoint(checkpoint::Archive&);
 };
 using ReadHarUpdate = std::function<std::optional<HarUpdate>(int horizon_seconds, Timestamp origin)>;
 

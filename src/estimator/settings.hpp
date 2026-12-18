@@ -65,6 +65,9 @@ struct EstimatorSettings {
     std::string target = "iv";
     // The catalog stays intact for fit_rv. A selected slot holds only this model.
     std::optional<std::string> model_id{};
+    std::string start = "cold";
+    std::string learning = "frozen";
+    std::string checkpoint_in{}, checkpoint_out{};
 };
 
 [[nodiscard]] constexpr bool UsesRvQuasiLikelihood(std::string_view kind) {

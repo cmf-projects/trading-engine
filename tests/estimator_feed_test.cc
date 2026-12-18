@@ -1,6 +1,7 @@
 #include "feed_fixture.hpp"
 #include "app/estimator_feed.hpp"
 #include "estimator/adapter.hpp"
+#include "estimator/checkpoint.hpp"
 #include "estimator/model.hpp"
 #include "estimator/rv_model.hpp"
 #include "log/log.hpp"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 
@@ -432,6 +434,141 @@ te::SlotBooks Snapshot(std::uint64_t time, int price, const std::string& future 
     return books.At(1);
 }
 
+// A resumed segment carries rows referenced by outstanding forecasts. Compare
+// by ID, including source times and statuses, ignoring only RV wall clock cost.
+using JournalRows = std::map<std::uint64_t, std::string>;
+JournalRows Rows(const std::filesystem::path& path) {
+    std::istringstream input(Read(path));
+    std::string row;
+    std::getline(input, row);
+    const auto compute = row.find("\tforecast_compute_ns\t");
+    const auto fields = std::count(row.begin(), row.begin() + std::min(compute, row.size()), '\t') + 1;
+    JournalRows rows;
+    while (std::getline(input, row)) {
+        if (compute != std::string::npos) {
+            std::size_t begin = 0;
+            for (int i = 0; i < fields; ++i) begin = row.find('\t', begin) + 1;
+            row.erase(begin, row.find('\t', begin) - begin);
+        }
+        Require(rows.emplace(std::stoull(row), row).second, "duplicate row in " + path.string());
+    }
+    return rows;
+}
+
+void CompareSegments(const std::filesystem::path& full, const std::filesystem::path& first,
+                     const std::filesystem::path& second) {
+    for (const std::string name : {"observations.tsv", "forecasts.tsv", "scores.tsv"}) {
+        auto combined = Rows(first / name);
+        const auto resumed = Rows(second / name);
+        for (const auto& [id, row] : resumed) {
+            auto [existing, inserted] = combined.try_emplace(id, row);
+            if (inserted) continue;
+            if (name == "scores.tsv") {
+                Require(existing->second.contains("\tunfinished_horizon\t"), "settled forecast scored twice");
+                existing->second = row;
+            } else Require(existing->second == row, "changed carried row in " + name);
+        }
+        Require(combined == Rows(full / name), "different " + name + " after resume at " + second.string());
+    }
+}
+
+void CheckpointReplay(const std::filesystem::path& root, const std::string& target) {
+    using te::checkpoint::Archive;
+    const bool rv = target == "rv";
+    auto cfg = Config(root, "checkpoint-" + target);
+    cfg.estimator.target = target;
+    cfg.estimator.max_quote_age_seconds = 45;
+    cfg.estimator.horizons_seconds = {60, 120};
+    // At 150s the shortest IV target is due, but the next sample (210s)
+    // has not yet made it available. Only the continuation can settle it.
+    if (!rv) cfg.estimator.horizons_seconds.push_back(30);
+    cfg.estimator.forecast_seconds = 120;
+    cfg.estimator.models = {{.id = target, .kind = rv ? "fast_slow" : "mean_reversion", .min_observations = 2}};
+    const auto start = te::CalendarDays(20260611) * 86400 * kSecond + 36000 * kSecond;
+    const auto time = [start](int seconds) { return start + seconds * kSecond; };
+    const auto directory = [&] { return root / cfg.population_id / "1" / "estimator"; };
+    const auto run = [&](te::EstimatorFeed& feed, int after, int until) {
+        te::SlotBooks books;
+        // A closer future arrives between samples. IV must stay on the
+        // original maturity. RV must see the 150s books at the 180s sample.
+        for (int sec : {0, 60, 120, 150, 210, 240, 300, 360, 420, 480, 540, 600}) {
+            if (sec <= after || sec > until) continue;
+            const auto stamp = time(sec == 300 ? 240 : sec);
+            constexpr auto original = "FCEU_20260616";
+            std::vector<std::string> ids{original, kCall, kPut};
+            if (sec >= 150) ids.emplace_back(kFuture);
+            te::Books frame;
+            frame.Prepare(1, ids);
+            books = frame.At(1);
+            for (auto& book : books.books) {
+                auto price = BusPrice{0, 10 + sec / 30};
+                if (book.component_id == original) price = {100, sec / 30};
+                if (book.component_id == kFuture) price = {120, 0};
+                book.bids = book.asks = {{price, 5}};
+                book.bid_time_ns = stamp - kSecond;
+                book.ask_time_ns = stamp;
+            }
+            if (auto status = feed.OnTick(books, time(sec)); !status) throw std::runtime_error(status.error());
+        }
+        return books;
+    };
+    const auto full = directory();
+    {
+        te::EstimatorFeed feed;
+        Require(feed.Begin(cfg).has_value(), "continuous begin");
+        run(feed, -1, 600);
+        Require(feed.Finish(time(600)).has_value(), "continuous finish");
+    }
+    Require(Read(full / "forecasts.tsv").contains("\tok\taccepted\t") &&
+            Read(full / "observations.tsv").contains("\tstale_quote") &&
+            Read(full / "scores.tsv").contains("\tscored\t"), "incomplete checkpoint test tape");
+    // Warmup, outstanding targets off-grid, ready state, stale gap and recovery.
+    for (int split : {60, 150, 240, 300, 360}) {
+        cfg.population_id = target + "-before-" + std::to_string(split);
+        const auto first = directory();
+        te::EstimatorFeed before;
+        auto source = cfg;
+        source.estimator.checkpoint_out = "state.json";
+        Require(before.Begin(source).has_value(), "first begin");
+        const auto books = run(before, -1, split);
+        auto output = Archive::Create(time(split));
+        before.Checkpoint(output, books);
+        const auto saved = output.Dump();
+        Require(before.Finish(time(split)).has_value(), "first finish");
+        cfg.population_id = target + "-after-" + std::to_string(split);
+        te::EstimatorFeed after;
+        auto continuation = cfg;
+        continuation.estimator.start = "resume";
+        continuation.estimator.checkpoint_in = source.estimator.checkpoint_out;
+        Require(after.Begin(continuation).has_value(), "second begin");
+        auto input = Archive::Parse(saved);
+        after.Checkpoint(input, books);
+        auto roundtrip = Archive::Create(time(split));
+        after.Checkpoint(roundtrip, books);
+        Require(roundtrip.Dump() == saved, "restoring changed checkpoint state for " + cfg.population_id);
+        Require(!after.OnTick(books, time(split) - 1), "accepted tick before checkpoint");
+        // Off-grid continuation must rebuild visible prices from the
+        // checkpoint alone. Other cases also exercise a repeated boundary.
+        if (split != 150) Require(after.OnTick(books, time(split)).has_value(), "boundary replay");
+        run(after, split, 600);
+        Require(after.Finish(time(600)).has_value(), "second finish");
+        CompareSegments(full, first, directory());
+
+        if (split != 150) continue;
+        cfg.population_id = target + "-foreign";
+        te::EstimatorFeed foreign;
+        Require(foreign.Begin(cfg).has_value(), "foreign begin");
+        auto invalid = Archive::Parse(saved);
+        bool rejected = false;
+        try {
+            foreign.Checkpoint(invalid, Snapshot(time(split), 100));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected, "missing original future accepted");
+    }
+}
+
 void IvInputs(const std::filesystem::path& root) {
     auto cfg = Config(root, "typed-iv");
     cfg.estimator.max_quote_age_seconds = 10;
@@ -652,6 +789,8 @@ int main() {
         RvGapRecovery(root);
         CannotMixJournalModels(root);
         CompanionJournalPreservesOrders(root);
+        CheckpointReplay(root, "iv");
+        CheckpointReplay(root, "rv");
         IvInputs(root);
         RvInputs(root);
         CalendarGaps(root);

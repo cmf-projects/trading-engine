@@ -43,6 +43,10 @@ public:
     [[nodiscard]] bool Observe(const Observation& obs) override { return model_.Observe(obs); }
     void OnGap(const GapEvent& gap) override { model_.OnGap(gap); }
     void Reset() override { model_.Reset(); }
+    void Checkpoint(checkpoint::Archive& archive) override {
+        if constexpr (requires { model_.Checkpoint(archive); }) model_.Checkpoint(archive);
+        else IEstimator<Observation, typename Observation::Prediction>::Checkpoint(archive);
+    }
     [[nodiscard]] bool Ready() const override { return model_.Ready(); }
 
     [[nodiscard]] Result Forecast(Duration horizon) const override {

@@ -206,7 +206,12 @@ void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
     const auto* table = root["estimator"].as_table();
     if (!table) throw std::runtime_error("estimator must be a table");
     EstimatorKeys(*table, {"enabled", "sample_seconds", "forecast_seconds", "max_quote_age_seconds",
-                           "horizons_seconds", "models", "model_id", "target"}, "estimator");
+                           "horizons_seconds", "models", "model_id", "target", "start", "learning",
+                           "checkpoint_in", "checkpoint_out"}, "estimator");
+    settings.start = OptionalString(*table, "start", settings.start);
+    settings.learning = OptionalString(*table, "learning", settings.learning);
+    settings.checkpoint_in = OptionalString(*table, "checkpoint_in", {});
+    settings.checkpoint_out = OptionalString(*table, "checkpoint_out", {});
     settings.target = OptionalString(*table, "target", settings.target);
     if (table->contains("model_id")) settings.model_id = RequiredString(*table, "model_id");
     if (settings.target == "rv") {
@@ -362,6 +367,10 @@ toml::table EstimatorTable(const EstimatorSettings& settings) {
         {"forecast_seconds", settings.forecast_seconds}, {"max_quote_age_seconds", settings.max_quote_age_seconds},
         {"horizons_seconds", EstimatorArray(settings.horizons_seconds)}, {"models", std::move(models)}};
     if (settings.model_id) table.insert("model_id", *settings.model_id);
+    table.insert("start", settings.start);
+    table.insert("learning", settings.learning);
+    if (!settings.checkpoint_in.empty()) table.insert("checkpoint_in", settings.checkpoint_in);
+    if (!settings.checkpoint_out.empty()) table.insert("checkpoint_out", settings.checkpoint_out);
     return table;
 }
 
@@ -381,6 +390,8 @@ void ReadRun(const toml::table& root, Config& cfg) {
     if (cfg.run_task != "strategy" && cfg.run_task != "estimator")
         throw std::runtime_error("run.task must be strategy or estimator");
     ReadEstimator(root, cfg.estimator);
+    if (cfg.run_task != "estimator" && (!cfg.estimator.checkpoint_in.empty() || !cfg.estimator.checkpoint_out.empty()))
+        throw std::runtime_error("estimator checkpoints require run.task = estimator");
     if (cfg.run_task == "estimator") {
         cfg.estimator.enabled = true;
         if (!cfg.estimator.model_id) {

@@ -87,8 +87,12 @@ private:
     // A companion journal in strategy mode manages its own model catalog.
     template<class Model, class Journal>
     Status Attach(const std::string& id, Group<Model>&, Journal&);
+    template<class Model, class Journal>
+    void CheckpointGroups(checkpoint::Archive&, const SlotBooks&,
+                          std::unordered_map<std::string, Group<Model>>&, Journal&);
     Status Tick(const SlotBooks&, std::uint64_t, bool halt, EstimatorJournal*, RvJournal*);
     Status OnRvTick(const SlotBooks&, std::uint64_t, bool halt, RvJournal*);
+    void ReadFutures(const SlotBooks&, std::uint64_t now, bool all);
     Status SampleRv(std::uint64_t now, std::uint64_t interval, RvJournal*);
     void UpdateHalt(std::uint64_t now, bool halt);
     [[nodiscard]] std::optional<estimator::GapEvent> Gap(std::uint64_t now, bool option,
@@ -119,6 +123,8 @@ class EstimatorFeed {
 public:
     [[nodiscard]] std::expected<void, std::string> Begin(const Config&);
     [[nodiscard]] std::expected<void, std::string> OnTick(const SlotBooks&, std::uint64_t now_ns);
+    // The slot's books must already represent the same tick, before any new updates.
+    void Checkpoint(checkpoint::Archive&, const SlotBooks&);
     [[nodiscard]] std::expected<void, std::string> Finish(std::uint64_t now_ns);
 
 private:

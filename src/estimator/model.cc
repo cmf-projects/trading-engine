@@ -1,5 +1,6 @@
 #include "estimator/model.hpp"
 #include "estimator/adapter.hpp"
+#include "estimator/checkpoint.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,38 @@ constexpr std::uint64_t kSecond = 1'000'000'000;
 }
 
 IvEstimator::IvEstimator(EstimatorModelSettings settings) : settings_(std::move(settings)) {}
+
+std::optional<estimator::Timestamp> IvEstimator::LastObservation() const {
+    if (!count_) return {};
+    return estimator::Timestamp{last_};
+}
+
+void IvEstimator::Checkpoint(checkpoint::Archive& archive) {
+    archive.Match("kind", settings_.kind);
+    archive.Field("last_ns", last_);
+    archive.Field("count", count_);
+    archive.Field("level", level_);
+    archive.Require(last_ <= archive.Time() && level_ >= 0 && (count_ || (!last_ && !level_)),
+                    "invalid IV history");
+    if (settings_.kind == "rolling") {
+        // The accumulated sum includes roundoff from expired observations.
+        archive.Field("sum", sum_);
+        archive.Field("window", window_);
+        archive.Require(window_.size() == count_ && (!count_ || window_.back().first == last_),
+                        "inconsistent IV window");
+        const auto width = static_cast<std::uint64_t>(settings_.window_seconds) * kSecond;
+        std::optional<std::uint64_t> previous;
+        for (const auto& [time, value] : window_) {
+            archive.Require(value >= 0 && time <= last_ && last_ - time < width && (!previous || *previous < time),
+                            "invalid IV window entry");
+            previous = time;
+        }
+    } else if (settings_.kind == "mean_reversion") {
+        archive.Field("anchor_iv", anchor_iv_);
+        archive.Field("latest_iv", latest_iv_);
+        archive.Require(anchor_iv_ >= 0 && latest_iv_ >= 0, "invalid mean reversion history");
+    }
+}
 
 void IvEstimator::Reset() {
     window_.clear();
@@ -66,6 +99,11 @@ std::optional<double> IvEstimator::Forecast(int horizon_seconds) const {
 }
 
 namespace estimator {
+
+void Timestamp::Checkpoint(checkpoint::Archive& archive) {
+    archive.Field("ns", ns);
+}
+
 namespace {
 
 class IvModel {
@@ -76,20 +114,16 @@ public:
     FeatureRequirements Requirements() const { return {.iv_mid = true}; }
     bool Observe(const Observation& obs) {
         if (!obs.iv_mid || obs.option_quote > obs.time || obs.underlying_quote > obs.time) return false;
-        if (!model_.Observe(obs.time.ns, *obs.iv_mid)) return false;
-        last_ = obs.time;
-        return true;
+        return model_.Observe(obs.time.ns, *obs.iv_mid);
     }
     void OnGap(const GapEvent&) { Reset(); }
-    void Reset() {
-        model_.Reset();
-        last_.reset();
-    }
+    void Reset() { model_.Reset(); }
+    void Checkpoint(checkpoint::Archive& archive) { model_.Checkpoint(archive); }
     bool Ready() const { return model_.Ready(); }
-    std::optional<Timestamp> LastObservation() const { return last_; }
+    std::optional<Timestamp> LastObservation() const { return model_.LastObservation(); }
 
     std::expected<IvPrediction, ForecastError> Forecast(const ForecastRequest& request) const {
-        if (request.origin != last_) return std::unexpected(ForecastError::UnsupportedOrigin);
+        if (request.origin != LastObservation()) return std::unexpected(ForecastError::UnsupportedOrigin);
         constexpr auto second = std::chrono::seconds{1};
         const auto seconds = request.horizon / second;
         if (request.horizon % second != Duration::zero() || seconds > std::numeric_limits<int>::max())
@@ -102,7 +136,6 @@ public:
 
 private:
     IvEstimator model_;
-    std::optional<Timestamp> last_;
 };
 
 }  // namespace
