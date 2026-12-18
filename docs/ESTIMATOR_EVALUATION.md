@@ -1,13 +1,19 @@
-# Прогноз IV: журнал и проверка по опционам
+# Проверка прогнозов IV и RV
 
-Режим эксперимента прогнозирует **IV того же опционного контракта в будущем**.
-Это не прогноз реализованной волатильности фьючерса. Контракт определяется
-`option_id`, экспирацией, страйком и стороной call/put. Рыночная IV вычисляется
-обратным Black–76 по bid, mid и ask опциона и соответствующему фьючерсу.
-Используется существующее сопоставление `BuildChain`: совпадающая экспирация
-либо ближайшая в пределах трёх календарных дней. Первое разрешённое сопоставление
-фиксируется для истории опциона; оно записано в журнале. Это не справочник биржи:
-для других семейств контрактов нужно проверить правила сопоставления отдельно.
+По умолчанию слот прогнозирует **IV того же опционного контракта в будущем**.
+Для [накопленной дисперсии фьючерса](#прогноз-накопленной-дисперсии-фьючерса)
+выберите `estimator.target = "rv"`. Обе цели можно проверить
+[на тестовой ленте](#проверка-iv-и-rv-на-тестовой-ленте) или
+[на своей поставке](#запуск).
+
+## Прогноз IV по опционам
+
+Контракт определяется `option_id`, экспирацией, страйком и стороной call/put.
+Рыночная IV вычисляется обратным Black–76 по bid, mid и ask опциона и
+соответствующему фьючерсу. `BuildChain` выбирает совпадающую экспирацию
+либо ближайшую в пределах трёх календарных дней. Первое разрешённое
+сопоставление фиксируется для истории опциона и записывается в журнал.
+Для других семейств контрактов проверьте правила сопоставления отдельно.
 
 ## Требования к эксперименту
 
@@ -51,14 +57,21 @@
 
 ## Запуск
 
-Сначала запускается `population_venue` из соседнего `backtest-engine`, затем:
+Для запуска на поставке проверьте пути `fut_dataset` и `opt_dataset`, сокет,
+настройки рынка и `population_id`. Оба примера используют партиции XEUR
+за 9 марта 2026 года. Пути из `Open` разрешает venue от своего рабочего каталога.
+Сначала [запустите venue](CONTEXT.md#запуск) в соседнем `backtest-engine`.
+Когда сокет готов, запустите одну команду из корня `trading-engine`.
 
-```bash
-CONFIG=options/estimator.example.toml ./build/listen
-```
+| Цель | Команда | Каталог журнала |
+|---|---|---|
+| IV | `CONFIG=options/estimator.example.toml ./build/listen` | `dump/iv-estimator-comparison/1/estimator` |
+| RV | `CONFIG=options/estimator-rv.example.toml ./build/listen` | `dump/rv-estimator-comparison/1/estimator` |
 
-В примере нужно указать свои пути `fut_dataset`, `opt_dataset`, сокет,
-настройки рынка и отдельный `population_id`. Пути поставок разрешает venue.
+Проверьте код выхода 0. В итоговой строке лога `listen` должно быть положительное
+число `ticks` и `trades=0`. В `dump/<population_id>/1/summary.txt` ожидается
+`fills 0`. При повторном запуске
+используйте новый `population_id`, чтобы сохранить прежние журналы.
 
 `run.task = "estimator"` включает эксперимент без решений стратегии и заявок.
 В [примере IV](../options/estimator.example.toml) параметр
@@ -214,30 +227,88 @@ checkpoint_out = "checkpoints/slot-1-b.json"
 |---|---|
 | `manifest.json` | Версия схемы, единицы, параметры моделей и происхождение запуска |
 | `instruments.tsv` | Справочник контрактов, страйков, экспираций и базовых инструментов |
-| `observations.tsv` | Общие наблюдения, bid/mid/ask IV, исходные цены, свежесть и статус |
+| `observations.tsv` | Для IV — bid/mid/ask IV и исходные цены, для RV — mid и доходность фьючерса. Для обеих целей — свежесть и статус |
 | `forecasts.tsv` | Неизменяемые прогнозы с моментом выпуска и целевым временем |
 | `members.tsv` | Только для ансамбля. По одной строке на пару `forecast_id` и `member_id` с исходным весом, временами, статусом и прогнозом участника |
-| `scores.tsv` | Фактическое целевое наблюдение, ошибка, baseline и статус проверки |
+| `scores.tsv` | Факт, ошибка и статус проверки. Для IV также прогноз persistence |
 
-Рядом в каталоге слота сохраняется эффективный `config.toml`. Один файл на
-опцион не создаётся: отчёт выбирает нужные строки по идентификатору.
+Рядом в каталоге слота сохраняется эффективный `config.toml`. Отчёт выбирает
+строки по идентификатору контракта из общих файлов слота.
 
-## Отчёт
+## Проверка IV и RV на тестовой ленте
+
+[Тест популяции](../tests/estimator_population_test.cc) вызывает `RunFeed`
+и имитирует venue. Биржевые данные и отдельный запуск `listen` не нужны.
+Для отчётов и тестов подбора нужен Python 3.11 или новее. Выполните команды
+из корня проекта. Тест сохранит журналы в новом каталоге `$run`.
+
+```bash
+cmake -S . -B build-est-23
+cmake --build build-est-23 -j 4 --target estimator_population_test fit_rv estimator_rv_learning_test
+run="$(mktemp -d /tmp/est23.XXXXXX)/journals"
+./build-est-23/estimator_population_test "$run"
+ctest --test-dir build-est-23 -R '^(rv_fit|rv_fit_learning)$' -V
+```
+
+Тест должен вывести `ok`, а CTest — показать два успешных теста. Оба
+запускают `fit_rv` на отдельном длинном ряде. В выводе `rv_fit` сверьте
+строки `HAR`. При повторном подборе только на 60 секунд коэффициенты для
+120 секунд исчезают. `rv_fit_learning` проверяет загрузку полученного конфига
+и восстановление HAR с тестовой поправкой.
+
+В той же оболочке постройте отчёты для одиночных слотов и сравните журналы.
+
+```bash
+python3 -B scripts/estimator_report.py --run "$run/single-iv/1/estimator"
+python3 -B scripts/rv_report.py --run "$run/single-rv/1/estimator"
+python3 -B scripts/estimator_report.py --compare "$run/single-iv/1/estimator" \
+  "$run/population/1/estimator" "$run/permuted/2/estimator" --output "$run/iv.tsv"
+python3 -B scripts/rv_report.py --compare "$run/ensemble/1/estimator" \
+  "$run/ensemble/2/estimator" "$run/ensemble/3/estimator" --output "$run/rv.tsv"
+```
+
+В каталоге журнала IV откройте `report/index.html` и `report/metrics_by_option.tsv`,
+в журнале RV — `metrics_by_future.tsv`. В `iv.tsv` и `rv.tsv` выберите
+`session = all` и `age_bucket = all`. Поле `slot` нумерует аргументы с единицы.
+Для каждого контракта и горизонта `valid_fraction = n_scored / n_forecasts`
+показывает собственное покрытие. MAE и RMSE рассчитаны на `n_common` общих
+целях, для QLIKE смотрите `n_common_qlike`. Если в сравнении IV заменить
+`population/1/estimator` на `delayed/1/estimator`, отчёт должен отклонить
+сравнение из-за различия в `md_lag_ns`.
+
+### Порядок слотов и восстановление
+
+- Заявок и сделок нет. Для одиночных IV и RV при перестановке слотов совпадают
+  наблюдения, прогнозы, статусы, факты и ошибки. Тест сопоставляет контракт,
+  время выпуска, горизонт и целевое время, исключая длительность вычисления.
+- В `ensemble` порядок слотов — `ewma, har, mix`, в `ensemble-permuted` —
+  `mix, ewma, har`. Для `mix` тест сверяет 96 строк `members.tsv` на 48 запросов
+  и итог `(2 × EWMA + 3 × HAR) / 5`, когда готовы оба участника.
+- Через пять минут котировки устаревают. В `scores.tsv` для прерванных интервалов
+  RV ищите `gap_in_target`, в конце ленты — `unfinished_horizon`. Пока HAR
+  снова прогревается, прогноз ансамбля пуст.
+- Первая часть `mix-prefix` сохраняет `mix.json` после четырёх тиков.
+  Продолжение `mix-suffix` восстанавливает открытые прогнозы. Вместе обе
+  части должны воспроизвести непрерывный запуск, включая диагностику участников.
+
+[Результаты приёмки](../specs/2026-12-18-estimator-acceptance/validation.md)
+отдельно описывают проверку связки venue и `listen`. По синтетической ленте
+нельзя судить о качестве прогнозов на рынке.
+
+## Отчёт IV
 
 Python-скрипт использует стандартную библиотеку и создаёт HTML, который
 работает без сети и внешних JavaScript-библиотек:
 
 ```bash
-python3 scripts/estimator_report.py \
-  --run dump/my-experiment/1/estimator \
-  --output reports/my-experiment/index.html
+python3 scripts/estimator_report.py --run dump/iv-estimator-comparison/1/estimator
 ```
 
 Один контракт и горизонт:
 
 ```bash
 python3 scripts/estimator_report.py \
-  --run dump/my-experiment/1/estimator \
+  --run dump/iv-estimator-comparison/1/estimator \
   --option-id OPTION_ID \
   --horizon 30m \
   --estimators persistence \
@@ -277,8 +348,7 @@ python3 scripts/estimator_report.py \
 Включите `estimator.target = "rv"` в режиме `run.task = "estimator"`.
 [Пример RV-конфига](../options/estimator-rv.example.toml) запускает `rolling_60m`
 на одном дне XEUR. Чтобы запустить другую модель из каталога, замените
-`estimator.model_id`, например на `"har_intraday"`. Сначала запустите venue,
-затем `CONFIG=options/estimator-rv.example.toml ./build/listen`.
+`estimator.model_id`, например на `"har_intraday"`. [Порядок запуска](#запуск)
 
 ### Наблюдения и цели
 
