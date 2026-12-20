@@ -418,6 +418,13 @@ void ReadRun(const toml::table& root, Config& cfg) {
     }
     if (cfg.run_task != "strategy" && cfg.run_task != "estimator")
         throw std::runtime_error("run.task must be strategy or estimator");
+    const auto& dynamics = cfg.smile.dynamics.mode;
+    if (cfg.run_task == "strategy" && cfg.strategy_mode == "frozen" &&
+        (dynamics == "train" || dynamics == "adaptive")) {
+        const std::string source = root["run"]["mode"] ? "run.mode" : "strategy.mode";
+        throw std::runtime_error(source + "=frozen conflicts with smile.dynamics.mode=" + dynamics +
+                                 ". Use frozen or disabled for smile.dynamics.mode");
+    }
     ReadEstimator(root, cfg.estimator);
     if (cfg.run_task != "estimator" && cfg.estimator.target == "surface")
         throw std::runtime_error("target = surface requires run.task = estimator");

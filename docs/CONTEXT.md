@@ -103,7 +103,11 @@ CONFIG=options/engine-multi.example.toml ./build/listen
 
 Блок `[smile]` задаёт аппроксимацию (`approximation = "spline" | "svi"`) и греки (`greeks_mode = "market" | "svi" | "effective"`). По умолчанию используются spline и market. В режиме SVI фитинг идёт отдельно по каждой опционной экспирации. Параметр `entry_mode` определяет использование греков и fair_vol при входе. Валидатор контролирует исходные цены, качество фитинга, функцию Дуррлемана и цены Call на SVI.
 
-Для spline допустимы market и отключённая динамика. Для SVI режимы market и svi допускают любой режим обучения. Для effective нужен train, frozen или adaptive. Старые плоские ключи читаются для совместимости. Параметры и их значения по умолчанию собраны в [engine.example.toml](../options/engine.example.toml).
+Для spline допустимы market и отключённая динамика. Для SVI греки market и svi совместимы со всеми режимами динамики в пределах ограничений стратегии. Для effective нужен train, frozen или adaptive. Старые плоские ключи читаются для совместимости. Параметры и их значения по умолчанию собраны в [engine.example.toml](../options/engine.example.toml).
+
+В одиночном конфиге стратегии `run.mode` имеет приоритет над `strategy.mode`. Если итоговый режим равен `frozen`, укажите `smile.dynamics.mode = "frozen"` с совместимым файлом в `smile.dynamics.model_path` или отключите динамику через `mode = "disabled"` (по умолчанию). Для греков `effective` подходит только первый вариант. С режимом динамики `train` или `adaptive` такой конфиг теперь отклоняется до подключения к venue. Если нужно обучение с записью JSON, выберите для стратегии `train` или `adaptive`.
+
+В популяции `smile.dynamics.enabled = true` включает динамику в общем режиме `run.mode`. Явный `smile.dynamics.mode` в варианте популяции запрещён. У `run.task = "estimator"` свои [настройки обучения и снимков](ESTIMATOR_EVALUATION.md).
 
 `[smile.dynamics]` задаёт модель каждой экспирации. В train обучение начинается с prior, в frozen загружается JSON без изменения коэффициентов, в adaptive загружаются и коэффициенты, и ковариация для продолжения RLS. Успешные train/adaptive атомарно записывают model_path в конце сессии. Между прогонами рыночный снимок сбрасывается. В disabled динамика не создаёт состояния.
 
