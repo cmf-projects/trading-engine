@@ -3491,6 +3491,17 @@ void TestAdaptivePortfolioMissingIv() {
 
     const te::Position held{.option = 1, .future = 1, .first_long_fill_ns = start + 79 * minute,
                             .option_legs = {{"P", 1}}};
+    const auto check_hold = [&](const te::VolMisprice& slot, const te::Market& market, bool expect_iv_pnl) {
+        CHECK(slot.exit_decision);
+        if (!slot.exit_decision) return;
+        const auto& d = *slot.exit_decision;
+        CHECK(slot.portfolio_status == "hold" && d.reason == "hold_pnl");
+        CHECK(d.forecast_rv && std::isfinite(*d.forecast_rv) && *d.forecast_rv > 0);
+        CHECK(d.remaining_seconds == (next_session_hour - market.time_ns) / te::kNanosecondsPerSecond);
+        CHECK(d.forecast_error_cost == 0 && std::isfinite(d.ConservativeGain()));
+        CHECK(slot.entry.adaptive_exit_min_gain && d.ConservativeGain() > *slot.entry.adaptive_exit_min_gain);
+        CHECK(d.pnl && (expect_iv_pnl ? d.pnl->iv_pnl > 0 : d.pnl->iv_pnl == 0));
+    };
     const auto review = [&](te::VolMisprice& slot, const te::Market& market, bool gap) {
         const auto restricted = slot.restricted_ticks;
         const auto target = slot.OnTick(market, held);
@@ -3511,27 +3522,77 @@ void TestAdaptivePortfolioMissingIv() {
                   Near(slot.hedge_greeks.delta(), q->greeks.delta(), 1e-12) &&
                   Near(slot.hedge_greeks.gamma(), q->greeks.gamma(), 1e-12));
         }
-        CHECK(slot.exit_decision);
-        if (!slot.exit_decision) return;
-        const auto& d = *slot.exit_decision;
-        if (gap && slot.entry.adaptive_iv_forecast) {
-            CHECK(slot.portfolio_status == "hold_forecast_unavailable" && d.reason == slot.portfolio_status);
-            CHECK(!d.pnl && std::isnan(d.remaining_seconds) && d.forecast_rv && std::isnan(*d.forecast_rv));
-        } else {
-            CHECK(slot.portfolio_status == "hold" && d.reason == "hold_pnl");
-            CHECK(d.forecast_rv && std::isfinite(*d.forecast_rv) && *d.forecast_rv > 0);
-            CHECK(d.remaining_seconds == (next_session_hour - market.time_ns) / te::kNanosecondsPerSecond);
-            CHECK(d.forecast_error_cost == 0 && std::isfinite(d.ConservativeGain()));
-            CHECK(slot.entry.adaptive_exit_min_gain && d.ConservativeGain() > *slot.entry.adaptive_exit_min_gain);
-            CHECK(d.pnl && (slot.entry.adaptive_iv_forecast ? d.pnl->iv_pnl > 0 : d.pnl->iv_pnl == 0));
-        }
+        check_hold(slot, market, !gap);
     };
     review(strategy, refresh(80), false);
     const auto missing = refresh(81, true);
-    auto control = strategy;
+    const auto before_gap = strategy;
+    auto control = before_gap;
     control.entry.adaptive_iv_forecast = false;
     review(strategy, missing, true);
     review(control, missing, true);
+    const auto& gap = strategy.exit_decision;
+    const auto& baseline = control.exit_decision;
+    if (gap && gap->pnl && baseline && baseline->pnl) {
+        CHECK(gap->forecast_rv == baseline->forecast_rv);
+        CHECK(Near(gap->ConservativeGain(), baseline->ConservativeGain(), 1e-12));
+        CHECK(Near(gap->pnl->option_exit_now, 2.101, 1e-12));
+        CHECK(gap->pnl->option_exit_at_end == gap->pnl->option_exit_now);
+    }
+
+    auto higher_floor = before_gap;
+    higher_floor.entry.adaptive_exit_min_gain = .22;
+    const auto sale = higher_floor.OnTick(missing, held);
+    CHECK(higher_floor.exit_decision && higher_floor.exit_decision->reason == "close_pnl" &&
+          higher_floor.exit_decision->ConservativeGain() <= .22);
+    CHECK(sale.option_orders.size() == 1 && sale.option_orders.front().book == &put &&
+          sale.option_orders.front().quantity == -1 && sale.option_orders.front().reason == "close_pnl");
+
+    // The call at the same strike keeps its own IV forecast. Both legs still contribute risk.
+    const te::Position call{.option = 1, .first_long_fill_ns = held.first_long_fill_ns, .option_legs = {{"C5", 1}}};
+    const te::Position pair{.option = 2, .first_long_fill_ns = held.first_long_fill_ns,
+                            .option_legs = {{"C5", 1}, {"P", 1}}};
+    auto call_only = before_gap;
+    auto both = before_gap;
+    both.qty = both.position_limit = 2;
+    CHECK(call_only.OnTick(missing, call).option_orders.empty());
+    CHECK(both.OnTick(missing, pair).option_orders.empty());
+    check_hold(call_only, missing, true);
+    check_hold(both, missing, true);
+    if (call_only.exit_decision && call_only.exit_decision->pnl && both.exit_decision && both.exit_decision->pnl &&
+        baseline && baseline->pnl) {
+        const auto& c = *call_only.exit_decision->pnl;
+        const auto& p = *baseline->pnl;
+        const auto& total = *both.exit_decision->pnl;
+        CHECK(Near(total.iv_pnl, c.iv_pnl, 1e-12));
+        CHECK(Near(total.gamma_pnl, c.gamma_pnl + p.gamma_pnl, 1e-12));
+        CHECK(Near(total.theta_cost, c.theta_cost + p.theta_cost, 1e-12));
+        CHECK(Near(total.option_exit_now, c.option_exit_now + p.option_exit_now, 1e-12));
+        CHECK(Near(total.option_exit_at_end, c.option_exit_at_end + p.option_exit_at_end, 1e-12));
+    }
+
+    const auto unavailable = [&](te::VolMisprice& slot) {
+        CHECK(slot.OnTick(missing, held).option_orders.empty());
+        CHECK(slot.exit_decision && slot.exit_decision->reason == "hold_forecast_unavailable" &&
+              !slot.exit_decision->pnl);
+    };
+    auto no_greeks = before_gap;
+    settings.greeks_mode = "market";
+    no_greeks.InitializeSmile(settings);
+    unavailable(no_greeks);
+    auto no_mid = before_gap;
+    put.ask_time_ns.reset();
+    unavailable(no_mid);
+
+    // Narrow the put spread enough to pass ordinary entry checks while its bid still has no IV.
+    auto entry = before_gap;
+    put.ask_time_ns = missing.time_ns;
+    put.asks.front().price = Grid(4.01);
+    (void)entry.OnTick(missing, {});
+    const auto buy = std::ranges::find(entry.portfolio_decisions, &put, &te::VolMisprice::PortfolioDecision::buy);
+    CHECK(buy != entry.portfolio_decisions.end() && buy->improvement > buy->buffer &&
+          buy->result == "below_adaptive_entry_gain" && std::isnan(buy->adaptive_entry_gain));
+
     review(strategy, refresh(82), false);
 }
 

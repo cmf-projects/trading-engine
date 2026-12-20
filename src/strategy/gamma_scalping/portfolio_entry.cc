@@ -361,7 +361,8 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
             const double option_liquidation = costs->exit_spread + costs->exit_commission;
             leg.money_gamma = greeks.value->gamma * point_value;
             leg.money_annual_theta = greeks.value->theta * point_value;
-            if (entry.adaptive_iv_forecast && (adaptive_leg || adaptive_entry)) {
+            // Only held legs can skip IV reversion. After warmup, entry still requires current market IV.
+            if (entry.adaptive_iv_forecast && (adaptive_entry || (adaptive_leg && Pos(iv)))) {
                 const auto state = portfolio_quotes_.find(id);
                 if (state != portfolio_quotes_.end() && state->second.iv_samples >= kIvWarmupSamples) {
                     leg.iv_reversion_pnl = greeks.value->vega * point_value * (state->second.iv_reference - iv);
