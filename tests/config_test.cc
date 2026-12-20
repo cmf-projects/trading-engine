@@ -683,8 +683,9 @@ void TestDynamicsModes() {
     const auto model = (ConfigDirectory() / "slot's seed.json").string();
     const auto dump_setting = "dump_dir=" + path_literal(dump) + "\n";
     const auto model_setting = "smile.dynamics.model_path=" + path_literal(model) + "\n";
-    const std::string single = "uds_path='/tmp/s'\npopulation_id='compare'\nfut_dataset='f'\nopt_dataset='o'\n"
-                               "smile.approximation='svi'\nrun." + dump_setting;
+    const std::string no_run = "uds_path='/tmp/s'\npopulation_id='compare'\nfut_dataset='f'\nopt_dataset='o'\n"
+                               "smile.approximation='svi'\n";
+    const auto single = no_run + "run." + dump_setting;
     const std::string variant = "[strategies.a.variants.on]\nslot_id=4\nsmile.approximation='svi'\n";
     const std::string default_path = "smile_dynamics.json";
     const auto check_slot = [](const te::Config& slot, const std::string& strategy,
@@ -692,18 +693,46 @@ void TestDynamicsModes() {
         CHECK(slot.strategy_mode == strategy);
         CHECK(slot.smile.dynamics.mode == mode);
         CHECK(slot.smile.dynamics.model_path == path);
-        const auto replay = PopulationFrom(EffectiveText(slot));
+        const auto text = EffectiveText(slot);
+        const auto direct = te::LoadConfig(WriteTemp(text));
+        CHECK(direct.run_task == slot.run_task && direct.strategy_mode == strategy);
+        CHECK(direct.smile.dynamics.mode == mode && direct.smile.dynamics.model_path == path);
+        const auto replay = PopulationFrom(text);
         CHECK(!replay.multi && replay.slots.size() == 1);
         const auto& restored = replay.slots.at(0);
+        CHECK(restored.run_task == slot.run_task);
         CHECK(restored.strategy_mode == strategy && restored.smile.dynamics.mode == mode);
         CHECK(restored.smile.dynamics.model_path == path && restored.slot_id == slot.slot_id);
+    };
+    const auto check_single = [&](const std::string& body, const std::string& strategy,
+                                  const std::string& mode, const std::string& task = "strategy") {
+        const auto direct = te::LoadConfig(WriteTemp(body));
+        const auto slot = PopulationFrom(body).slots.at(0);
+        CHECK(direct.run_task == task && slot.run_task == task);
+        CHECK(direct.strategy_mode == strategy && direct.smile.dynamics.mode == mode);
+        CHECK(direct.smile.dynamics.model_path == default_path);
+        check_slot(slot, strategy, mode, default_path);
+    };
+    const auto reject = [](const std::string& body, const std::string& source, const std::string& mode) {
+        const auto dynamics = "smile.dynamics.mode=" + mode;
+        ExpectThrow(body, dynamics.c_str());
+        ExpectPopulationError(body, {source + "=frozen", dynamics, "frozen or disabled"});
     };
     for (const std::string run : {"train", "frozen", "adaptive"}) {
         const auto one = single + "run.mode='" + run + "'\n";
         const auto many = shared + "[run]\nmode='" + run + "'\n" + dump_setting;
         for (const std::string mode : {"disabled", "train", "frozen", "adaptive"}) {
             const auto setting = "smile.dynamics.mode='" + mode + "'\n";
-            check_slot(PopulationFrom(one + setting).slots.at(0), run, mode, default_path);
+            if (run == "frozen" && (mode == "train" || mode == "adaptive")) {
+                reject(one + setting, "run.mode", mode);
+                reject(one + "run.task='strategy'\nstrategy.mode='adaptive'\nsmile.dynamics.enabled=false\n" +
+                       setting + model_setting, "run.mode", mode);
+                reject(single + "strategy.mode='frozen'\n" + setting, "strategy.mode", mode);
+                reject(no_run + "strategy.mode='frozen'\n" + setting, "strategy.mode", mode);
+                check_single(one + "run.task='estimator'\n" + setting, run, mode, "estimator");
+            } else {
+                check_single(one + setting, run, mode);
+            }
             ExpectPopulationError(many + variant + setting,
                                   {"slot_id=4", "smile.dynamics.mode", "run.mode", "smile.dynamics.enabled"});
         }
@@ -730,10 +759,8 @@ void TestDynamicsModes() {
             CHECK(EffectiveText(replay.slots.at(i)) == EffectiveText(population.slots[i]));
     }
 
-    // In a single config, run.mode wins over strategy.mode but does not prevent a model write.
-    const auto frozen = single + "run.mode='frozen'\nstrategy.mode='adaptive'\nsmile.dynamics.enabled=false\n"
-                                "smile.dynamics.mode='train'\n" + model_setting;
-    check_slot(PopulationFrom(frozen).slots.at(0), "frozen", "train", model);
+    check_single(single + "run.mode='adaptive'\nstrategy.mode='frozen'\nsmile.dynamics.mode='train'", "adaptive", "train");
+    check_single(no_run + "strategy.mode='frozen'\nsmile.dynamics.mode='frozen'", "frozen", "frozen");
     ExpectPopulationError(single + "run.mode='disabled'", {"run.mode"});
     ExpectPopulationError(single + "smile.dynamics.mode='unknown'", {"smile.dynamics.mode"});
 }
