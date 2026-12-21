@@ -13,6 +13,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using namespace transport;
@@ -529,6 +530,64 @@ void CompareSegments(const std::filesystem::path& full, const std::filesystem::p
     }
 }
 
+void CheckpointQuoteAge(const std::filesystem::path& root) {
+    constexpr auto first = 100 * kSecond, last = 240 * kSecond, max_age = 120 * kSecond;
+    const BusBookUpdate quote{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 1}}, {{{101, 0}, 1}}};
+    for (bool source_keyframes : {false, true}) {
+        auto cfg = Config(root, source_keyframes ? "source-quotes" : "change-quotes");
+        cfg.delta_ns = 1;
+        cfg.md_lag_ns = 0;
+        cfg.step_ns = -1;
+        auto play = [&](std::uint64_t start, std::uint64_t end, bool mismatch = false) {
+            return te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
+                [&](SpscBus& bus, const auto& receive, const auto&) {
+                    Require(receive() == BusMsgType::Open, "missing Open");
+                    auto ack = MakeBusOpenOk(cfg.population_id, 1);
+                    if (source_keyframes != mismatch) ack.message = "source_snapshot_keyframes=true";
+                    Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(ack)), "OpenAck failed");
+                    if (mismatch) {
+                        Require(receive() == BusMsgType::Close, "feed mode changed without Close");
+                        return;
+                    }
+                    for (auto now : {first, last}) {
+                        if (now < start || now > end) continue;
+                        BusTick tick{};
+                        tick.pop_ts_ns = now;
+                        tick.slots.push_back({.slot_id = cfg.slot_id, .books = {}, .trades = {}});
+                        if (now == start) {
+                            tick.books = {quote};
+                            tick.n_books = 1;
+                        } else if (source_keyframes) {
+                            tick.slots.front().books = {quote};
+                            tick.slots.front().n_books = 1;
+                        }
+                        Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "Tick failed");
+                        Require(receive() == BusMsgType::Advance, "missing Advance");
+                    }
+                    Require(bus.TrySend(BusMsgType::End, {}), "End failed");
+                });
+        };
+        const auto continuous = play(first, last);
+        Require(continuous.ok, continuous.error);
+        cfg.estimator.checkpoint_out = (root / "quotes.json").string();
+        const auto saved = play(first, first);
+        Require(saved.ok, saved.error);
+        cfg.estimator.start = "resume";
+        cfg.estimator.checkpoint_in = std::exchange(cfg.estimator.checkpoint_out, {});
+        const auto resumed = play(last, last);
+        Require(resumed.ok, resumed.error);
+        for (const auto* result : {&continuous, &resumed}) {
+            const auto* book = result->books.Find(cfg.slot_id, kFuture);
+            const auto expected = source_keyframes ? last : first;
+            Require(book && book->bid_time_ns == expected && book->ask_time_ns == expected &&
+                    book->fresh(last, max_age) == source_keyframes, "incorrect age of a repeated quote");
+        }
+        const auto rejected = play(last, last, true);
+        Require(!rejected.ok && rejected.ticks == 0 && rejected.error.contains("source_snapshot_keyframes"),
+                "resume accepted a different feed mode");
+    }
+}
+
 void CheckpointReplay(const std::filesystem::path& root, const std::string& target, bool ensemble = false) {
     using te::checkpoint::Archive;
     const bool rv = target == "rv";
@@ -896,6 +955,7 @@ int main() {
         RvGapRecovery(root);
         CannotMixJournalModels(root);
         CompanionJournalPreservesOrders(root);
+        CheckpointQuoteAge(root);
         CheckpointReplay(root, "iv");
         CheckpointReplay(root, "rv");
         CheckpointReplay(root, "iv", true);

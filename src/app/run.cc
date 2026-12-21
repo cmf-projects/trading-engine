@@ -129,7 +129,7 @@ struct FeedLink {
     return FeedLink(std::move(*out_map), std::move(*in_map));
 }
 
-[[nodiscard]] Status OpenPopulation(FeedLink& link, const PopulationConfig& cfg) {
+[[nodiscard]] OkOr<transport::BusOpenAck> OpenPopulation(FeedLink& link, const PopulationConfig& cfg) {
     transport::BusOpen opened = MakeOpen(cfg);
     LOG_INFO("open components={}", opened.components.size());
     transport::EncodeBusOpenInto(opened, link.encode_buf);
@@ -148,7 +148,7 @@ struct FeedLink {
     if (open_ack.population_id != opened.population_id || open_ack.n_slots != opened.slots.size()) {
         return Err("OpenAck population_id or n_slots does not match Open");
     }
-    return {};
+    return open_ack;
 }
 
 struct OrderState {
@@ -860,7 +860,10 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         if (std::ranges::any_of(slots, [](const auto& item) { return !item.second.configured; })) {
             return std::unexpected("slot initialization failed");
         }
-        if (auto status = OpenPopulation(*link, population); !status) return status;
+        const auto opened = OpenPopulation(*link, population);
+        if (!opened) return std::unexpected(opened.error());
+        const bool source_keyframes = opened->message == "source_snapshot_keyframes=true";
+        for (auto& [id, state] : slots) state.checkpoint.SetSourceSnapshotKeyframes(source_keyframes);
         Status ticks;
         WorkerTeam::Run(WorkerLimit(slots, population.workers), [&](const WorkerTeam& team) {
             ticks = DriveTicks(*link, result, slots, now, team);
