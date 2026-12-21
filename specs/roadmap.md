@@ -12,6 +12,8 @@
 | 4. Торговые решения и исполнение | Есть в коде | Вход, удержание, выход и фьючерсный хедж учитывают исполненные позиции, сроки и издержки. См. [торговый цикл](../docs/STRATEGY_FLOW.md) |
 | 5. Учёт и сравнение прогонов | Есть в коде | Для каждого слота доступны конфиг, исполнения и сводка. Ранее описанные проверки приведены в [сравнении вариантов](../docs/validation/multi-strategy-xeur.md) и [проверке портфеля](../docs/PORTFOLIO_ENTRY_VALIDATION.md) |
 | 6. [Эстиматоры RV, IV и поверхности](#estimators) | EST-01–23 и два исправления в `dev` | Исследовательские слоты без заявок. Проверены прогнозы, восстановление IV и RV и сравнение на общей выборке |
+| 7. [Срез на 20 декабря](2026-12-20-project-review/requirements.md) | [Статическое ревью завершено](2026-12-20-project-review/review.md) | [Карта поведения и проверки](2026-12-20-project-review/validation.md) охватывают путь тика, режимы, снимки и отчёты. Замечания R1–R4 разобраны в шаге 8. |
+| 8. [FIX-01–04](2026-12-21-review-fixes/requirements.md) | В `dev` вошли PR [#48](https://github.com/cmf-projects/trading-engine/pull/48), [#49](https://github.com/cmf-projects/trading-engine/pull/49), [#50](https://github.com/cmf-projects/trading-engine/pull/50), [#51](https://github.com/cmf-projects/trading-engine/pull/51) | Независимый от прогрева факт RV, устойчивое окно стратегии, проверка путей и чисел. [Проверки по веткам, 48 из 48 на совокупных изменениях и ограничения](2026-12-21-review-fixes/validation.md). |
 
 <a id="estimators"></a>
 ## Шаг 6. Эстиматоры RV, IV и поверхности
