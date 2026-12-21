@@ -1,4 +1,5 @@
 #include "feed_fixture.hpp"
+#include "estimator/checkpoint.hpp"
 #include "log/log.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <map>
 #include <ranges>
+#include <regex>
 
 namespace {
 
@@ -75,6 +77,7 @@ ReplayOutputs CheckMixedEnd(const std::filesystem::path& root, std::uint32_t wor
             Require(receive() == BusMsgType::Open, "missing Open");
             BusOpen open;
             Require(DecodeBusOpen(payload.data(), payload.size(), open), "bad Open");
+            Require(!open.slot_observations, "requested slot flags from a legacy venue");
             Require(open.components.size() == 2 && open.slots.size() == 3, "wrong shared feed or slots");
             for (const auto& slot : cfg.slots) {
                 const auto row = std::ranges::find(open.slots, slot.slot_id, &BusSlotConfig::slot_id);
@@ -177,6 +180,83 @@ ReplayOutputs CheckMixedEnd(const std::filesystem::path& root, std::uint32_t wor
         }
     }
     return outputs;
+}
+
+void CheckSlotObservations(const std::filesystem::path& root) {
+    const std::string id = "slot-observations";
+    auto cfg = MakeConfig(root, id);
+    cfg.slots.resize(2);
+    auto& trading = cfg.slots[0];  // 7
+    auto& research = cfg.slots[1]; // 1
+    trading.step_ns = research.step_ns = 10 * kMs;
+    trading.delta_ns = 5 * kMs;
+    research.run_task = "estimator";
+    auto& settings = research.estimator;
+    settings.enabled = true;
+    settings.target = "rv";
+    settings.models = {{.id = "roll", .kind = "rolling", .window_seconds = 2, .min_observations = 1}};
+    settings.model_id = "roll";
+    settings.sample_seconds = settings.forecast_seconds = 1;
+    settings.horizons_seconds = {1};
+    settings.checkpoint_out = (root / "observed.json").string();
+
+    te::MarketTime clock;
+    clock.Configure(research.market_time);
+    const auto start = clock.LastTrade(20260615) - 9'000 * kMs;
+    const auto play = [&](bool submit, bool final_grid) {
+        trading.qty = trading.position_limit = submit ? 1 : 0;
+        const auto result = te::test::RunFeedFixture(cfg, trading.uds_path, id,
+            [&](SpscBus& bus, const auto& receive, const auto& payload) {
+                Require(receive() == BusMsgType::Open, "missing Open");
+                BusOpen open;
+                Require(DecodeBusOpen(payload.data(), payload.size(), open) && open.slot_observations,
+                        "did not request advertised slot flags");
+                Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(MakeBusOpenOk(id, 2))), "OpenAck failed");
+                BusTick tick{};
+                tick.slots = {{.slot_id = 1, .books = {}, .trades = {}},
+                              {.slot_id = 7, .books = {}, .trades = {}}};
+                const auto send = [&](std::uint64_t now) {
+                    tick.pop_ts_ns = now;
+                    Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "Tick failed");
+                    return receive();
+                };
+                tick.books = {{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 5}}, {{{100, 0}, 5}}},
+                              {kOption, BusBookPatchKind::Keyframe, {{{0, 45}, 5}}, {{{0, 45}, 5}}}};
+                tick.n_books = 2;
+                Require(send(start - 60'000 * kMs) == BusMsgType::Advance, "order during warmup");
+                tick.books.front().bids.front().price = tick.books.front().asks.front().price = {100, 40};
+                auto reply = send(start);
+                tick.n_books = 0;
+                if (submit) {
+                    BusOrderBatch batch;
+                    Require(reply == BusMsgType::OrderBatch && DecodeBusOrderBatch(payload.data(), payload.size(), batch)
+                            && batch.orders.size() == 1 && batch.orders.front().slot_id == 7, "expected slot 7 IOC");
+                    Require(bus.TrySend(BusMsgType::OrdersAck, EncodeBusOrdersAck(MakeOrdersAckOk())), "OrdersAck failed");
+                    Require(receive() == BusMsgType::Advance, "missing Advance");
+                    const auto& order = batch.orders.front();
+                    tick.slots[0].observe = false;
+                    tick.slots[1].trades = {{order.client_order_id, BusExecType::Fill, kOption, order.price, 1, 0}};
+                    reply = send(start + 5 * kMs);
+                    tick.slots[0].observe = true;
+                    tick.slots[1].trades.clear();
+                }
+                Require(reply == BusMsgType::Advance, "unexpected order on IOC arrival");
+                if (final_grid) Require(send(start + 10 * kMs) == BusMsgType::Advance, "empty grid tick failed");
+                Require(bus.TrySend(BusMsgType::End, {}), "End failed");
+            }, kSlotObservations);
+        Require(result.ok, result.error);
+        const auto saved = Read(settings.checkpoint_out);
+        const auto expected = final_grid ? start + 10 * kMs : start;
+        Require(te::checkpoint::Archive::Parse(saved).Time() == expected, "incorrect last observation time");
+        // Parse already verified the checksum. Wall time spent computing an RV
+        // forecast varies between replays and also changes that checksum.
+        static const std::regex timing(R"re("(compute_ns|checksum)":\d+)re");
+        return std::regex_replace(saved, timing, R"("$1":0)");
+    };
+    for (bool final_grid : {false, true}) {
+        const auto baseline = play(false, final_grid);
+        Require(play(true, final_grid) == baseline, "foreign IOC changed estimator state");
+    }
 }
 
 void CheckWorkerEquivalence(const std::filesystem::path& root) {
@@ -511,6 +591,7 @@ int main() {
         CheckEstimatorResume(path);
         Require(!std::filesystem::exists(std::filesystem::path(path) / "checkpoint/7/estimator/members.tsv"),
                 "ensemble diagnostics survived a single-model rerun");
+        CheckSlotObservations(path);
         CheckWorkerEquivalence(path);
         CheckWorkerFailure(path);
         CheckFailedModelReload(path);

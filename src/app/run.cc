@@ -110,6 +110,9 @@ struct FeedLink {
     std::vector<std::uint8_t> encode_buf;
     std::vector<std::uint8_t> payload;
 
+    bool slot_observations = false;
+    bool market_eof = false;
+
     FeedLink(transport::ShmQueueMapping out, transport::ShmQueueMapping in)
         : out_map(std::move(out)),
           in_map(std::move(in)),
@@ -126,11 +129,14 @@ struct FeedLink {
     if (!out_map || !in_map) {
         return Err("attach shm failed");
     }
-    return FeedLink(std::move(*out_map), std::move(*in_map));
+    FeedLink link(std::move(*out_map), std::move(*in_map));
+    link.slot_observations = ack.message == transport::kSlotObservations;
+    return link;
 }
 
 [[nodiscard]] Status OpenPopulation(FeedLink& link, const PopulationConfig& cfg) {
     transport::BusOpen opened = MakeOpen(cfg);
+    opened.slot_observations = link.slot_observations;
     LOG_INFO("open components={}", opened.components.size());
     transport::EncodeBusOpenInto(opened, link.encode_buf);
     if (!link.to_venue.TrySend(transport::BusMsgType::Open, link.encode_buf)) {
@@ -293,6 +299,7 @@ Status SendOrders(FeedLink& link, const transport::BusOrderBatch& batch, FeedRes
         ack_orders.status != transport::AckStatus::Ok) {
         return Err("OrdersAck error: " + ack_orders.message);
     }
+    link.market_eof = ack_orders.message == transport::kMarketEofMessage;
     result.orders += static_cast<int>(batch.orders.size());
     return {};
 }
@@ -446,6 +453,7 @@ struct SlotRuntime {
     SessionDump dump;
     EstimatorFeed estimator;
     SlotCheckpoint checkpoint;
+    std::uint64_t last_observation_ns = 0;
     bool repeated_boundary = false;
     bool estimator_only = false;
     VolMisprice strategy;
@@ -463,7 +471,9 @@ struct SlotRuntime {
 
 using Slots = std::map<std::uint32_t, SlotRuntime>;
 
-Status Decide(SlotRuntime& state, std::uint64_t now, int day, const WorkerTeam* forecast_workers) {
+Status Decide(SlotRuntime& state, std::uint64_t now, int day, bool market_eof,
+              const WorkerTeam* forecast_workers) {
+    state.last_observation_ns = now;
     auto& slot = *state.books;
     if (std::exchange(state.repeated_boundary, false)) return {};
     if (auto status = state.estimator.OnTick(slot, now); !status) return status;
@@ -488,9 +498,11 @@ Status Decide(SlotRuntime& state, std::uint64_t now, int day, const WorkerTeam* 
         expired != 0) {
         return Err("expiry " + std::to_string(expired) + " passed with open positions or unresolved IOC orders");
     }
+    // During the drain, retain expiry checks but do not create new orders.
+    if (market_eof) return {};
     const auto* hedge = orders.portfolio_hedge ? &*orders.portfolio_hedge : nullptr;
-    state.instruments.Update(slot, strategy, now, day, state.tick_size, state.hedge_released,
-                             keep_expiry, hedge);
+    state.instruments.Update(slot, strategy, now, day, state.tick_size,
+                             std::exchange(state.hedge_released, false), keep_expiry, hedge);
     CollectOrders(strategy, slot, orders, now, state.dump, forecast_workers);
     if (strategy.exit_decision && strategy.exit_decision->reason == "option_close_window_missed") {
         return Err("last executable option close was missed");
@@ -530,7 +542,7 @@ public:
         LOG_INFO("strategy pool slots={} workers={}", ordered_.size(), workers_.Size());
     }
 
-    Status Run(std::uint64_t now) {
+    Status Run(std::uint64_t now, bool market_eof) {
         const int day = ClockDay(now);
         std::atomic<std::size_t> remaining_slots{ordered_.size()};
         workers_.ForEach(ordered_.size(), [&](std::size_t i) {
@@ -540,7 +552,9 @@ public:
                 // Prefer queued slots over regenerating Monte Carlo paths in
                 // separate blocks. Expose candidate tasks in the last wave.
                 const bool last_wave = remaining_slots.load(std::memory_order_relaxed) <= workers_.Size();
-                slot.decision = Decide(slot, now, day, last_wave ? &workers_ : nullptr);
+                if (slot.frame->observe) {
+                    slot.decision = Decide(slot, now, day, market_eof, last_wave ? &workers_ : nullptr);
+                }
             } catch (const std::exception& e) {
                 slot.decision = std::unexpected(e.what());
             } catch (...) {
@@ -618,7 +632,8 @@ Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& re
         if (!status && fill_error.empty()) {
             fill_error = "slot " + std::to_string(id) + ": " + status.error();
         }
-        state.hedge_released = had_hedge && !state.orders.portfolio_hedge;
+        // Expiry can cancel the last live order on another slot's arrival tick.
+        if (had_hedge && !state.orders.portfolio_hedge) state.hedge_released = true;
     }
     if (!fill_error.empty()) return Err(std::move(fill_error));
 #if CMF_HOT_LOG
@@ -629,7 +644,7 @@ Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& re
     const auto t2 = std::chrono::steady_clock::now();
     const auto t3 = t2;
 #endif
-    if (auto status = decisions.Run(tick.pop_ts_ns); !status) return status;
+    if (auto status = decisions.Run(tick.pop_ts_ns, link.market_eof); !status) return status;
 #if CMF_HOT_LOG
     const auto t4 = std::chrono::steady_clock::now();
 #endif
@@ -890,12 +905,12 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         if (state.dump_open) {
             if (session && state.error.empty()) {
                 auto staged = Attempt([&]() -> Status {
-                    state.checkpoint.Stage(state.estimator, state.books, now);
+                    state.checkpoint.Stage(state.estimator, state.books, state.last_observation_ns);
                     return {};
                 });
                 if (!staged) AppendError(state.error, staged.error());
             }
-            auto journal = Attempt([&] { return state.estimator.Finish(now); });
+            auto journal = Attempt([&] { return state.estimator.Finish(state.last_observation_ns); });
             if (!journal) AppendError(state.error, journal.error());
             auto output = Attempt([&] { return state.dump.Finish(
                 state.configured && !state.estimator_only ? &state.strategy : nullptr); });

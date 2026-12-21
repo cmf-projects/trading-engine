@@ -33,7 +33,7 @@ enum class PortfolioRegression { None, ReservedSale, PartialSale, PinnedFuture }
 
 enum class ReplacementOutcome { None, Buy, Hold };
 
-enum class Finish { BetweenLegs, Flat, EarlyEnd, Unhedged, UnhedgedBeforeFill };
+enum class Finish { BetweenLegs, Flat, EarlyEnd, EofDrain, Unhedged, UnhedgedBeforeFill };
 
 struct Episode {
     const char* name;
@@ -134,8 +134,9 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
                     BusOrderBatch batch;
                     Require(DecodeBusOrderBatch(payload.data(), payload.size(), batch), "bad order batch");
                     orders = std::move(batch.orders);
-                    Require(to_engine.TrySend(BusMsgType::OrdersAck,
-                        EncodeBusOrdersAck({.status = AckStatus::Ok, .message = {}})), "could not send OrdersAck");
+                    auto ack = MakeOrdersAckOk();
+                    if (finish == Finish::EofDrain) ack.message = kMarketEofMessage;
+                    Require(to_engine.TrySend(BusMsgType::OrdersAck, EncodeBusOrdersAck(ack)), "could not send OrdersAck");
                     reply = receive();
                 }
                 Require(reply == BusMsgType::Advance, "expected Advance");
@@ -358,6 +359,12 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
             tick(entry_at, {100, 40});
             queue_fill(kOption, BusSide::Buy);
             tick(first_fill_at, {100, 40});
+            if (finish == Finish::EofDrain) {
+                // With a normal ACK the very same fill generates the hedge below.
+                Require(orders.empty(), "new hedge order after market EOF");
+                Require(end(), "could not send End after drain");
+                return;
+            }
             if (!unhedged) {
                 queue_fill(kFuture, BusSide::Sell);
                 tick(first_fill_at + delay, {100, 40});
@@ -395,6 +402,11 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     }
     std::ifstream report(root / name / "1" / "summary.txt");
     const std::string summary((std::istreambuf_iterator<char>(report)), {});
+    if (finish == Finish::EofDrain) {
+        Require(result.orders == 1 && result.trades == 1 && summary.contains("fills 1\n") &&
+                summary.contains(std::string("open ") + kOption + " 1 "), "lost the fill after EOF");
+        return;
+    }
     if (regression != PortfolioRegression::None) {
         Require(summary.contains("open_positions 0\n"), "unfinished inventory in summary");
         std::ifstream fills(root / name / "1" / "trades_train.tsv");
@@ -490,6 +502,7 @@ int main(int argc, char** argv) {
         Episode{.name = "between-legs", .finish = Finish::BetweenLegs, .interrupted = true},
         Episode{"flat", Finish::Flat},
         Episode{"early-end", Finish::EarlyEnd},
+        Episode{"eof-drain", Finish::EofDrain},
         Episode{.name = "daily-session-gap", .finish = Finish::EarlyEnd, .daily_session_gap = true},
         Episode{"unhedged", Finish::Unhedged},
         Episode{.name = "unhedged-before-fill", .finish = Finish::UnhedgedBeforeFill, .interrupted = true},
