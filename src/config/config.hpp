@@ -180,7 +180,7 @@ struct PopulationConfig {
 // Resolves the model or ensemble after inheritance, including for single-slot configs.
 [[nodiscard]] PopulationConfig LoadPopulationConfig(const std::string& path);
 // Also called by RunFeed for programmatically constructed populations.
-void ValidateEstimatorPaths(const std::vector<Config>& slots);
+void ValidateCheckpointPaths(const std::vector<Config>& slots);
 void WritePopulationConfig(std::ostream& out, const PopulationConfig& population);
 
 }  // namespace te

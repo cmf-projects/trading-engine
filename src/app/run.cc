@@ -814,7 +814,7 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         return result;
     }
     try {
-        ValidateEstimatorPaths(population.slots);
+        ValidateCheckpointPaths(population.slots);
     } catch (const std::exception& e) {
         result.error = e.what();
         return result;

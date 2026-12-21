@@ -191,6 +191,51 @@ void CheckWorkerEquivalence(const std::filesystem::path& root) {
     }
 }
 
+void CheckModelDumpConflict(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    auto population = MakeConfig(root, "model-conflict");
+    auto& slot = population.slots.front();
+    slot.strategy_mode = "frozen";
+    slot.smile.approximation = "svi";
+    slot.smile.dynamics.mode = "frozen";
+    const auto dir = root / slot.population_id;
+    const auto summary = dir / "7/summary.txt";
+    const auto manifest = dir / "1/estimator/manifest.json";
+    fs::create_directories(summary.parent_path());
+    fs::create_directories(manifest.parent_path());
+    std::ofstream(summary) << "old summary";
+    std::ofstream(manifest) << "old manifest";
+    std::ofstream(dir / "config.toml") << "old population";
+    te::ControlConn conn;
+    const auto reject = [&](const auto& config) {
+        const auto result = te::RunFeed(conn, config, {});
+        Require(!result.ok && result.error.contains("model_path") && result.error.contains("conflicts"),
+                "direct RunFeed missed a model collision: " + result.error);
+        Require(Read(summary) == "old summary" && Read(manifest) == "old manifest" &&
+                Read(dir / "config.toml") == "old population", "dump modified before model validation");
+    };
+    slot.smile.dynamics.model_path = summary.string();
+    reject(slot);
+    fs::create_hard_link(manifest, root / "manifest-alias.json");
+    slot.smile.dynamics.model_path = (root / "manifest-alias.json").string();
+    reject(population);
+
+    const auto model = root / "shared-model.json";
+    std::ofstream(model) << "original model";
+    slot.smile.dynamics.model_path = model.string();
+    auto& research = population.slots.at(1);
+    research.run_task = "estimator";
+    research.estimator.checkpoint_out = model.string();
+    reject(population);
+    research.estimator.checkpoint_out.clear();
+    research.estimator.start = "resume";
+    research.estimator.checkpoint_in = model.string();
+    te::ValidateCheckpointPaths(population.slots);  // Two readers can share a path.
+    slot.strategy_mode = slot.smile.dynamics.mode = "adaptive";
+    reject(population);
+    Require(Read(model) == "original model", "mixed-slot validation overwrote the model");
+}
+
 void CheckWorkerFailure(const std::filesystem::path& root) {
     const std::string id = "worker-failure";
     auto cfg = MakeConfig(root, id);
@@ -461,6 +506,7 @@ int main() {
     const auto* path = mkdtemp(pattern);
     if (!path) return 1;
     try {
+        CheckModelDumpConflict(path);
         CheckEstimatorResume(path, true);
         CheckEstimatorResume(path);
         Require(!std::filesystem::exists(std::filesystem::path(path) / "checkpoint/7/estimator/members.tsv"),

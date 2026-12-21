@@ -1,5 +1,6 @@
 #include "app/estimator_feed.hpp"
 
+#include "config/dump_files.hpp"
 #include "estimator/checkpoint.hpp"
 #include "estimator/ensemble.hpp"
 #include "estimator/model.hpp"
@@ -126,7 +127,7 @@ Status EstimatorFeed::Begin(const Config& cfg) {
     const bool enabled = cfg.estimator.enabled || cfg.run_task == "estimator";
     if (enabled) inputs_.emplace(cfg);
     const auto directory = std::filesystem::path(cfg.dump_dir.empty() ? "dump" : cfg.dump_dir) / cfg.population_id /
-        std::to_string(cfg.slot_id) / "estimator";
+        std::to_string(cfg.slot_id) / dump_files::estimator_dir;
     std::error_code error;
     if (std::filesystem::is_symlink(directory, error))
         return std::unexpected("estimator output directory must not be a symlink: " + directory.string());
@@ -134,8 +135,7 @@ Status EstimatorFeed::Begin(const Config& cfg) {
         return std::unexpected("inspect estimator output directory " + directory.string() + ": " + error.message());
     // Match the session dump's repeat-run convention while holding its lock.
     // Remove only our known outputs; do not recursively remove user files.
-    for (const auto name : {"manifest.json", "instruments.tsv", "observations.tsv", "forecasts.tsv", "scores.tsv", "members.tsv",
-                            "metrics_by_option.tsv", "metrics_by_future.tsv"}) {
+    for (const auto name : dump_files::estimator) {
         const auto file = directory / name;
         error.clear();
         if (std::filesystem::is_directory(file, error))

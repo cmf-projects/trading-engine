@@ -765,6 +765,97 @@ void TestDynamicsModes() {
     ExpectPopulationError(single + "smile.dynamics.mode='unknown'", {"smile.dynamics.mode"});
 }
 
+void TestDynamicsDumpPaths() {
+    namespace fs = std::filesystem;
+    const auto root = ConfigDirectory() / "model-dump";
+    const auto slot = root / "compare" / "1";
+    fs::create_directories(slot / "estimator");
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='compare'\nrun.mode='frozen'\n"
+        "smile.approximation='svi'\nsmile.dynamics.mode='frozen'\nrun.dump_dir='" + root.string() + "'\n";
+    const auto multi = shared + "[run]\nmode='frozen'\ndump_dir='" + root.string() + "'\n"
+        "[strategies.a.variants.peer]\nslot_id=1\n[strategies.a.variants.reader]\nslot_id=2\n"
+        "smile.approximation='svi'\nsmile.dynamics.enabled=true\n";
+    const auto reject = [&](const fs::path& path) {
+        const auto model = "smile.dynamics.model_path='" + path.string() + "'";
+        ExpectPopulationError(single + model, {"model_path", "slot_id=1", "conflicts"});
+        ExpectPopulationError(multi + model, {"model_path", "slot_id=2", "conflicts"});
+    };
+    const auto summary = slot / "summary.txt";
+    std::ofstream(summary) << "original model";
+    reject(slot / "estimator/../summary.txt");
+    fs::create_symlink(summary, root / "reader.json");
+    reject(root / "reader.json");
+    fs::create_hard_link(summary, root / "alias.json");
+    reject(root / "alias.json");
+    fs::create_symlink(root / "future.json", slot / "config.toml");
+    reject(root / "future.json");
+    for (const auto name : {"manifest.json", "instruments.tsv", "observations.tsv", "forecasts.tsv",
+                            "scores.tsv", "members.tsv", "metrics_by_option.tsv", "metrics_by_future.tsv"}) {
+        const auto journal = slot / "estimator" / name;
+        std::ofstream(journal) << "estimator model";
+        reject(journal);
+        std::string bytes;
+        std::getline(std::ifstream(journal), bytes);
+        CHECK(bytes == "estimator model");
+    }
+    std::string bytes;
+    std::getline(std::ifstream(summary), bytes);
+    CHECK(bytes == "original model");
+    const auto safe = slot / "estimator" / "custom.json";
+    CHECK(PopulationFrom(single + "smile.dynamics.model_path='" + safe.string() + "'").slots.size() == 1);
+}
+
+void TestFutureDumpAliases() {
+    namespace fs = std::filesystem;
+    const auto root = ConfigDirectory() / "future-dump";
+    const auto population = root / "compare";
+    fs::create_directories(root);
+    fs::create_directory_symlink("compare/1", root / "first");
+    fs::create_directory_symlink(population / "2", root / "second");
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='compare'\nrun.dump_dir='" + root.string() + "'\n";
+    const auto model = single + "smile.approximation='svi'\nsmile.dynamics.mode='train'\n";
+    const auto upper = model + "smile.dynamics.model_path='" + (population / "1/SUMMARY.TXT").string() + "'";
+    if (fs::exists(ConfigDirectory() / "FUTURE-DUMP")) {
+        ExpectPopulationError(upper, {"model_path", "conflicts"});
+    } else {
+        CHECK(PopulationFrom(upper).slots.size() == 1);
+    }
+    ExpectPopulationError(model + "smile.dynamics.model_path='" + (root / "first/summary.txt").string() + "'",
+                          {"model_path", "slot_id=1", "conflicts"});
+    ExpectPopulationError(single + "run.task='estimator'\nestimator.checkpoint_out='" +
+                          (root / "first/checkpoint.json").string() + "'", {"checkpoint_out", "population dump"});
+    ExpectPopulationError("uds_path='/tmp/s'\npopulation_id='compare'\nrun.task='estimator'\nrun.dump_dir='" +
+                          (root / "first/../..").string() + "'\nestimator.checkpoint_out='" +
+                          (population / "checkpoint.json").string() + "'", {"checkpoint_out", "population dump"});
+    CHECK(!fs::exists(population));
+
+    fs::create_directories(population / "1");
+    const auto file = population / "model.json";
+    std::ofstream(file) << "original model";
+    const auto config = population / "1/config.toml";
+    fs::create_symlink(root / "second/../model.json", config);
+    const auto multi = shared + "[run]\nmode='frozen'\ndump_dir='" + root.string() + "'\n"
+        "[strategies.a.variants.peer]\nslot_id=1\n[strategies.a.variants.reader]\nslot_id=2\n"
+        "smile.approximation='svi'\nsmile.dynamics.enabled=true\n";
+    ExpectPopulationError(multi + "smile.dynamics.model_path='" + file.string() + "'",
+                          {"model_path", "slot_id=2", "conflicts"});
+    CHECK(!fs::exists(population / "2") && fs::is_symlink(config));
+    std::string bytes;
+    std::getline(std::ifstream(file), bytes);
+    CHECK(bytes == "original model");
+    fs::create_directory_symlink("cycle", root / "cycle");
+    ExpectPopulationError(model + "smile.dynamics.model_path='" + (root / "cycle/x").string() + "'",
+                          {"too many symlinks"});
+    fs::create_directory_symlink(".", root / "link0");
+    for (int i = 1; i <= 5; ++i) {
+        const auto prev = "link" + std::to_string(i - 1);
+        fs::create_directory_symlink(prev + "/" + prev, root / ("link" + std::to_string(i)));
+    }
+    // Depth six, but 63 link expansions in total.
+    ExpectPopulationError(model + "smile.dynamics.model_path='" + (root / "link5/x").string() + "'",
+                          {"too many symlinks"});
+}
+
 void TestPopulationValidation() {
     const std::string header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
     const std::string variant = "[strategies.a.variants.b]\nslot_id=4\n";
@@ -1274,6 +1365,8 @@ int main() {
     TestPopulationInheritance();
     TestPopulationWorkers();
     TestPopulationValidation();
+    TestDynamicsDumpPaths();
+    TestFutureDumpAliases();
     TestGammaMultipliers();
     ExpectThrow("uds_path = \"/tmp/x.sock\"\n", "population_id");
     ExpectThrow("population_id = \"te-1\"\n", "uds_path");
