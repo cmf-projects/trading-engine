@@ -673,6 +673,62 @@ void ExpectPopulationError(const std::string& body, std::initializer_list<std::s
     }
 }
 
+void TestStrategyNumbers() {
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='compare'\n";
+    const auto header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
+    const std::string variant = "[strategies.a.variants.b]\nslot_id=4\n";
+    const auto multi = header + variant;
+    const auto reject = [&](const std::string& key, const std::string& value) {
+        const auto setting = "strategy." + key + "=" + value;
+        ExpectThrow(single + setting, key.c_str());
+        ExpectPopulationError(single + setting, {key});
+        ExpectPopulationError(multi + setting, {key, "slot_id=4"});
+    };
+    for (const auto field : {"qty", "position_limit", "rv_bars", "rv_window_bars", "dump.batch_trades"}) {
+        for (const auto value : {"'0'", "false", "1.0", "1e300", "2147483648", "-2147483649"}) reject(field, value);
+    }
+    const std::string adaptive = "strategy.entry_mode='expected_pnl'\nstrategy.holding_seconds=60\n"
+        "strategy.entry_allocation='portfolio'\nstrategy.exit_mode='hold_vs_close'\nstrategy.portfolio_adaptive_exit=true\n";
+    for (const std::string field : {"adaptive_exit_hedge_step_seconds", "portfolio_min_entry_qty"}) {
+        const auto invalid = adaptive + "strategy." + field + "=1e300";
+        ExpectThrow(single + invalid, field.c_str());
+        ExpectPopulationError(single + invalid, {field});
+        ExpectPopulationError(multi + invalid, {field, "slot_id=4"});
+    }
+    for (const auto field : {"qty", "position_limit", "rv_bars", "edge_in", "edge_out", "hedge_band",
+                             "hedge_cost_ticks", "hedge_multiple"}) reject(field, "-1");
+    reject("rv_bars", "0");
+    reject("edge_out", "0.01");
+    reject("edge_in", "0");
+    reject("liquidate_from_ns", "1.0");
+    for (const auto field : {"hedge_band", "kalman_r_floor", "dump.option_multiplier"}) {
+        reject(field, "9007199254740993");
+        reject(field, "9223372036854775807");
+    }
+    for (const auto field : {"edge_in", "edge_out", "hedge_band", "hedge_cost_ticks", "hedge_multiple",
+                             "kalman_r_floor", "q", "holding_seconds"}) {
+        for (const auto value : {"'1'", "true", "nan", "inf", "-inf"}) reject(field, value);
+    }
+    for (const auto& prefix : {single, multi}) {
+        const auto defaults = PopulationFrom(prefix + "strategy.position_limit=1").slots.at(0);
+        CHECK(defaults.qty == 1 && defaults.rv_bars == 15);
+        const auto idle = PopulationFrom(prefix + "strategy.qty=0\nstrategy.position_limit=0\n"
+            "strategy.rv_bars=1\nstrategy.hedge_band=0\nstrategy.edge_in=1\nstrategy.edge_out=0\n"
+            "strategy.hedge_cost_ticks=0\nstrategy.hedge_multiple=0\nstrategy.dump.batch_trades=0").slots.at(0);
+        CHECK(idle.qty == 0 && idle.position_limit == 0 && idle.rv_bars == 1 && idle.dump_batch_trades == 0);
+        CHECK(idle.edge_in == 1 && idle.edge_out == 0 && idle.hedge_band == 0 &&
+              idle.hedge_cost_ticks == 0 && idle.hedge_multiple == 0);
+        CHECK(PopulationFrom(prefix + "strategy.qty=2147483647").slots.at(0).qty == 2147483647);
+        const auto exact = PopulationFrom(prefix + "strategy.hedge_band=18014398509481984\n"
+            "strategy.kalman_r_floor=18014398509481984\nstrategy.dump.option_multiplier=18014398509481984").slots.at(0);
+        CHECK(exact.hedge_band == 0x1p54 && exact.kalman_r_floor == 0x1p54 && exact.option_multiplier == 0x1p54);
+    }
+    // The variant supplies the matching entry threshold for its inherited exit.
+    const auto group = header + "[strategies.a]\nstrategy.edge_out=0.1\n";
+    ExpectPopulationError(group + variant, {"edge_out", "slot_id=4"});
+    CHECK(PopulationFrom(group + variant + "strategy.edge_in=0.2").slots.at(0).edge_out == 0.1);
+}
+
 void TestDynamicsModes() {
     const auto path_literal = [](const std::string& path) {
         std::ostringstream out;
@@ -1266,6 +1322,7 @@ int main() {
     TestMarketTime();
     TestSviConfig();
     TestSmileCombinations();
+    TestStrategyNumbers();
     TestDynamicsModes();
     TestMissingFile();
     TestPopulationExample();

@@ -105,8 +105,7 @@ void ValidateSettings(const toml::table& table, const std::string& path, const s
     for (const auto& [name, value] : table) {
         const std::string key(name.str());
         const std::string field = section.empty() ? key : section + "." + key;
-        if ((field == "delta_ns" || field == "md_lag_ns" || field == "strategy.portfolio_liquidate_from_ns" ||
-             field == "strategy.liquidate_from_ns") && !value.is_integer())
+        if ((field == "delta_ns" || field == "md_lag_ns") && !value.is_integer())
             throw std::runtime_error(path + "." + field + " must be an integer");
         if (field == "strategy.mode" || field == "smile.dynamics.mode") {
             throw std::runtime_error(path + "." + field + ": use run.mode" +
@@ -140,8 +139,8 @@ void PositiveDecimal(const std::string& text, const std::string& field) {
 }
 
 // Resolve only executable slots. LoadConfig also serves fit_rv, which fits the full catalog.
-Config ParseSlot(const toml::table& table, bool strict = false) {
-    auto cfg = detail::ParseConfig(table, strict);
+Config ParseSlot(const toml::table& table) {
+    auto cfg = detail::ParseConfig(table);
     auto& settings = cfg.estimator;
     // ParseConfig has already checked membership and uniqueness.
     if (settings.ensemble) {
@@ -180,18 +179,11 @@ Config Expand(const toml::table& shared, const toml::table& parent, toml::table 
         dynamics.insert("model_path", (fs::path(dump_dir) / String(shared, "population_id", "population") /
             std::to_string(id) / "smile_dynamics.json").string());
     }
-    Config cfg = ParseSlot(effective, true);
+    Config cfg = ParseSlot(effective);
     cfg.slot_id = id;
     cfg.strategy_name = strategy_name;
     cfg.variant_name = variant_name;
     PositiveDecimal(cfg.impact_lambda, path + ".impact_lambda");
-    if (!(cfg.edge_out >= 0 && cfg.edge_out < cfg.edge_in))
-        throw std::runtime_error(path + ".strategy.edge_out must be >= 0 and below strategy.edge_in");
-    if (cfg.qty < 0 || cfg.position_limit < 0)
-        throw std::runtime_error(path + ".strategy.qty and strategy.position_limit must be nonnegative");
-    if (cfg.rv_bars <= 0) throw std::runtime_error(path + ".strategy.rv_bars must be positive");
-    if (cfg.hedge_band < 0 || cfg.hedge_cost_ticks < 0 || cfg.hedge_multiple < 0)
-        throw std::runtime_error(path + ".strategy.hedge_band, hedge_cost_ticks and hedge_multiple must be nonnegative");
     return cfg;
 }
 

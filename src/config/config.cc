@@ -3,6 +3,7 @@
 #include <toml++/toml.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <charconv>
 #include <type_traits>
@@ -40,6 +41,21 @@ std::uint32_t ReadSlotId(const toml::table& table) {
 
 }  // namespace detail
 namespace {
+
+std::optional<double> StrategyNumber(const auto& node) {
+    if (const auto* integer = node.as_integer()) {
+        const auto value = integer->get();
+        const auto bits = static_cast<std::uint64_t>(value);
+        const auto magnitude = value < 0 ? -bits : bits;
+        // A large integer can still fit exactly when its low bits are zero.
+        if (std::bit_width(magnitude) > std::numeric_limits<double>::digits + std::countr_zero(magnitude))
+            return std::nullopt;
+        return static_cast<double>(value);
+    }
+    const auto* real = node.as_floating_point();
+    if (!real || !std::isfinite(real->get())) return std::nullopt;
+    return real->get();
+}
 
 [[nodiscard]] std::string RequiredString(const toml::table& table, const char* key) {
     const auto* value = table[key].as_string();
@@ -457,7 +473,7 @@ toml::table detail::ReadToml(const std::string& path) {
     }
 }
 
-Config detail::ParseConfig(const toml::table& table, bool strict) {
+Config detail::ParseConfig(const toml::table& table) {
     Config cfg;
     if (table.contains("slot_id")) cfg.slot_id = ReadSlotId(table);
     cfg.strategy_name = OptionalString(table, "strategy_name", {});
@@ -488,30 +504,23 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
         if (const auto* mode = (*strategy)["mode"].as_string()) {
             cfg.strategy_mode = mode->get();
         }
-        auto number = [&](const char* key, double& slot) {
-            if (!strategy->contains(key)) {
-                return;
+        const auto number = [&](const char* key, double& slot) {
+            const auto node = (*strategy)[key];
+            if (!node) return;
+            const auto value = StrategyNumber(node);
+            if (!value) {
+                throw std::runtime_error(std::string("strategy.") + key + " must be a finite number representable as double");
             }
-            if (strict && (!(*strategy)[key].is_number() ||
-                           !std::isfinite((*strategy)[key].value_or(std::numeric_limits<double>::quiet_NaN())))) {
-                throw std::runtime_error(std::string("strategy.") + key + " must be a finite number");
-            }
-            if (const auto value = (*strategy)[key].value<double>()) {
-                slot = *value;
-                return;
-            }
-            if (const auto value = (*strategy)[key].value<std::int64_t>()) {
-                slot = static_cast<double>(*value);
-            }
+            slot = *value;
         };
-        auto integer = [&](const char* key, int& slot) {
-            if (strict && strategy->contains(key) &&
-                (!(*strategy)[key].is_integer() || !(*strategy)[key].value<int>())) {
-                throw std::runtime_error(std::string("strategy.") + key + " must be an integer within range");
+        const auto integer = [](const toml::table& section, const char* key, int& slot, const char* prefix = "strategy.") {
+            const auto node = section[key];
+            if (!node) return;
+            const auto value = node.is_integer() ? node.value<int>() : std::nullopt;
+            if (!value) {
+                throw std::runtime_error(std::string(prefix) + key + " must be an integer within range");
             }
-            if (const auto value = (*strategy)[key].value<std::int64_t>()) {
-                slot = static_cast<int>(*value);
-            }
+            slot = *value;
         };
         if (const auto setting = (*strategy)["allow_reduce_on_invalid_smile"]; setting) {
             const auto* enabled = setting.as_boolean();
@@ -600,19 +609,19 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             }
             cfg.portfolio_allow_replacement = enabled->get();
         }
-        if (strategy->contains("portfolio_liquidate_from_ns")) {
-            const auto time = OptionalU64(*strategy, "portfolio_liquidate_from_ns", 0);
-            if (time == 0 || cfg.entry_allocation != EntryAllocation::Portfolio) {
+        if (const auto setting = (*strategy)["portfolio_liquidate_from_ns"]; setting) {
+            const auto* time = setting.as_integer();
+            if (!time || time->get() <= 0 || cfg.entry_allocation != EntryAllocation::Portfolio) {
                 throw std::runtime_error("toml: portfolio_liquidate_from_ns must be positive and requires entry_allocation portfolio");
             }
-            cfg.portfolio_liquidate_from_ns = time;
+            cfg.portfolio_liquidate_from_ns = static_cast<std::uint64_t>(time->get());
         }
-        if (strategy->contains("liquidate_from_ns")) {
-            const auto time = OptionalU64(*strategy, "liquidate_from_ns", 0);
-            if (time == 0 || cfg.entry_allocation == EntryAllocation::Portfolio) {
+        if (const auto setting = (*strategy)["liquidate_from_ns"]; setting) {
+            const auto* time = setting.as_integer();
+            if (!time || time->get() <= 0 || cfg.entry_allocation == EntryAllocation::Portfolio) {
                 throw std::runtime_error("toml: liquidate_from_ns must be positive and requires single or staged entry_allocation");
             }
-            cfg.liquidate_from_ns = time;
+            cfg.liquidate_from_ns = static_cast<std::uint64_t>(time->get());
         }
         if (const auto setting = (*strategy)["iv_gap_short_only"]; setting) {
             if (!setting.is_boolean() || cfg.entry_mode != EntryMode::IvGap) {
@@ -644,24 +653,22 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             }
         }
         if (const auto gain = (*strategy)["adaptive_exit_min_gain"]; gain) {
-            cfg.adaptive_exit_min_gain = gain.value<double>();
-            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled || !gain.is_number() ||
-                !cfg.adaptive_exit_min_gain || !std::isfinite(*cfg.adaptive_exit_min_gain) ||
-                *cfg.adaptive_exit_min_gain <= 0) {
+            cfg.adaptive_exit_min_gain = StrategyNumber(gain);
+            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled ||
+                !cfg.adaptive_exit_min_gain || *cfg.adaptive_exit_min_gain <= 0) {
                 throw std::runtime_error("toml: adaptive_exit_min_gain must be finite and positive and requires portfolio_adaptive_exit and hedge_cost.enabled");
             }
         }
         if (const auto error = (*strategy)["adaptive_exit_error_multiplier"]; error) {
-            const auto multiplier = error.value<double>();
-            if (!cfg.adaptive_exit_min_gain || !error.is_number() || !multiplier ||
-                !std::isfinite(*multiplier) || *multiplier < 0) {
+            const auto multiplier = StrategyNumber(error);
+            if (!cfg.adaptive_exit_min_gain || !multiplier || *multiplier < 0) {
                 throw std::runtime_error("toml: adaptive_exit_error_multiplier must be finite and nonnegative and requires adaptive_exit_min_gain");
             }
             cfg.adaptive_exit_error_multiplier = *multiplier;
         }
         if (const auto step = (*strategy)["adaptive_exit_hedge_step_seconds"]; step) {
-            const auto seconds = step.value<int>();
-            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled || !step.is_integer() || !seconds ||
+            const auto seconds = step.is_integer() ? step.value<int>() : std::nullopt;
+            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled || !seconds ||
                 *seconds <= 0) {
                 throw std::runtime_error("toml: adaptive_exit_hedge_step_seconds must be a positive integer and requires portfolio_adaptive_exit and hedge_cost.enabled");
             }
@@ -682,8 +689,8 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             cfg.adaptive_iv_forecast = enabled->get();
         }
         if (const auto risk = (*strategy)["adaptive_delta_risk_sigma"]; risk) {
-            const auto multiplier = risk.value<double>();
-            if (!risk.is_number() || !multiplier || !std::isfinite(*multiplier) || *multiplier < 0 ||
+            const auto multiplier = StrategyNumber(risk);
+            if (!multiplier || *multiplier < 0 ||
                 (*multiplier > 0 && !cfg.adaptive_exit_min_gain)) {
                 throw std::runtime_error("toml: adaptive_delta_risk_sigma must be finite and nonnegative and requires adaptive_exit_min_gain when positive");
             }
@@ -691,6 +698,8 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
         }
         number("edge_in", cfg.edge_in);
         number("edge_out", cfg.edge_out);
+        if (!(cfg.edge_out >= 0 && cfg.edge_out < cfg.edge_in))
+            throw std::runtime_error("strategy.edge_out must be >= 0 and below strategy.edge_in");
         number("hedge_band", cfg.hedge_band);
         number("hedge_cost_ticks", cfg.hedge_cost_ticks);
         if (strategy->contains("hedge_spread_mode")) {
@@ -709,6 +718,8 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             cfg.hedge_spread_window_days = static_cast<std::uint32_t>(days->get());
         }
         number("hedge_multiple", cfg.hedge_multiple);
+        if (cfg.hedge_band < 0 || cfg.hedge_cost_ticks < 0 || cfg.hedge_multiple < 0)
+            throw std::runtime_error("strategy.hedge_band, strategy.hedge_cost_ticks and strategy.hedge_multiple must be nonnegative");
         if (strategy->contains("hedge_max_residual_pct")) {
             double pct = -1.0;
             number("hedge_max_residual_pct", pct);
@@ -729,15 +740,17 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
         if (!(cfg.strategy_q >= 0 && std::isfinite(cfg.strategy_q * cfg.strategy_q))) {
             throw std::runtime_error("toml: q must be non-negative with finite variance");
         }
-        if (strategy->contains("kalman_r_floor")) {
-            const auto floor = (*strategy)["kalman_r_floor"].value<double>();
-            if (!floor || !std::isfinite(*floor) || *floor <= 0) {
+        if (const auto setting = (*strategy)["kalman_r_floor"]; setting) {
+            const auto floor = StrategyNumber(setting);
+            if (!floor || *floor <= 0) {
                 throw std::runtime_error("toml: kalman_r_floor must be finite and positive");
             }
             cfg.kalman_r_floor = *floor;
         }
-        integer("qty", cfg.qty);
-        integer("position_limit", cfg.position_limit);
+        integer(*strategy, "qty", cfg.qty);
+        integer(*strategy, "position_limit", cfg.position_limit);
+        if (cfg.qty < 0 || cfg.position_limit < 0)
+            throw std::runtime_error("strategy.qty and strategy.position_limit must be nonnegative");
         if (const auto setting = (*strategy)["portfolio_min_entry_qty"]; setting) {
             const auto minimum = setting.is_integer() ? setting.value<int>() : std::nullopt;
             if (!minimum || cfg.entry_allocation != EntryAllocation::Portfolio ||
@@ -747,7 +760,7 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             cfg.portfolio_min_entry_qty = *minimum;
         }
         if (const auto setting = (*strategy)["entry_max_residual_delta_pct"]; setting) {
-            const auto pct = setting.is_number() ? setting.value<double>() : std::nullopt;
+            const auto pct = StrategyNumber(setting);
             if (!pct || !(*pct >= 0 && *pct <= 100)) {
                 throw std::runtime_error("toml: entry_max_residual_delta_pct must be a number in [0, 100]");
             }
@@ -760,10 +773,11 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             }
             cfg.entry_require_hedge_resolution = enabled->get();
         }
-        integer("rv_bars", cfg.rv_bars);
+        integer(*strategy, "rv_bars", cfg.rv_bars);
+        if (cfg.rv_bars <= 0) throw std::runtime_error("strategy.rv_bars must be positive");
         if (const auto window = (*strategy)["rv_window_bars"]; window) {
-            const auto bars = window.value<int>();
-            if (!window.is_integer() || !bars || *bars < 0 || (*bars != 0 && *bars < cfg.rv_bars)) {
+            const auto bars = window.is_integer() ? window.value<int>() : std::nullopt;
+            if (!bars || *bars < 0 || (*bars != 0 && *bars < cfg.rv_bars)) {
                 throw std::runtime_error("toml: rv_window_bars must be zero or at least rv_bars");
             }
             cfg.rv_window_bars = *bars;
@@ -779,8 +793,8 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
                 throw std::runtime_error("invalid pnl_currency identifier");
             }
             const auto amount = [](const toml::node& node, const char* key, bool allow_zero) {
-                const auto v = node.value<double>();
-                if (!node.is_number() || !v || !std::isfinite(*v) || *v < 0 || (!allow_zero && *v == 0)) {
+                const auto v = StrategyNumber(node);
+                if (!v || *v < 0 || (!allow_zero && *v == 0)) {
                     throw std::runtime_error(std::string("invalid strategy.dump.") + key);
                 }
                 return *v;
@@ -813,14 +827,7 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             if (const auto* dir = (*dump)["dir"].as_string()) {
                 cfg.dump_dir = dir->get();
             }
-            if (strict && dump->contains("batch_trades") &&
-                (!(*dump)["batch_trades"].is_integer() || !(*dump)["batch_trades"].value<int>())) {
-                throw std::runtime_error("strategy.dump.batch_trades must be an integer within range");
-            }
-            if (const auto batch = (*dump)["batch_trades"].value<std::int64_t>()) {
-                cfg.dump_batch_trades = static_cast<int>(*batch);
-            }
-
+            integer(*dump, "batch_trades", cfg.dump_batch_trades, "strategy.dump.");
         }
     }
     ReadRun(table, cfg);
