@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -91,6 +92,31 @@ void TestRolling() {
     CHECK(Near(timed.sum_squares(), 0.04, 1e-15));
 }
 
+void TestGrowingCountWindow() {
+    te::RollingVariance growing;
+    growing.ConfigureGrowingCount(std::numeric_limits<int>::max());
+    growing.Push(0, .25);
+    CHECK(growing.count() == 1 && growing.sum_squares() == .0625);
+    CHECK(!growing.is_valid());
+
+    te::RollingVariance fixed;
+    fixed.ConfigureCount(3);
+    growing.ConfigureGrowingCount(3);
+    for (double value : {0.01, 0.002, 0.0, 0.0, 0.0, 1.0, 0x1p-36, 0.0, 0.0}) {
+        fixed.Push(0, value);
+        growing.Push(0, value);
+        CHECK(growing.count() == fixed.count());
+        CHECK(growing.sum_squares() == fixed.sum_squares());
+        CHECK(growing.DirectSum() == fixed.DirectSum());
+        const auto state = growing.SnapshotCount();
+        CHECK(state.next == fixed.SnapshotCount().next);
+        growing.ConfigureGrowingCount(3);
+        CHECK(growing.RestoreCount(state));
+        CHECK(growing.sum_squares() == fixed.sum_squares());
+    }
+    CHECK(growing.sum_squares() == 0x1p-72);
+}
+
 void TestRollingZeroWindow() {
     te::RollingVariance rolling;
     constexpr double tiny = 0x1p-36;
@@ -129,6 +155,16 @@ void TestRollingZeroWindow() {
 
 void TestRollingExpiryAndReset() {
     te::RollingVariance rolling;
+    rolling.ConfigureTime(60, 1, 0);
+    CHECK(!rolling.RestoreCount({{0.01}, 1}));
+    rolling.Push(1, .2);
+    CHECK(rolling.count() == 0 && rolling.sum_squares() == 0);
+    try {
+        (void)rolling.SnapshotCount();
+        CHECK(false);
+    } catch (const std::logic_error&) {
+    }
+
     rolling.ConfigureTime(3, 1, 4);
     for (int i = 0; i < 5; ++i) {
         rolling.Push(i, 1.0);
@@ -341,6 +377,7 @@ int main() {
     TestReturns();
     TestAnnualized();
     TestRolling();
+    TestGrowingCountWindow();
     TestRollingZeroWindow();
     TestRollingExpiryAndReset();
     TestEwma();

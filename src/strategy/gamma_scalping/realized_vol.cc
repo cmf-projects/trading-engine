@@ -184,9 +184,15 @@ void RollingVariance::PopOldest() {
 }
 
 void RollingVariance::ConfigureCount(int count) {
-    squares_.assign(count > 0 ? static_cast<std::size_t>(count) : 0, 0.0);
-    times_.clear();
+    ConfigureGrowingCount(count);
+    squares_.resize(static_cast<std::size_t>(expected_));
     suffix_sums_.resize(squares_.size());
+}
+
+void RollingVariance::ConfigureGrowingCount(int count) {
+    squares_.clear();
+    times_.clear();
+    suffix_sums_.clear();
     next_ = 0;
     size_ = 0;
     front_size_ = 0;
@@ -196,17 +202,21 @@ void RollingVariance::ConfigureCount(int count) {
 }
 
 RollingVariance::CountState RollingVariance::SnapshotCount() const {
-    if (!times_.empty()) throw std::logic_error("expected a count window");
+    if (window_seconds_ != 0) throw std::logic_error("expected a count window");
     return {{squares_.begin(), squares_.begin() + size_}, next_};
 }
 
 bool RollingVariance::RestoreCount(const CountState& state) {
-    const auto capacity = squares_.size();
+    const auto capacity = static_cast<std::size_t>(expected_);
     const auto size = state.squares.size();
-    if (!times_.empty() || size > capacity || state.next >= capacity ||
+    if (window_seconds_ != 0 || size > capacity || state.next >= capacity ||
         (size < capacity && state.next != size) ||
         !std::ranges::all_of(state.squares, [](double value) { return NonNeg(value); })) return false;
 
+    if (squares_.size() < capacity) {
+        squares_.resize(size);
+        suffix_sums_.resize(size);
+    }
     std::ranges::copy(state.squares, squares_.begin());
     size_ = size;
     next_ = state.next;
@@ -234,9 +244,17 @@ void RollingVariance::ConfigureTime(double window_seconds, double interval_secon
 }
 
 void RollingVariance::Push(double timestamp, double log_return) {
-    if (squares_.empty() || !Finite(timestamp, log_return)) {
+    if (!Finite(timestamp, log_return)) return;
+    if (window_seconds_ == 0 && count() < expected_ && size_ == squares_.size()) {
+        // Before the first wrap, the logical cursor follows the last observed square.
+        squares_.push_back(log_return * log_return);
+        suffix_sums_.push_back(0);
+        back_sum_ += squares_.back();
+        ++size_;
+        next_ = count() == expected_ ? 0 : size_;
         return;
     }
+    if (squares_.empty()) return;
     if (size_ == squares_.size()) {
         PopOldest();
     }

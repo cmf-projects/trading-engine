@@ -590,6 +590,67 @@ void TestRollingRvEvictsOldReturns() {
     CHECK(Near(strategy.fair_vol, jump * std::sqrt(annual_scale / 2), 1e-10));
     tick(5, 100);
     CHECK(strategy.fair_vol == 0);
+
+    // Thursday to Friday at midnight UTC. Consecutive minute samples belong
+    // to different sessions, so the overnight jump must not evict a return.
+    strategy.Reset();
+    te::MarketTimeSettings settings;
+    settings.weekdays_only = true;
+    strategy.clock.Configure(settings);
+    constexpr int midnight = 24 * 60;
+    tick(midnight - 3, 100);
+    tick(midnight - 2, 101);
+    tick(midnight - 1, 100);
+    const double before = strategy.fair_vol;
+    CHECK(before > 0);
+    tick(midnight, 120);
+    CHECK(strategy.fair_vol == before);
+    tick(midnight + 1, 120);
+    CHECK(Near(strategy.fair_vol, before / std::sqrt(2.), 1e-10));
+    tick(midnight + 2, 120);
+    CHECK(strategy.fair_vol == 0);
+}
+
+void TestRollingRvAfterUnequalJumps() {
+    auto rolling = MakeStrategy();
+    rolling.rv_bars = 2;
+    auto cumulative = rolling;
+    rolling.rv_window_bars = 2;
+    te::Book option;
+    option.bids.push_back({Grid(1), 1});
+    auto tick = [&](te::VolMisprice& strategy, int seconds, double mid) {
+        auto future = MakeBook(mid, mid);
+        const auto now = seconds * te::kNanosecondsPerSecond;
+        future.bid_time_ns = future.ask_time_ns = option.bid_time_ns = option.ask_time_ns = now;
+        const auto chain = MakeChain(future, option);
+        return strategy.OnTick({chain, now}, {});
+    };
+
+    for (auto* strategy : {&rolling, &cumulative}) {
+        tick(*strategy, 60, 100);
+        tick(*strategy, 120, 101);
+        tick(*strategy, 180, 101.125);
+        tick(*strategy, 270, 101.125);
+    }
+    auto copy = rolling;
+    option = MakeBook(Premium(.25), Premium(.25));
+    const auto flat = tick(rolling, 330, 101.125);
+    CHECK(rolling.fair_vol == 0);
+    CHECK(!rolling.quoted() && flat.option == 0);
+    const double annual = rolling.clock.AnnualTradingSeconds();
+    const double a = *te::LogReturn(100, 101);
+    const double b = *te::LogReturn(101, 101.125);
+    tick(cumulative, 330, 101.125);
+    CHECK(Near(cumulative.fair_vol, std::sqrt((a * a + b * b) * annual / 270), 1e-12));
+
+    const auto live = tick(copy, 330, 101.1251);
+    const double small = *te::LogReturn(101.125, 101.1251);
+    CHECK(Near(copy.fair_vol, small * std::sqrt(annual / 150), 1e-12));
+    CHECK(copy.quoted() && live.option == -1);
+    copy.Reset();
+    tick(copy, 390, 100);
+    tick(copy, 450, 101);
+    CHECK(copy.fair_vol == 0);
 }
 
 double PremiumAt(te::OptionRight right, double strike, double vol) {
@@ -3147,6 +3208,29 @@ void TestPortfolioAdaptiveExit() {
     CHECK(warming.OnTick(refresh(now), held).option_orders.empty());
     CHECK(warming.exit_decision && warming.exit_decision->reason == "hold_forecast_unavailable");
 
+    // After 60 flat returns only the slow EWMA still remembers the two unequal jumps.
+    auto settled = strategy;
+    double slow = 0;
+    const double weight = -std::expm1(-std::log(2.) * 60 / (24 * 3600));
+    double previous = 100;
+    for (int i = 63; i >= 0; --i) {
+        const double mid = i >= 62 ? 100 : i == 61 ? 101 : 101.125;
+        future.bids.front().price = future.asks.front().price = Grid(mid);
+        (void)settled.OnTick(refresh(now - i * minute), {});
+        const double r = *te::LogReturn(previous, mid);
+        slow = std::lerp(slow, r * r / 60, weight);
+        previous = mid;
+    }
+    (void)settled.OnTick(refresh(now + 1), held);
+    CHECK(settled.exit_decision && settled.exit_decision->forecast_rv);
+    if (settled.exit_decision && settled.exit_decision->forecast_rv) {
+        const auto& decision = *settled.exit_decision;
+        const double horizon = settled.clock.TradingSeconds(now + 1, decision.remaining_seconds);
+        const double rate = te::AverageMeanRevertingVariance(0, slow, horizon, 4 * 3600);
+        const double expected = std::sqrt(rate * settled.clock.AnnualTradingSeconds());
+        CHECK(Near(*decision.forecast_rv, expected, 1e-15 * expected));
+    }
+
     for (int i = 60; i >= 0; --i) {
         const double mid = i % 2 == 0 ? 100 : 100.2;
         future.bids.front().price = future.asks.front().price = Grid(mid);
@@ -3678,6 +3762,7 @@ int main() {
     TestFuturePositionStays();
     TestGapDoesNotDiluteRv();
     TestRollingRvEvictsOldReturns();
+    TestRollingRvAfterUnequalJumps();
     TestKalmanUsesElapsedTimeAndNewOptionQuotes();
     TestKalmanObservationVarianceFloor();
     TestEntryResidualLimit();
