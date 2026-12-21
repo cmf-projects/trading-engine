@@ -1,5 +1,6 @@
 #pragma once
 #include <unordered_map>
+#include "strategy/gamma_scalping/realized_vol.hpp"
 #include "strategy/gamma_scalping/smile_dynamics.hpp"
 #include "strategy/gamma_scalping/hedge_forecast.hpp"
 
@@ -279,27 +280,29 @@ private:
     bool has_mid_ = false;
     double last_mid_ = 0;
     std::uint64_t last_bar_ns_ = 0;
-    struct RvObservation {
-        double squared_return;
-        double seconds;
+    struct RvWindow {
+        RollingVariance returns;
+        std::deque<double> durations;
+        double seconds = 0;
+
+        void Push(double log_return, double elapsed, int capacity);
+        [[nodiscard]] double Rate() const { return returns.sum_squares() / seconds; }
     };
     struct AdaptiveExitVariance {
-        std::deque<RvObservation> recent;
-        double squared_return_sum = 0;
-        double trading_seconds = 0;
+        RvWindow recent;
         double slow_variance_per_second = 0;
         std::uint64_t last_return_ns = 0;
 
         std::deque<double> pending_forecasts;
         std::optional<double> overprediction_per_second;
 
-        void Observe(RvObservation, std::uint64_t now, bool measure_error);
+        void Observe(double log_return, double elapsed, std::uint64_t now, bool measure_error);
         [[nodiscard]] double ForecastVarianceRate(double horizon_trading_seconds) const;
         [[nodiscard]] std::optional<double> ForecastRv(std::uint64_t now, std::uint64_t bar_ns,
                                                         double horizon_trading_seconds, double annual_seconds) const;
     };
     AdaptiveExitVariance adaptive_exit_variance_;
-    std::deque<RvObservation> rv_window_;
+    RvWindow rv_window_;
     double sumsq_ = 0;
     double observed_seconds_ = 0;
     int n_bars_ = 0;

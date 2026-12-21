@@ -119,6 +119,8 @@ struct ScaledVariance {
 class RollingVariance {
 public:
     void ConfigureCount(int count);
+    // Same count window, with storage growing as observations arrive.
+    void ConfigureGrowingCount(int count);
     // Count windows only. Preserve the ring position to keep the summation order.
     struct CountState {
         std::vector<double> squares;
