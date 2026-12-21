@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -530,51 +531,56 @@ void CompareSegments(const std::filesystem::path& full, const std::filesystem::p
     }
 }
 
+enum class QuoteFrame { Empty, Seed, Update };
+
+te::FeedResult ReplayQuotes(const te::Config& cfg, bool source_keyframes,
+                            std::initializer_list<std::pair<std::uint64_t, QuoteFrame>> frames,
+                            bool expect_rejection = false) {
+    const BusBookUpdate quote{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 1}}, {{{101, 0}, 1}}};
+    return te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
+        [&](SpscBus& bus, const auto& receive, const auto&) {
+            Require(receive() == BusMsgType::Open, "missing Open");
+            auto ack = MakeBusOpenOk(cfg.population_id, 1);
+            if (source_keyframes) ack.message = "source_snapshot_keyframes=true";
+            Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(ack)), "OpenAck failed");
+            if (expect_rejection) {
+                Require(receive() == BusMsgType::Close, "feed mode changed without Close");
+                return;
+            }
+            for (const auto& [now, frame] : frames) {
+                BusTick tick{};
+                tick.pop_ts_ns = now;
+                tick.slots.push_back({.slot_id = cfg.slot_id, .books = {}, .trades = {}});
+                if (frame == QuoteFrame::Seed) {
+                    tick.books = {quote};
+                    tick.n_books = 1;
+                } else if (frame == QuoteFrame::Update) {
+                    tick.slots.front().books = {quote};
+                    tick.slots.front().n_books = 1;
+                }
+                Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "Tick failed");
+                Require(receive() == BusMsgType::Advance, "missing Advance");
+            }
+            Require(bus.TrySend(BusMsgType::End, {}), "End failed");
+        });
+}
+
 void CheckpointQuoteAge(const std::filesystem::path& root) {
     constexpr auto first = 100 * kSecond, last = 240 * kSecond, max_age = 120 * kSecond;
-    const BusBookUpdate quote{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 1}}, {{{101, 0}, 1}}};
     for (bool source_keyframes : {false, true}) {
         auto cfg = Config(root, source_keyframes ? "source-quotes" : "change-quotes");
         cfg.delta_ns = 1;
         cfg.md_lag_ns = 0;
         cfg.step_ns = -1;
-        auto play = [&](std::uint64_t start, std::uint64_t end, bool mismatch = false) {
-            return te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
-                [&](SpscBus& bus, const auto& receive, const auto&) {
-                    Require(receive() == BusMsgType::Open, "missing Open");
-                    auto ack = MakeBusOpenOk(cfg.population_id, 1);
-                    if (source_keyframes != mismatch) ack.message = "source_snapshot_keyframes=true";
-                    Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(ack)), "OpenAck failed");
-                    if (mismatch) {
-                        Require(receive() == BusMsgType::Close, "feed mode changed without Close");
-                        return;
-                    }
-                    for (auto now : {first, last}) {
-                        if (now < start || now > end) continue;
-                        BusTick tick{};
-                        tick.pop_ts_ns = now;
-                        tick.slots.push_back({.slot_id = cfg.slot_id, .books = {}, .trades = {}});
-                        if (now == start) {
-                            tick.books = {quote};
-                            tick.n_books = 1;
-                        } else if (source_keyframes) {
-                            tick.slots.front().books = {quote};
-                            tick.slots.front().n_books = 1;
-                        }
-                        Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "Tick failed");
-                        Require(receive() == BusMsgType::Advance, "missing Advance");
-                    }
-                    Require(bus.TrySend(BusMsgType::End, {}), "End failed");
-                });
-        };
-        const auto continuous = play(first, last);
+        const auto second = source_keyframes ? QuoteFrame::Update : QuoteFrame::Empty;
+        const auto continuous = ReplayQuotes(cfg, source_keyframes, {{first, QuoteFrame::Seed}, {last, second}});
         Require(continuous.ok, continuous.error);
         cfg.estimator.checkpoint_out = (root / "quotes.json").string();
-        const auto saved = play(first, first);
+        const auto saved = ReplayQuotes(cfg, source_keyframes, {{first, QuoteFrame::Seed}});
         Require(saved.ok, saved.error);
         cfg.estimator.start = "resume";
         cfg.estimator.checkpoint_in = std::exchange(cfg.estimator.checkpoint_out, {});
-        const auto resumed = play(last, last);
+        const auto resumed = ReplayQuotes(cfg, source_keyframes, {{last, QuoteFrame::Seed}});
         Require(resumed.ok, resumed.error);
         for (const auto* result : {&continuous, &resumed}) {
             const auto* book = result->books.Find(cfg.slot_id, kFuture);
@@ -582,10 +588,39 @@ void CheckpointQuoteAge(const std::filesystem::path& root) {
             Require(book && book->bid_time_ns == expected && book->ask_time_ns == expected &&
                     book->fresh(last, max_age) == source_keyframes, "incorrect age of a repeated quote");
         }
-        const auto rejected = play(last, last, true);
+        const auto rejected = ReplayQuotes(cfg, !source_keyframes, {}, true);
         Require(!rejected.ok && rejected.ticks == 0 && rejected.error.contains("source_snapshot_keyframes"),
                 "resume accepted a different feed mode");
     }
+}
+
+void LaggedResumeDoesNotRefreshOnEmptyTick(const std::filesystem::path& root) {
+    auto cfg = Config(root, "lagged-quotes");
+    cfg.delta_ns = 1;
+    cfg.md_lag_ns = 20 * kSecond;
+    cfg.step_ns = -1;
+    constexpr auto boundary = 150 * kSecond, last = 300 * kSecond, max_age = 120 * kSecond;
+    // The 150s snapshot first becomes visible on the 300s tick in a continuous session.
+    const auto continuous = ReplayQuotes(cfg, true, {{100 * kSecond, QuoteFrame::Empty},
+                                                      {130 * kSecond, QuoteFrame::Seed},
+                                                      {boundary, QuoteFrame::Update}, {last, QuoteFrame::Update}});
+    Require(continuous.ok, continuous.error);
+    const auto* fresh = continuous.books.Find(cfg.slot_id, kFuture);
+    Require(fresh && fresh->bid_time_ns == last && fresh->ask_time_ns == last && fresh->fresh(last, max_age),
+            "newly visible quote did not refresh both sides");
+
+    cfg.estimator.checkpoint_out = (root / "lagged-quotes.json").string();
+    const auto saved = ReplayQuotes(cfg, true, {{100 * kSecond, QuoteFrame::Empty},
+                                                {130 * kSecond, QuoteFrame::Seed}, {boundary, QuoteFrame::Update}});
+    Require(saved.ok, saved.error);
+    cfg.estimator.start = "resume";
+    cfg.estimator.checkpoint_in = std::exchange(cfg.estimator.checkpoint_out, {});
+    // A fresh venue has only the 300s snapshot, still hidden by the lag.
+    const auto resumed = ReplayQuotes(cfg, true, {{last, QuoteFrame::Empty}});
+    Require(resumed.ok, resumed.error);
+    const auto* stale = resumed.books.Find(cfg.slot_id, kFuture);
+    Require(stale && stale->bid_time_ns == boundary && stale->ask_time_ns == boundary &&
+            !stale->fresh(last, max_age), "empty tick refreshed a restored quote");
 }
 
 void CheckpointReplay(const std::filesystem::path& root, const std::string& target, bool ensemble = false) {
@@ -956,6 +991,7 @@ int main() {
         CannotMixJournalModels(root);
         CompanionJournalPreservesOrders(root);
         CheckpointQuoteAge(root);
+        LaggedResumeDoesNotRefreshOnEmptyTick(root);
         CheckpointReplay(root, "iv");
         CheckpointReplay(root, "rv");
         CheckpointReplay(root, "iv", true);
