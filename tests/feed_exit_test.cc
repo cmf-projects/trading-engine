@@ -34,7 +34,7 @@ enum class PortfolioRegression { None, ReservedSale, PartialSale, PinnedFuture }
 
 enum class ReplacementOutcome { None, Buy, Hold };
 
-enum class Finish { BetweenLegs, Flat, EarlyEnd, EofDrain, TickDrain, Unhedged, UnhedgedBeforeFill };
+enum class Finish { BetweenLegs, Flat, EarlyEnd, EofDrain, TickDrain, LateBid, Unhedged, UnhedgedBeforeFill };
 
 struct Episode {
     const char* name;
@@ -67,10 +67,11 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     cfg.exit_mode = te::ExitMode::HoldVsClose;
     cfg.holding_seconds = holding_seconds;
     const bool tick_drain = finish == Finish::TickDrain;
+    const bool late_bid = finish == Finish::LateBid;
     cfg.step_ns = (delayed_event_fill || tick_drain) ? -1 : static_cast<std::int64_t>(kStep);
     cfg.rv_bars = 1;
     const bool unhedged = finish == Finish::Unhedged || finish == Finish::UnhedgedBeforeFill;
-    cfg.hedge_band = unhedged ? 10 : .5;
+    cfg.hedge_band = (unhedged || late_bid) ? 10 : .5;
     cfg.delta_ns = unhedged ? 250 * kMs : 30 * kMs;
     cfg.hedge_cost.method = te::HedgeCostMethod::MonteCarlo;
     cfg.hedge_cost.paths = 4;
@@ -98,7 +99,7 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     clock.Configure(cfg.market_time);
     const auto cutoff = clock.LastTrade(kDate);
     const auto friday_option_close = clock.Expiry(kDate) - (3 * 24 + 2) * 3'600'000 * kMs;
-    const auto entry_at = (daily_session_gap ? friday_option_close : cutoff) - 9'000 * kMs;
+    const auto entry_at = (daily_session_gap ? friday_option_close : cutoff) - (late_bid ? 9'050 : 9'000) * kMs;
     const auto timing = te::IocTiming::ForFeed(cfg.step_ns, cfg.delta_ns);
     const auto delay = timing.match_delay_ns;
     // A valid Friday buy can be reported on a tick after the option session closes.
@@ -115,10 +116,10 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
         [&](SpscBus& to_engine, const auto& receive, const auto& payload) {
             const auto end = [&] { return to_engine.TrySend(BusMsgType::End, {}); };
             Require(receive() == BusMsgType::Open, "expected Open");
-            if (tick_drain) {
+            if (tick_drain || late_bid) {
                 BusOpen open;
                 Require(DecodeBusOpen(payload.data(), payload.size(), open) && open.slot_observations,
-                        "missing drain negotiation");
+                        "missing slot observation negotiation");
             }
             Require(to_engine.TrySend(BusMsgType::OpenAck,
                 EncodeBusOpenAck({.population_id = name, .status = AckStatus::Ok, .message = {}, .n_slots = 1})),
@@ -366,6 +367,21 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
             Require(orders.empty(), "orders before RV was ready");
             tick(entry_at, {100, 40});
             queue_fill(kOption, BusSide::Buy);
+            if (late_bid) {
+                // Grid ticks are 100 ms apart. The bid returns 50 ms before
+                // cutoff, leaving enough time for a 30 ms IOC off the grid.
+                tick(entry_at + cfg.delta_ns, {100, 40});
+                Require(orders.empty(), "unexpected hedge after entry");
+                tick_books(cutoff - 150 * kMs, {book(kFuture, {100, 40}),
+                    {kOption, BusBookPatchKind::Keyframe, {}, {{{0, 45}, 5}}}});
+                Require(orders.empty(), "sold without a bid");
+                tick(cutoff - 50 * kMs, {100, 40});
+                queue_fill(kOption, BusSide::Sell);
+                tick_books(cutoff - 20 * kMs, {});
+                Require(orders.empty(), "unexpected order after late sale");
+                Require(end(), "could not send End after late sale");
+                return;
+            }
             if (tick_drain) {
                 // The IOC is still in flight on the last market tick. No batch
                 // is sent there, so only the fill tick can announce the drain.
@@ -412,7 +428,7 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
                 }
             }
             Require(end(), "could not send End");
-        }, tick_drain ? kSlotObservations : "");
+        }, (tick_drain || late_bid) ? kSlotObservations : "");
     Require(result.ok != interrupted, "unexpected feed result: " + result.error);
     if (interrupted) {
         const auto reason = scheduled_liquidation ? "scheduled portfolio liquidation" : "final trading window";
@@ -522,6 +538,7 @@ int main(int argc, char** argv) {
         Episode{"early-end", Finish::EarlyEnd},
         Episode{"eof-drain", Finish::EofDrain},
         Episode{"tick-drain", Finish::TickDrain},
+        Episode{"late-bid-exact-arrival", Finish::LateBid},
         Episode{.name = "daily-session-gap", .finish = Finish::EarlyEnd, .daily_session_gap = true},
         Episode{"unhedged", Finish::Unhedged},
         Episode{.name = "unhedged-before-fill", .finish = Finish::UnhedgedBeforeFill, .interrupted = true},

@@ -771,11 +771,11 @@ Status DriveTicks(FeedLink& link, FeedResult& result, Slots& slots, std::uint64_
     return {};
 }
 
-void ConfigureStrategy(VolMisprice& strategy, const Config& cfg) {
+void ConfigureStrategy(VolMisprice& strategy, const Config& cfg, IocTiming::Arrival arrival) {
     strategy.Reset();
     strategy.InitializeSmile(cfg.smile);
     strategy.clock.Configure(cfg.market_time);
-    strategy.ioc_timing = IocTiming::ForFeed(cfg.step_ns, cfg.delta_ns);
+    strategy.ioc_timing = IocTiming::ForFeed(cfg.step_ns, cfg.delta_ns, arrival);
     strategy.entry = cfg;
     strategy.edge_in = cfg.edge_in;
     strategy.edge_out = cfg.edge_out;
@@ -850,6 +850,8 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         }
     }
     auto link = AttachLink(ack);
+    // Venues with per-slot observations schedule IOC arrivals at submit + delta.
+    const auto arrival = link && link->slot_observations ? IocTiming::Arrival::Exact : IocTiming::Arrival::NextTick;
     std::optional<ClosePopulation> close;
     if (link) close.emplace(*link);
 
@@ -863,7 +865,7 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         state.dump_open = status.has_value();
         if (status) {
             status = Attempt([&]() -> Status {
-                if (!state.estimator_only) ConfigureStrategy(state.strategy, cfg);
+                if (!state.estimator_only) ConfigureStrategy(state.strategy, cfg, arrival);
                 if (auto started = state.estimator.Begin(cfg); !started) return started;
                 state.checkpoint.Restore(state.estimator, result.books);
                 return {};

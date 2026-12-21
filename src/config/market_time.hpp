@@ -26,10 +26,13 @@ struct MarketTimeSettings {
 };
 
 struct IocTiming {
+    enum class Arrival { NextTick, Exact };
+
     std::uint64_t match_delay_ns = 0;
     std::uint64_t decision_interval_ns = 0;
 
-    [[nodiscard]] static IocTiming ForFeed(std::int64_t step_ns, std::uint64_t delay_ns);
+    [[nodiscard]] static IocTiming ForFeed(std::int64_t step_ns, std::uint64_t delay_ns,
+                                           Arrival arrival = Arrival::NextTick);
     [[nodiscard]] std::uint64_t CloseDeadline(std::uint64_t cutoff, int match_count = 1) const;
 };
 
