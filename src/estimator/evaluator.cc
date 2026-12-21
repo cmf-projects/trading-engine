@@ -69,19 +69,27 @@ void Evaluator::Checkpoint(checkpoint::Archive& archive, std::optional<std::uint
 
 void RvTargets::Pending::Checkpoint(checkpoint::Archive& archive) {
     archive.Field("id", id);
-    archive.Field("origin_variance", origin_variance);
+    archive.Field("interval_variance", interval_variance);
     archive.Field("predicted", predicted);
 }
 
 void RvTargets::Checkpoint(checkpoint::Archive& archive) {
-    archive.Field("variance", variance_);
+    if (archive.Loading() && !archive.Has("rv_targets_version")) {
+        long double variance = 0;
+        archive.Field("variance", variance);
+        archive.Require(variance >= 0, "invalid RV target variance");
+        archive.Require(archive.ArraySize("pending") == 0,
+                        "legacy RV checkpoint with open forecasts lacks interval sums; replay from the start");
+        pending_.clear();
+        return;
+    }
+    archive.Match("rv_targets_version", 2);
     archive.Field("pending", pending_);
-    archive.Require(variance_ >= 0, "invalid RV target variance");
     for (const auto& [target, forecasts] : pending_) {
         archive.Require(target > archive.Time() && !forecasts.empty(), "invalid pending RV target");
         for (const auto& forecast : forecasts)
-            archive.Require(forecast.origin_variance >= 0 && forecast.origin_variance <= variance_ &&
-                            forecast.predicted >= 0, "invalid pending RV forecast");
+            archive.Require(forecast.interval_variance >= 0 && forecast.predicted >= 0,
+                            "invalid pending RV forecast");
     }
 }
 

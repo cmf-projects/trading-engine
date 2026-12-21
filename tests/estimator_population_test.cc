@@ -3,6 +3,7 @@
 #include "book/chain.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <set>
@@ -16,13 +17,17 @@ using Path = std::filesystem::path;
 constexpr std::uint64_t kMinute = 60'000'000'000;
 constexpr int kTicks = 11;
 
-enum class Tape { Basic, MultiStrike };
+enum class Tape { Basic, MultiStrike, RvWarmup };
 
 std::vector<BusBookUpdate> Snapshot(int minute, Tape tape) {
     if (minute < 0 || minute == 5) return {};  // Leave the previous quotes stale.
     const auto quote = [](const char* id, BusPrice price) {
         return BusBookUpdate{id, BusBookPatchKind::Keyframe, {{price, 5}}, {{price, 5}}};
     };
+    if (tape == Tape::RvWarmup) {
+        constexpr std::array<BusPrice, 4> prices{{{100, 0}, {100, 500}, {100, 500}, {100, 501}}};
+        return {quote("FCEU_20260615", prices.at(minute))};
+    }
     std::vector<BusBookUpdate> books{
         quote("FCEU_20260615", {100, 2 * minute}),
         quote("FCEU_20260616", {95, minute * 7}),
@@ -57,7 +62,7 @@ Run Replay(const Path& root, const std::string& id, const std::vector<std::strin
         cfg.dump_dir = root.string();
         cfg.fut_dataset = "future";
         cfg.opt_dataset = "option";
-        cfg.tick_size = "0.01";
+        cfg.tick_size = tape == Tape::RvWarmup ? "0.001" : "0.01";
         cfg.step_ns = kMinute;
         cfg.md_lag_ns = delayed ? kMinute : 0;
         cfg.run_task = "estimator";
@@ -66,7 +71,11 @@ Run Replay(const Path& root, const std::string& id, const std::vector<std::strin
         cfg.estimator.horizons_seconds = {60, 120};
         cfg.estimator.max_quote_age_seconds = 10;
         cfg.estimator.models = {{.id = variant, .kind = variant == "rv" ? "rolling" : "ewma", .min_observations = 2}};
-        if (variant == "surface") {
+        if (tape == Tape::RvWarmup) {
+            cfg.estimator.models = {{.id = variant, .kind = "rolling", .window_seconds = 120,
+                                     .min_observations = variant == "early" ? 1 : 2}};
+            if (variant == "late") cfg.estimator.horizons_seconds = {60};
+        } else if (variant == "surface") {
             cfg.estimator.target = "surface";
             cfg.estimator.models = {{.id = variant, .kind = "surface_persistence", .min_observations = 1}};
         } else if (variant == "ewma" || variant == "har" || variant == "mix") {
@@ -321,6 +330,25 @@ void CheckSurface(const Path& root) {
     Require(scored.size() == 4 && missing && outside, "missing surface coverage, gap or out-of-range node");
 }
 
+void CheckRvWarmup(const Path& root) {
+    const auto run = Replay(root, "rv-warmup", {"early", "late"}, false, 0, 4, Tape::RvWarmup);
+    const auto reversed = Replay(root, "rv-reversed", {"late", "early"}, false, 0, 4, Tape::RvWarmup);
+    for (const auto& [id, journal] : run) Compare(journal, reversed.at(id));
+
+    // The large first return precedes the shared interval. It must not affect
+    // even the last digit reported for the small final return.
+    const auto early = IndexRows(run.at("early"));
+    int compared = 0;
+    for (const auto& [key, score] : IndexRows(run.at("late"))) {
+        if (!key.starts_with("score\t") || score.at("score_status") != "scored") continue;
+        const auto& actual = score.at("actual_variance");
+        Require(std::stod(actual) > 0 && actual == early.at(key).at("actual_variance"),
+                "RV fact depends on model warmup or other horizons");
+        ++compared;
+    }
+    Require(compared == 1, "missing shared RV interval");
+}
+
 void CheckPopulation(const Path& root) {
     const auto iv = Replay(root, "single-iv", {"iv"}).at("iv");
     const auto rv = Replay(root, "single-rv", {"rv"}).at("rv");
@@ -350,6 +378,7 @@ int main(int argc, char** argv) {
         const Path root = argc == 2 ? Path(argv[1]) : Path("/tmp") / ("te-est-pop-" + std::to_string(getpid()));
         Require(std::filesystem::create_directory(root), "output directory already exists");
         CheckPopulation(root);
+        CheckRvWarmup(root);
         CheckEnsemble(root);
         CheckSurface(root);
         std::filesystem::remove(root / "venue.sock");
