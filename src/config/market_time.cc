@@ -85,13 +85,15 @@ std::uint64_t MarketTime::Timestamp(int date, int minute) const {
     return static_cast<std::uint64_t>(seconds) * kNanosecondsPerSecond;
 }
 
-IocTiming IocTiming::ForFeed(std::int64_t step_ns, std::uint64_t delay_ns) {
+IocTiming IocTiming::ForFeed(std::int64_t step_ns, std::uint64_t delay_ns, Arrival arrival) {
     if (step_ns <= 0) {
         // Event clocks have no known next tick. Allow one latency period
         // to observe another market event before the last safe send.
         return {delay_ns, delay_ns};
     }
     const auto step = static_cast<std::uint64_t>(step_ns);
+    // A private arrival tick does not move the common observation grid.
+    if (arrival == Arrival::Exact) return {delay_ns, step};
     const auto steps = std::max(std::uint64_t{1}, delay_ns / step + (delay_ns % step != 0));
     const auto max = std::numeric_limits<std::uint64_t>::max();
     return {steps <= max / step ? steps * step : max, step};

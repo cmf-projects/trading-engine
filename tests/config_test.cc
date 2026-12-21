@@ -211,6 +211,17 @@ void TestMarketTime() {
     CHECK(!clock.CanTrade(20260612, true, cutoff - 1, 1));
     CHECK(!clock.CanTrade(20260612, true, cutoff));
     CHECK(!clock.CanTrade(20260612, true, timestamp(12, 14) + 1));
+    constexpr std::uint64_t ms = 1'000'000;
+    const auto exact = te::IocTiming::ForFeed(100 * ms, 30 * ms, te::IocTiming::Arrival::Exact);
+    CHECK(exact.CloseDeadline(cutoff) == cutoff - 130 * ms);
+    CHECK(exact.CloseDeadline(cutoff, 2) == cutoff - 160 * ms);
+    CHECK(clock.CanTrade(20260612, true, cutoff - 50 * ms, exact.match_delay_ns));
+    CHECK(!clock.CanTrade(20260612, true, cutoff - 30 * ms, exact.match_delay_ns));
+    const auto legacy = te::IocTiming::ForFeed(100 * ms, 30 * ms);
+    CHECK(legacy.CloseDeadline(cutoff, 2) == cutoff - 300 * ms);
+    CHECK(!clock.CanTrade(20260612, true, cutoff - 50 * ms, legacy.match_delay_ns));
+    const auto slow = te::IocTiming::ForFeed(100 * ms, 250 * ms, te::IocTiming::Arrival::Exact);
+    CHECK(slow.match_delay_ns == 250 * ms && slow.decision_interval_ns == 100 * ms);
     CHECK(clock.Tenor(20260612, timestamp(12, 14) + 1) < 0);
     CHECK(std::abs(clock.Tenor(20260612, timestamp(12, 13)) * te::kSecondsPerYear - 3600) < 1e-9);
     CHECK(!clock.SameSession(timestamp(12, 20), timestamp(15, 0)));
