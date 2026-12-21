@@ -29,7 +29,7 @@ struct PortfolioLeg {
     std::optional<OptionPnL> pnl;
     std::size_t index = 0;
     bool entry_gap_allowed = true;
-    double money_gamma = 0, money_annual_theta = 0;
+    double money_gamma = 0, money_annual_theta = 0, iv_reversion_pnl = 0;
 };
 
 struct PortfolioAction {
@@ -54,6 +54,12 @@ std::optional<double> FreshBid(const PortfolioLeg& leg, std::uint64_t now, std::
 
 constexpr double kHourSeconds = 3600;
 constexpr std::uint64_t kMinuteNs = 60 * kNanosecondsPerSecond;
+constexpr double kIvHalfLifeSeconds = 4 * kHourSeconds;
+constexpr int kIvWarmupSamples = 60;
+
+double IvReversionWeight(double seconds) {
+    return -std::expm1(-std::log(2.) * seconds / kIvHalfLifeSeconds);
+}
 
 std::array<double, 3> AdaptiveExitHorizons(std::span<const TradingInterval> sessions) {
     if (sessions.empty()) return {};
@@ -95,6 +101,19 @@ VolMisprice::ExitDecision VolMisprice::SelectAdaptivePortfolioHorizon(
     hedge_settings.time_step_seconds = entry.adaptive_exit_hedge_step_seconds.value_or(hedge_settings.time_step_seconds);
     const double unwind = hedge_settings.enabled ? std::abs(futures) * forecast.cost_per_contract : 0;
     const double opening_threshold = std::max(entry.entry_pnl_buffer, entry.adaptive_exit_min_gain.value_or(0));
+    double residual_risk_scale = 0;
+    if (entry.adaptive_delta_risk_sigma > 0) {
+        DeltaGamma hedge_exposure{};
+        for (const auto [index, quantity] : held) {
+            const auto& contract = contracts[index];
+            hedge_exposure.delta += quantity * contract.futures_per_delta * contract.delta;
+            hedge_exposure.gamma += quantity * contract.futures_per_delta * contract.gamma;
+        }
+        const auto hedge = DecideDeltaHedge(*this, 1, hedge_exposure, futures, forecast.tick, forecast.cost_ticks);
+        decision.post_hedge_delta = hedge.residual + hedge.order;
+        residual_risk_scale = entry.adaptive_delta_risk_sigma * std::abs(decision.post_hedge_delta) *
+                              entry.FuturePointValue() * forecast.forward;
+    }
     double best_gain = -std::numeric_limits<double>::infinity();
     for (const double seconds : std::ranges::subrange(horizons.begin(), std::unique(horizons.begin(), horizons.end()))) {
         if (seconds <= 0 || (opening_cost && seconds < double(delay) / kNanosecondsPerSecond)) continue;
@@ -113,9 +132,13 @@ VolMisprice::ExitDecision VolMisprice::SelectAdaptivePortfolioHorizon(
             const double haircut = std::min(1., entry.adaptive_exit_error_multiplier * error_rate / forecast_rate);
             error_cost = option->gamma_pnl * haircut;
         }
+        const double iv_pnl = exposure.iv_reversion_pnl == 0
+            ? 0 : exposure.iv_reversion_pnl * IvReversionWeight(trading_seconds);
+        const double delta_risk = residual_risk_scale == 0
+            ? 0 : residual_risk_scale * *rv * std::sqrt(trading_seconds / annual_seconds);
         if (opening_cost) {
-            // A fresh portfolio has no hedge leg. Future hedge costs can only reduce its net gain.
-            const double upper_gain = option->net() - *opening_cost - error_cost;
+            // A fresh portfolio has no hedge leg. Future execution costs can only reduce this gain.
+            const double upper_gain = option->net() + iv_pnl - *opening_cost - error_cost - delta_risk;
             if (!std::isfinite(upper_gain)) continue;
             if (!decision.opening_gain_before_futures || upper_gain > *decision.opening_gain_before_futures) {
                 decision.opening_gain_before_futures = upper_gain;
@@ -132,12 +155,13 @@ VolMisprice::ExitDecision VolMisprice::SelectAdaptivePortfolioHorizon(
             hedge = *costs.front();
         }
         const OptionExitPnL pnl{option->gamma_pnl, -option->theta_pnl, exposure.option_liquidation, unwind,
-                                hedge.initial, hedge.rebalance, exposure.option_liquidation, hedge.closing};
-        const double gain = pnl.advantage() - error_cost;
+                                hedge.initial, hedge.rebalance, exposure.option_liquidation, hedge.closing, iv_pnl};
+        const double gain = pnl.advantage() - error_cost - delta_risk;
         if (!std::isfinite(gain) || gain <= best_gain) continue;
 
         best_gain = gain;
         decision.pnl = pnl;
+        decision.delta_risk_cost = delta_risk;
         if (entry.adaptive_exit_min_gain) decision.forecast_error_cost = error_cost;
         decision.remaining_seconds = seconds;
         decision.forecast_rv = *rv;
@@ -145,8 +169,22 @@ VolMisprice::ExitDecision VolMisprice::SelectAdaptivePortfolioHorizon(
     return decision;
 }
 
+void VolMisprice::ObservePortfolioIv(const std::string& component, double iv, std::uint64_t quote_ns) {
+    auto& state = portfolio_quotes_[component];
+    const auto minute = quote_ns / kMinuteNs;
+    if (state.iv_sample_minute && minute <= *state.iv_sample_minute) return;
+    state.iv_sample_minute = minute;
+    if (state.iv_samples == 0) {
+        state.iv_reference = iv;
+    } else {
+        state.iv_reference = std::lerp(state.iv_reference, iv, IvReversionWeight(60));
+    }
+    if (state.iv_samples < kIvWarmupSamples) ++state.iv_samples;
+}
+
 void VolMisprice::ResetPortfolio() {
     portfolio_quotes_.clear();
+    portfolio_iv_review_minute_.reset();
     portfolio_adaptive_review_.reset();
     portfolio_close_reason_ = {};
     portfolio_entry_minimum_reached_ = false;
@@ -193,6 +231,7 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
     auto entry_end = cutoff;
     const bool rolling_exit = entry.portfolio_rolling_exit;
     const bool adaptive_exit = entry.portfolio_adaptive_exit;
+    const bool adaptive_entry = flat && entry.UsesAdaptiveEntryForecast();
     if (filled.first_long_fill_ns && !flat && !rebalance && !rolling_exit) {
         const auto first = *filled.first_long_fill_ns;
         const auto duration = filled.entry_horizon ? filled.entry_horizon->holding_ns : requested;
@@ -322,6 +361,13 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
             const double option_liquidation = costs->exit_spread + costs->exit_commission;
             leg.money_gamma = greeks.value->gamma * point_value;
             leg.money_annual_theta = greeks.value->theta * point_value;
+            // Only held legs can skip IV reversion. After warmup, entry still requires current market IV.
+            if (entry.adaptive_iv_forecast && (adaptive_entry || (adaptive_leg && Pos(iv)))) {
+                const auto state = portfolio_quotes_.find(id);
+                if (state != portfolio_quotes_.end() && state->second.iv_samples >= kIvWarmupSamples) {
+                    leg.iv_reversion_pnl = greeks.value->vega * point_value * (state->second.iv_reference - iv);
+                }
+            }
             if (need_valuation) {
                 leg.pnl = PriceLongOption(forecast.forward, leg.money_gamma,
                     leg.money_annual_theta, fair_vol, years, option_liquidation, risk_years);
@@ -332,6 +378,7 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
                 adaptive_exposure.gamma += leg.held * leg.money_gamma;
                 adaptive_exposure.annual_theta -= leg.held * std::abs(leg.money_annual_theta);
                 adaptive_exposure.option_liquidation += leg.held * option_liquidation;
+                adaptive_exposure.iv_reversion_pnl += leg.held * leg.iv_reversion_pnl;
             }
             if (leg.pnl || adaptive_leg) {
                 leg.index = contracts.size();
@@ -447,7 +494,7 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
             portfolio_status = exit_decision->reason;
         } else {
             const bool close = entry.adaptive_exit_min_gain
-                ? exit_decision->GainAfterError() <= *entry.adaptive_exit_min_gain
+                ? exit_decision->ConservativeGain() <= *entry.adaptive_exit_min_gain
                 : exit_decision->pnl->should_close(entry.exit_pnl_buffer);
             if (close_for_pnl(*exit_decision, close)) return;
             // Reevaluate on the next minute or when order state changes. Missing quotes invalidate the review.
@@ -624,10 +671,11 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
         }
         bool adaptive_entry_ok = true;
         double adaptive_gain = NAN, adaptive_seconds = NAN;
-        if (entry.portfolio_adaptive_entry && flat && action.buy && enough && delta_ok) {
+        if (adaptive_entry && action.buy && enough && delta_ok) {
             const auto& leg = *action.buy;
             const PortfolioExitExposure purchase{action.buy_qty * leg.money_gamma,
-                -action.buy_qty * std::abs(leg.money_annual_theta), action.buy_qty * leg.pnl->round_trip_cost};
+                -action.buy_qty * std::abs(leg.money_annual_theta), action.buy_qty * leg.pnl->round_trip_cost,
+                action.buy_qty * leg.iv_reversion_pnl};
             const auto adaptive = SelectAdaptivePortfolioHorizon(purchase, contracts, alternatives[i], 0,
                                                                   forecast, *portfolio_deadline_ns, execution);
             if (adaptive.opening_gain_before_futures &&
@@ -637,7 +685,7 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
             }
             ++adaptive_entry_stats.checked;
             if (adaptive.pnl) {
-                adaptive_gain = adaptive.GainAfterError() + adaptive.pnl->close_now() - execution;
+                adaptive_gain = adaptive.ConservativeGain() + adaptive.pnl->close_now() - execution;
                 adaptive_seconds = adaptive.remaining_seconds;
             }
             adaptive_entry_ok = std::isfinite(adaptive_gain) &&

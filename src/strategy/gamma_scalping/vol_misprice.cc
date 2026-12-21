@@ -1,5 +1,4 @@
 #include "strategy/gamma_scalping/vol_misprice.hpp"
-#include "strategy/gamma_scalping/realized_vol.hpp"
 
 #include "book/book.hpp"
 #include "strategy/gamma_scalping/numeric.hpp"
@@ -163,7 +162,7 @@ void VolMisprice::Reset() {
     has_mid_ = false;
     last_mid_ = 0.0;
     last_bar_ns_ = 0;
-    rv_window_.clear();
+    rv_window_ = {};
     adaptive_exit_variance_ = {};
     sumsq_ = 0.0;
     n_bars_ = 0;
@@ -192,7 +191,7 @@ void VolMisprice::BindExpiry(const Chain& chain, int day, std::uint64_t now) {
         has_mid_ = false;
         last_mid_ = 0;
         last_bar_ns_ = 0;
-        rv_window_.clear();
+        rv_window_ = {};
         adaptive_exit_variance_ = {};
         sumsq_ = 0;
         n_bars_ = 0;
@@ -233,55 +232,62 @@ VolMisprice::SideLevel& VolMisprice::FindSide(std::string_view component_id, dou
 }
 
 namespace {
-constexpr std::size_t kAdaptiveRecentReturns = 60;
+constexpr int kAdaptiveRecentReturns = 60;
 constexpr double kAdaptiveLongVarianceHalfLife = 24 * 3600;
 constexpr double kAdaptiveForwardHalfLife = 4 * 3600;
 }
 
-void VolMisprice::AdaptiveExitVariance::Observe(RvObservation observation, std::uint64_t now,
-                                                 bool measure_error) {
-    const double observed_variance = observation.squared_return / observation.seconds;
+void VolMisprice::RvWindow::Push(double log_return, double elapsed, int capacity) {
+    if (returns.expected_count() != capacity) {
+        returns.ConfigureGrowingCount(capacity);
+        durations.clear();
+        seconds = 0;
+    }
+    if (returns.count() == capacity) {
+        seconds -= durations.front();
+        durations.pop_front();
+    }
+    // Count windows ignore timestamps. Annualize using the actual adjacent intervals.
+    returns.Push(0, log_return);
+    durations.push_back(elapsed);
+    seconds += elapsed;
+}
+
+void VolMisprice::AdaptiveExitVariance::Observe(double log_return, double elapsed, std::uint64_t now,
+                                                bool measure_error) {
+    const double observed_variance = log_return * log_return / elapsed;
     if (!NonNeg(observed_variance)) return;
-    if (recent.empty()) {
+    if (recent.returns.count() == 0) {
         slow_variance_per_second = observed_variance;
     } else {
-        const double weight = -std::expm1(-std::log(2.0) * observation.seconds / kAdaptiveLongVarianceHalfLife);
+        const double weight = -std::expm1(-std::log(2.0) * elapsed / kAdaptiveLongVarianceHalfLife);
         slow_variance_per_second = std::lerp(slow_variance_per_second, observed_variance, weight);
     }
-    if (recent.size() == kAdaptiveRecentReturns) {
-        squared_return_sum -= recent.front().squared_return;
-        trading_seconds -= recent.front().seconds;
-        recent.pop_front();
-    }
-    recent.push_back(observation);
-    squared_return_sum += observation.squared_return;
-    trading_seconds += observation.seconds;
+    recent.Push(log_return, elapsed, kAdaptiveRecentReturns);
     last_return_ns = now;
 
-    if (!measure_error || recent.size() < kAdaptiveRecentReturns) return;
+    if (!measure_error || recent.returns.count() < kAdaptiveRecentReturns) return;
     if (pending_forecasts.size() == kAdaptiveRecentReturns) {
         // Its next 60 observed returns are now available and comprise the entire recent window.
-        const double actual_rate = std::max(0.0, squared_return_sum) / trading_seconds;
+        const double actual_rate = recent.Rate();
         const double overprediction = std::max(0.0, pending_forecasts.front() - actual_rate);
-        const double weight = -std::expm1(-std::log(2.0) * observation.seconds / kAdaptiveLongVarianceHalfLife);
+        const double weight = -std::expm1(-std::log(2.0) * elapsed / kAdaptiveLongVarianceHalfLife);
         overprediction_per_second = std::lerp(overprediction_per_second.value_or(overprediction),
                                               overprediction, weight);
         pending_forecasts.pop_front();
     }
-    pending_forecasts.push_back(ForecastVarianceRate(trading_seconds));
+    pending_forecasts.push_back(ForecastVarianceRate(recent.seconds));
 }
 
 double VolMisprice::AdaptiveExitVariance::ForecastVarianceRate(double horizon_trading_seconds) const {
-    const double fast_variance = std::max(0.0, squared_return_sum) / trading_seconds;
-    const double decay = std::log(2.0) * horizon_trading_seconds / kAdaptiveForwardHalfLife;
-    const double fast_weight = -std::expm1(-decay) / decay;
-    return std::lerp(slow_variance_per_second, fast_variance, fast_weight);
+    return AverageMeanRevertingVariance(recent.Rate(), slow_variance_per_second, horizon_trading_seconds,
+                                        kAdaptiveForwardHalfLife);
 }
 
 std::optional<double> VolMisprice::AdaptiveExitVariance::ForecastRv(
     std::uint64_t now, std::uint64_t bar_ns, double horizon_trading_seconds, double annual_seconds) const {
-    if (recent.size() < kAdaptiveRecentReturns || bar_ns == 0 || now < last_return_ns ||
-        (now - last_return_ns) / bar_ns >= 2 || !Pos(horizon_trading_seconds, trading_seconds, annual_seconds)) {
+    if (recent.returns.count() < kAdaptiveRecentReturns || bar_ns == 0 || now < last_return_ns ||
+        (now - last_return_ns) / bar_ns >= 2 || !Pos(horizon_trading_seconds, recent.seconds, annual_seconds)) {
         return {};
     }
     const double variance = ForecastVarianceRate(horizon_trading_seconds) * annual_seconds;
@@ -306,27 +312,24 @@ void VolMisprice::NoteFuture(double mid, std::uint64_t time_ns, std::uint64_t qu
     if (!r) {
         return;
     }
-    const RvObservation observation{*r * *r, static_cast<double>(interval) / kNanosecondsPerSecond};
+    const double elapsed = static_cast<double>(interval) / kNanosecondsPerSecond;
     if (entry.portfolio_adaptive_exit) {
-        adaptive_exit_variance_.Observe(observation, time_ns,
+        adaptive_exit_variance_.Observe(*r, elapsed, time_ns,
             entry.adaptive_exit_min_gain && entry.adaptive_exit_error_multiplier > 0);
     }
+    double variance_rate;
     if (rv_window_bars > 0) {
-        if (rv_window_.size() == static_cast<std::size_t>(rv_window_bars)) {
-            sumsq_ -= rv_window_.front().squared_return;
-            observed_seconds_ -= rv_window_.front().seconds;
-            rv_window_.pop_front();
-            --n_bars_;
-        }
-        rv_window_.push_back(observation);
-    }
-    sumsq_ += observation.squared_return;
-    observed_seconds_ += observation.seconds;
-    if (++n_bars_ < rv_bars) {
-        return;
+        rv_window_.Push(*r, elapsed, rv_window_bars);
+        if (rv_window_.returns.count() < rv_bars) return;
+        variance_rate = rv_window_.Rate();
+    } else {
+        sumsq_ += *r * *r;
+        observed_seconds_ += elapsed;
+        if (++n_bars_ < rv_bars) return;
+        variance_rate = sumsq_ / observed_seconds_;
     }
     const bool ready = fair_vol > 0;
-    fair_vol = std::sqrt(std::max(0.0, sumsq_) / observed_seconds_ * clock.AnnualTradingSeconds());
+    fair_vol = std::sqrt(variance_rate * clock.AnnualTradingSeconds());
     if (!ready && !(filter.level > 0.0)) {
         filter.level = fair_vol;
     }
@@ -983,6 +986,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         }
     };
     SviNodes svi_nodes;
+    const auto minute = market.time_ns / (60 * kNanosecondsPerSecond);
+    const bool sample_iv = entry.adaptive_iv_forecast && portfolio_iv_review_minute_ != minute &&
+                           clock.CanTrade(node->expiry, true, market.time_ns);
+    if (sample_iv) portfolio_iv_review_minute_ = minute;
     auto* slice = use_svi ? &svi_expiries[node->expiry] : nullptr;
     const auto consider = [&](OptionRight side, const Book* book, double tick,
                               double strike_k, int date) -> std::optional<VolFilter> {
@@ -1004,6 +1011,9 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             return std::nullopt;
         }
         observed_iv_[book] = slot->level;
+        if (sample_iv && date == node->expiry && slot->bid_time && slot->ask_time && Pos(slot->level)) {
+            ObservePortfolioIv(book->component_id, slot->level, std::max(*slot->bid_time, *slot->ask_time));
+        }
         if (current) {
             if (slice) {
                 filter = *slot;

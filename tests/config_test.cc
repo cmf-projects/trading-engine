@@ -1,12 +1,15 @@
 #include "config/config.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <toml++/toml.hpp>
 #include <unistd.h>
 
 namespace {
@@ -22,10 +25,29 @@ void Check(bool cond, const char* expr, int line) {
 
 #define CHECK(cond) Check(static_cast<bool>(cond), #cond, __LINE__)
 
+const std::filesystem::path& ConfigDirectory() {
+    struct Directory {
+        std::filesystem::path path;
+        Directory() {
+            auto pattern = (std::filesystem::temp_directory_path() / "te-config-XXXXXX").string();
+            if (!::mkdtemp(pattern.data())) throw std::runtime_error("cannot create temporary config directory");
+            path = pattern;
+        }
+        ~Directory() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+    static const Directory dir;
+    return dir.path;
+}
+
 [[nodiscard]] std::string WriteTemp(const std::string& body) {
-    const std::string path = "/tmp/te-config-" + std::to_string(::getpid()) + ".toml";
+    const auto path = (ConfigDirectory() / "config.toml").string();
     std::ofstream out(path);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
     out << body;
+    out.close();
     return path;
 }
 
@@ -189,6 +211,17 @@ void TestMarketTime() {
     CHECK(!clock.CanTrade(20260612, true, cutoff - 1, 1));
     CHECK(!clock.CanTrade(20260612, true, cutoff));
     CHECK(!clock.CanTrade(20260612, true, timestamp(12, 14) + 1));
+    constexpr std::uint64_t ms = 1'000'000;
+    const auto exact = te::IocTiming::ForFeed(100 * ms, 30 * ms, te::IocTiming::Arrival::Exact);
+    CHECK(exact.CloseDeadline(cutoff) == cutoff - 130 * ms);
+    CHECK(exact.CloseDeadline(cutoff, 2) == cutoff - 160 * ms);
+    CHECK(clock.CanTrade(20260612, true, cutoff - 50 * ms, exact.match_delay_ns));
+    CHECK(!clock.CanTrade(20260612, true, cutoff - 30 * ms, exact.match_delay_ns));
+    const auto legacy = te::IocTiming::ForFeed(100 * ms, 30 * ms);
+    CHECK(legacy.CloseDeadline(cutoff, 2) == cutoff - 300 * ms);
+    CHECK(!clock.CanTrade(20260612, true, cutoff - 50 * ms, legacy.match_delay_ns));
+    const auto slow = te::IocTiming::ForFeed(100 * ms, 250 * ms, te::IocTiming::Arrival::Exact);
+    CHECK(slow.match_delay_ns == 250 * ms && slow.decision_interval_ns == 100 * ms);
     CHECK(clock.Tenor(20260612, timestamp(12, 14) + 1) < 0);
     CHECK(std::abs(clock.Tenor(20260612, timestamp(12, 13)) * te::kSecondsPerYear - 3600) < 1e-9);
     CHECK(!clock.SameSession(timestamp(12, 20), timestamp(15, 0)));
@@ -335,10 +368,19 @@ void TestPortfolioConfig() {
     const auto adaptive = load(adaptive_portfolio);
     const auto margin = load(adaptive_portfolio + "adaptive_exit_min_gain=50\nadaptive_exit_error_multiplier=0.5\n"
                                                   "adaptive_exit_hedge_step_seconds=1800\n"
-                                                  "portfolio_adaptive_entry=true\n");
+                                                  "portfolio_adaptive_entry=true\nadaptive_iv_forecast=true\n"
+                                                  "adaptive_delta_risk_sigma=1.25\n");
     CHECK(margin.adaptive_exit_min_gain == 50 && margin.adaptive_exit_error_multiplier == .5);
     CHECK(margin.adaptive_exit_hedge_step_seconds == 1800);
     CHECK(margin.portfolio_adaptive_entry && !adaptive.portfolio_adaptive_entry);
+    CHECK(margin.adaptive_iv_forecast && margin.adaptive_delta_risk_sigma == 1.25);
+    CHECK(!adaptive.adaptive_iv_forecast && adaptive.adaptive_delta_risk_sigma == 0);
+    ExpectThrow(adaptive_portfolio + "adaptive_iv_forecast=true\n", "adaptive_iv_forecast");
+    ExpectThrow(adaptive_portfolio + "adaptive_delta_risk_sigma=1\n", "adaptive_delta_risk_sigma");
+    for (const std::string invalid : {"-1", "inf", "nan", "'1'"}) {
+        ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=50\nadaptive_delta_risk_sigma=" + invalid,
+                    "adaptive_delta_risk_sigma");
+    }
     ExpectThrow(adaptive_portfolio + "portfolio_adaptive_entry=true\n", "portfolio_adaptive_entry");
     ExpectThrow(adaptive_portfolio + "adaptive_exit_min_gain=50\nportfolio_adaptive_entry=1\n",
                 "portfolio_adaptive_entry");
@@ -383,6 +425,8 @@ void TestPortfolioConfig() {
         CHECK(roundtrip.adaptive_exit_min_gain == original->adaptive_exit_min_gain);
         CHECK(roundtrip.adaptive_exit_error_multiplier == original->adaptive_exit_error_multiplier);
         CHECK(roundtrip.adaptive_exit_hedge_step_seconds == original->adaptive_exit_hedge_step_seconds);
+        CHECK(roundtrip.adaptive_iv_forecast == original->adaptive_iv_forecast);
+        CHECK(roundtrip.adaptive_delta_risk_sigma == original->adaptive_delta_risk_sigma);
         CHECK(roundtrip.portfolio_allow_replacement == original->portfolio_allow_replacement);
         CHECK(roundtrip.portfolio_liquidate_from_ns == original->portfolio_liquidate_from_ns);
         CHECK(roundtrip.portfolio_min_entry_qty == original->portfolio_min_entry_qty);
@@ -567,13 +611,15 @@ void TestAdaptiveExitPopulationVariant() {
         "[strategies.gamma.variants.fixed]\nslot_id=1\n"
         "[strategies.gamma.variants.adaptive]\nslot_id=2\nstrategy.portfolio_adaptive_exit=true\n"
         "strategy.adaptive_exit_min_gain=50\nstrategy.adaptive_exit_error_multiplier=2\n"
-        "strategy.portfolio_adaptive_entry=true\n");
+        "strategy.portfolio_adaptive_entry=true\nstrategy.adaptive_iv_forecast=true\n"
+        "strategy.adaptive_delta_risk_sigma=1\n");
     CHECK(population.slots.size() == 2);
     CHECK(!population.slots.at(0).portfolio_adaptive_exit);
     CHECK(population.slots.at(1).portfolio_adaptive_exit);
     CHECK(population.slots.at(1).adaptive_exit_min_gain == 50);
     CHECK(population.slots.at(1).adaptive_exit_error_multiplier == 2);
     CHECK(population.slots.at(1).portfolio_adaptive_entry && !population.slots.at(0).portfolio_adaptive_entry);
+    CHECK(population.slots.at(1).adaptive_iv_forecast && population.slots.at(1).adaptive_delta_risk_sigma == 1);
 }
 
 void TestPopulationInheritance() {
@@ -623,27 +669,298 @@ void TestPopulationWorkers() {
     }
 }
 
+void ExpectPopulationError(const std::string& body, std::initializer_list<std::string_view> fields) {
+    try {
+        (void)PopulationFrom(body);
+        std::cerr << "unexpectedly accepted:\n" << body << "\n";
+        CHECK(false);
+    } catch (const std::exception& ex) {
+        for (const auto field : fields) {
+            if (std::string_view(ex.what()).find(field) == std::string_view::npos) {
+                std::cerr << "missing " << field << " in " << ex.what() << "\n";
+                CHECK(false);
+            }
+        }
+    }
+}
+
+void TestStrategyNumbers() {
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='compare'\n";
+    const auto header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
+    const std::string variant = "[strategies.a.variants.b]\nslot_id=4\n";
+    const auto multi = header + variant;
+    const auto reject = [&](const std::string& key, const std::string& value) {
+        const auto setting = "strategy." + key + "=" + value;
+        ExpectThrow(single + setting, key.c_str());
+        ExpectPopulationError(single + setting, {key});
+        ExpectPopulationError(multi + setting, {key, "slot_id=4"});
+    };
+    for (const auto field : {"qty", "position_limit", "rv_bars", "rv_window_bars", "dump.batch_trades"}) {
+        for (const auto value : {"'0'", "false", "1.0", "1e300", "2147483648", "-2147483649"}) reject(field, value);
+    }
+    const std::string adaptive = "strategy.entry_mode='expected_pnl'\nstrategy.holding_seconds=60\n"
+        "strategy.entry_allocation='portfolio'\nstrategy.exit_mode='hold_vs_close'\nstrategy.portfolio_adaptive_exit=true\n";
+    for (const std::string field : {"adaptive_exit_hedge_step_seconds", "portfolio_min_entry_qty"}) {
+        const auto invalid = adaptive + "strategy." + field + "=1e300";
+        ExpectThrow(single + invalid, field.c_str());
+        ExpectPopulationError(single + invalid, {field});
+        ExpectPopulationError(multi + invalid, {field, "slot_id=4"});
+    }
+    for (const auto field : {"qty", "position_limit", "rv_bars", "edge_in", "edge_out", "hedge_band",
+                             "hedge_cost_ticks", "hedge_multiple"}) reject(field, "-1");
+    reject("rv_bars", "0");
+    reject("edge_out", "0.01");
+    reject("edge_in", "0");
+    reject("liquidate_from_ns", "1.0");
+    for (const auto field : {"hedge_band", "kalman_r_floor", "dump.option_multiplier"}) {
+        reject(field, "9007199254740993");
+        reject(field, "9223372036854775807");
+    }
+    for (const auto field : {"edge_in", "edge_out", "hedge_band", "hedge_cost_ticks", "hedge_multiple",
+                             "kalman_r_floor", "q", "holding_seconds"}) {
+        for (const auto value : {"'1'", "true", "nan", "inf", "-inf"}) reject(field, value);
+    }
+    for (const auto& prefix : {single, multi}) {
+        const auto defaults = PopulationFrom(prefix + "strategy.position_limit=1").slots.at(0);
+        CHECK(defaults.qty == 1 && defaults.rv_bars == 15);
+        const auto idle = PopulationFrom(prefix + "strategy.qty=0\nstrategy.position_limit=0\n"
+            "strategy.rv_bars=1\nstrategy.hedge_band=0\nstrategy.edge_in=1\nstrategy.edge_out=0\n"
+            "strategy.hedge_cost_ticks=0\nstrategy.hedge_multiple=0\nstrategy.dump.batch_trades=0").slots.at(0);
+        CHECK(idle.qty == 0 && idle.position_limit == 0 && idle.rv_bars == 1 && idle.dump_batch_trades == 0);
+        CHECK(idle.edge_in == 1 && idle.edge_out == 0 && idle.hedge_band == 0 &&
+              idle.hedge_cost_ticks == 0 && idle.hedge_multiple == 0);
+        CHECK(PopulationFrom(prefix + "strategy.qty=2147483647").slots.at(0).qty == 2147483647);
+        const auto exact = PopulationFrom(prefix + "strategy.hedge_band=18014398509481984\n"
+            "strategy.kalman_r_floor=18014398509481984\nstrategy.dump.option_multiplier=18014398509481984").slots.at(0);
+        CHECK(exact.hedge_band == 0x1p54 && exact.kalman_r_floor == 0x1p54 && exact.option_multiplier == 0x1p54);
+    }
+    // The variant supplies the matching entry threshold for its inherited exit.
+    const auto group = header + "[strategies.a]\nstrategy.edge_out=0.1\n";
+    ExpectPopulationError(group + variant, {"edge_out", "slot_id=4"});
+    CHECK(PopulationFrom(group + variant + "strategy.edge_in=0.2").slots.at(0).edge_out == 0.1);
+}
+
+void TestDynamicsModes() {
+    const auto path_literal = [](const std::string& path) {
+        std::ostringstream out;
+        out << toml::value{path};
+        return out.str();
+    };
+    const auto dump = (ConfigDirectory() / "dump").string();
+    const auto model = (ConfigDirectory() / "slot's seed.json").string();
+    const auto dump_setting = "dump_dir=" + path_literal(dump) + "\n";
+    const auto model_setting = "smile.dynamics.model_path=" + path_literal(model) + "\n";
+    const std::string no_run = "uds_path='/tmp/s'\npopulation_id='compare'\nfut_dataset='f'\nopt_dataset='o'\n"
+                               "smile.approximation='svi'\n";
+    const auto single = no_run + "run." + dump_setting;
+    const std::string variant = "[strategies.a.variants.on]\nslot_id=4\nsmile.approximation='svi'\n";
+    const std::string default_path = "smile_dynamics.json";
+    const auto check_slot = [](const te::Config& slot, const std::string& strategy,
+                               const std::string& mode, const std::string& path) {
+        CHECK(slot.strategy_mode == strategy);
+        CHECK(slot.smile.dynamics.mode == mode);
+        CHECK(slot.smile.dynamics.model_path == path);
+        const auto text = EffectiveText(slot);
+        const auto direct = te::LoadConfig(WriteTemp(text));
+        CHECK(direct.run_task == slot.run_task && direct.strategy_mode == strategy);
+        CHECK(direct.smile.dynamics.mode == mode && direct.smile.dynamics.model_path == path);
+        const auto replay = PopulationFrom(text);
+        CHECK(!replay.multi && replay.slots.size() == 1);
+        const auto& restored = replay.slots.at(0);
+        CHECK(restored.run_task == slot.run_task);
+        CHECK(restored.strategy_mode == strategy && restored.smile.dynamics.mode == mode);
+        CHECK(restored.smile.dynamics.model_path == path && restored.slot_id == slot.slot_id);
+    };
+    const auto check_single = [&](const std::string& body, const std::string& strategy,
+                                  const std::string& mode, const std::string& task = "strategy") {
+        const auto direct = te::LoadConfig(WriteTemp(body));
+        const auto slot = PopulationFrom(body).slots.at(0);
+        CHECK(direct.run_task == task && slot.run_task == task);
+        CHECK(direct.strategy_mode == strategy && direct.smile.dynamics.mode == mode);
+        CHECK(direct.smile.dynamics.model_path == default_path);
+        check_slot(slot, strategy, mode, default_path);
+    };
+    const auto reject = [](const std::string& body, const std::string& source, const std::string& mode) {
+        const auto dynamics = "smile.dynamics.mode=" + mode;
+        ExpectThrow(body, dynamics.c_str());
+        ExpectPopulationError(body, {source + "=frozen", dynamics, "frozen or disabled"});
+    };
+    for (const std::string run : {"train", "frozen", "adaptive"}) {
+        const auto one = single + "run.mode='" + run + "'\n";
+        const auto many = shared + "[run]\nmode='" + run + "'\n" + dump_setting;
+        for (const std::string mode : {"disabled", "train", "frozen", "adaptive"}) {
+            const auto setting = "smile.dynamics.mode='" + mode + "'\n";
+            if (run == "frozen" && (mode == "train" || mode == "adaptive")) {
+                reject(one + setting, "run.mode", mode);
+                reject(one + "run.task='strategy'\nstrategy.mode='adaptive'\nsmile.dynamics.enabled=false\n" +
+                       setting + model_setting, "run.mode", mode);
+                reject(single + "strategy.mode='frozen'\n" + setting, "strategy.mode", mode);
+                reject(no_run + "strategy.mode='frozen'\n" + setting, "strategy.mode", mode);
+                check_single(one + "run.task='estimator'\n" + setting, run, mode, "estimator");
+            } else {
+                check_single(one + setting, run, mode);
+            }
+            ExpectPopulationError(many + variant + setting,
+                                  {"slot_id=4", "smile.dynamics.mode", "run.mode", "smile.dynamics.enabled"});
+        }
+        check_slot(PopulationFrom(one).slots.at(0), run, "disabled", default_path);
+        check_slot(PopulationFrom(one + "smile.dynamics.enabled=true").slots.at(0), run, "disabled", default_path);
+        check_slot(PopulationFrom(one + "smile.dynamics.enabled=false").slots.at(0), run, "disabled", default_path);
+        const auto local = "strategy.mode='" + run + "'\n";
+        check_slot(PopulationFrom(single + local).slots.at(0), run, "disabled", default_path);
+        ExpectPopulationError(many + variant + local, {"slot_id=4", "strategy.mode", "run.mode"});
+
+        const auto population = PopulationFrom(many + variant + "smile.dynamics.enabled=true\n"
+            "[strategies.a.variants.off]\nslot_id=5\nsmile.approximation='svi'\nsmile.dynamics.enabled=false\n"
+            "[strategies.a.variants.omitted]\nslot_id=6\nsmile.approximation='svi'\n"
+            "[strategies.a.variants.custom]\nslot_id=7\nsmile.approximation='svi'\nsmile.dynamics.enabled=true\n" +
+            model_setting);
+        CHECK(population.multi && population.slots.size() == 4);
+        check_slot(population.slots.at(0), run, run, dump + "/compare/4/" + default_path);
+        check_slot(population.slots.at(1), run, "disabled", default_path);
+        check_slot(population.slots.at(2), run, "disabled", default_path);
+        check_slot(population.slots.at(3), run, run, model);
+        const auto replay = PopulationFrom(PopulationText(population));
+        CHECK(replay.multi && replay.slots.size() == population.slots.size());
+        for (size_t i = 0; i < population.slots.size(); ++i)
+            CHECK(EffectiveText(replay.slots.at(i)) == EffectiveText(population.slots[i]));
+    }
+
+    check_single(single + "run.mode='adaptive'\nstrategy.mode='frozen'\nsmile.dynamics.mode='train'", "adaptive", "train");
+    check_single(no_run + "strategy.mode='frozen'\nsmile.dynamics.mode='frozen'", "frozen", "frozen");
+    ExpectPopulationError(single + "run.mode='disabled'", {"run.mode"});
+    ExpectPopulationError(single + "smile.dynamics.mode='unknown'", {"smile.dynamics.mode"});
+}
+
+void TestDynamicsDumpPaths() {
+    namespace fs = std::filesystem;
+    const auto root = ConfigDirectory() / "model-dump";
+    const auto slot = root / "compare" / "1";
+    fs::create_directories(slot / "estimator");
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='compare'\nrun.mode='frozen'\n"
+        "smile.approximation='svi'\nsmile.dynamics.mode='frozen'\nrun.dump_dir='" + root.string() + "'\n";
+    const auto multi = shared + "[run]\nmode='frozen'\ndump_dir='" + root.string() + "'\n"
+        "[strategies.a.variants.peer]\nslot_id=1\n[strategies.a.variants.reader]\nslot_id=2\n"
+        "smile.approximation='svi'\nsmile.dynamics.enabled=true\n";
+    const auto reject = [&](const fs::path& path) {
+        const auto model = "smile.dynamics.model_path='" + path.string() + "'";
+        ExpectPopulationError(single + model, {"model_path", "slot_id=1", "conflicts"});
+        ExpectPopulationError(multi + model, {"model_path", "slot_id=2", "conflicts"});
+    };
+    const auto summary = slot / "summary.txt";
+    std::ofstream(summary) << "original model";
+    reject(slot / "estimator/../summary.txt");
+    fs::create_symlink(summary, root / "reader.json");
+    reject(root / "reader.json");
+    fs::create_hard_link(summary, root / "alias.json");
+    reject(root / "alias.json");
+    fs::create_symlink(root / "future.json", slot / "config.toml");
+    reject(root / "future.json");
+    for (const auto name : {"manifest.json", "instruments.tsv", "observations.tsv", "forecasts.tsv",
+                            "scores.tsv", "members.tsv", "metrics_by_option.tsv", "metrics_by_future.tsv"}) {
+        const auto journal = slot / "estimator" / name;
+        std::ofstream(journal) << "estimator model";
+        reject(journal);
+        std::string bytes;
+        std::getline(std::ifstream(journal), bytes);
+        CHECK(bytes == "estimator model");
+    }
+    std::string bytes;
+    std::getline(std::ifstream(summary), bytes);
+    CHECK(bytes == "original model");
+    const auto safe = slot / "estimator" / "custom.json";
+    CHECK(PopulationFrom(single + "smile.dynamics.model_path='" + safe.string() + "'").slots.size() == 1);
+}
+
+void TestFutureDumpAliases() {
+    namespace fs = std::filesystem;
+    const auto root = ConfigDirectory() / "future-dump";
+    const auto population = root / "compare";
+    fs::create_directories(root);
+    fs::create_directory_symlink("compare/1", root / "first");
+    fs::create_directory_symlink(population / "2", root / "second");
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='compare'\nrun.dump_dir='" + root.string() + "'\n";
+    const auto model = single + "smile.approximation='svi'\nsmile.dynamics.mode='train'\n";
+    const auto upper = model + "smile.dynamics.model_path='" + (population / "1/SUMMARY.TXT").string() + "'";
+    if (fs::exists(ConfigDirectory() / "FUTURE-DUMP")) {
+        ExpectPopulationError(upper, {"model_path", "conflicts"});
+    } else {
+        CHECK(PopulationFrom(upper).slots.size() == 1);
+    }
+    ExpectPopulationError(model + "smile.dynamics.model_path='" + (root / "first/summary.txt").string() + "'",
+                          {"model_path", "slot_id=1", "conflicts"});
+    ExpectPopulationError(single + "run.task='estimator'\nestimator.checkpoint_out='" +
+                          (root / "first/checkpoint.json").string() + "'", {"checkpoint_out", "population dump"});
+    ExpectPopulationError("uds_path='/tmp/s'\npopulation_id='compare'\nrun.task='estimator'\nrun.dump_dir='" +
+                          (root / "first/../..").string() + "'\nestimator.checkpoint_out='" +
+                          (population / "checkpoint.json").string() + "'", {"checkpoint_out", "population dump"});
+    CHECK(!fs::exists(population));
+
+    fs::create_directories(population / "1");
+    const auto file = population / "model.json";
+    std::ofstream(file) << "original model";
+    const auto config = population / "1/config.toml";
+    fs::create_symlink(root / "second/../model.json", config);
+    const auto multi = shared + "[run]\nmode='frozen'\ndump_dir='" + root.string() + "'\n"
+        "[strategies.a.variants.peer]\nslot_id=1\n[strategies.a.variants.reader]\nslot_id=2\n"
+        "smile.approximation='svi'\nsmile.dynamics.enabled=true\n";
+    ExpectPopulationError(multi + "smile.dynamics.model_path='" + file.string() + "'",
+                          {"model_path", "slot_id=2", "conflicts"});
+    CHECK(!fs::exists(population / "2") && fs::is_symlink(config));
+    std::string bytes;
+    std::getline(std::ifstream(file), bytes);
+    CHECK(bytes == "original model");
+    fs::create_directory_symlink("cycle", root / "cycle");
+    ExpectPopulationError(model + "smile.dynamics.model_path='" + (root / "cycle/x").string() + "'",
+                          {"too many symlinks"});
+    fs::create_directory_symlink(".", root / "link0");
+    for (int i = 1; i <= 5; ++i) {
+        const auto prev = "link" + std::to_string(i - 1);
+        fs::create_directory_symlink(prev + "/" + prev, root / ("link" + std::to_string(i)));
+    }
+    // Depth six, but 63 link expansions in total.
+    ExpectPopulationError(model + "smile.dynamics.model_path='" + (root / "link5/x").string() + "'",
+                          {"too many symlinks"});
+}
+
 void TestPopulationValidation() {
     const std::string header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
     const std::string variant = "[strategies.a.variants.b]\nslot_id=4\n";
-    const auto reject = [](const std::string& body, std::initializer_list<std::string_view> fields) {
-        try {
-            (void)PopulationFrom(body);
-            CHECK(false);
-        } catch (const std::exception& ex) {
-            for (const auto field : fields) {
-                if (std::string_view(ex.what()).find(field) == std::string_view::npos) {
-                    std::cerr << "missing " << field << " in " << ex.what() << "\n";
-                    CHECK(false);
-                }
-            }
-        }
-    };
+    const auto reject = ExpectPopulationError;
     for (const auto invalid : {"-1", "4294967296", "1.0", "true", "'2'", "[]"}) {
         reject(header + "workers=" + invalid + "\n" + variant, {"run.workers"});
     }
     reject(header + "[strategies.a]\nworkers=2\n" + variant, {"strategies.a.workers", "slot_id=4"});
     reject(header + variant + "workers=2", {"strategies.a.variants.b.workers", "slot_id=4"});
+    const auto research = header + "task='estimator'\n";
+    const auto resume = research + "[estimator]\nstart='resume'\ncheckpoint_in='base.json'\n";
+    const auto peer = "[strategies.a.variants.c]\nslot_id=5\n";
+    const auto slots = PopulationFrom(resume + variant + "estimator.checkpoint_out='first.json'\n" +
+                                     peer + "estimator.checkpoint_out='second.json'\n");
+    CHECK(slots.slots[0].estimator.checkpoint_in == "base.json");
+    CHECK(slots.slots[1].estimator.checkpoint_out == "second.json");
+    reject(resume + variant + "estimator.checkpoint_out='./base.json'", {"checkpoint_out", "conflicts"});
+    reject(resume + "checkpoint_out='same.json'\n" + variant + peer, {"checkpoint_out", "slot_id=5"});
+    reject(resume + variant + "estimator.checkpoint_out='state'\n" + peer +
+           "estimator.checkpoint_out='state/second.json'", {"checkpoint_out", "conflicts"});
+    reject(resume + variant + "estimator.checkpoint_out='d'", {"checkpoint_out"});
+    reject(resume + variant + "estimator.checkpoint_out='d/compare/4/estimator/manifest.json'",
+           {"checkpoint_out", "dump"});
+    const std::string catalog = "[[estimator.models]]\nid='a'\nkind='ewma'\n"
+                                "[[estimator.models]]\nid='b'\nkind='rolling'\n";
+    reject("uds_path='/tmp/s'\npopulation_id='p'\n[run]\ntask='estimator'\n" + catalog,
+           {"estimator.model_id", "variants", "slot_id"});
+    reject(research + catalog + variant, {"estimator.model_id", "slot_id=4"});
+    reject(research + catalog + variant + "estimator.model_id='absent'", {"model_id", "absent", "slot_id=4"});
+    reject(research + "[estimator]\nmodel_id='a'\n" + catalog + variant +
+           "estimator.ensemble={id='mix',weights={a=1,b=2}}", {"ensemble", "model_id", "slot_id=4"});
+    reject(research + catalog + variant + "estimator.ensemble={id='mix',weights={a=1,c=2}}",
+           {"ensemble.weights", "slot_id=4"});
+    reject(research + catalog + variant + "estimator.model_id='b'\nestimator.sample_seconds=7",
+           {"forecast_seconds", "slot_id=4"});
+    reject(research + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='h'\nkind='har'\n"
+           "har_windows_seconds=[60,120,180]\nhar_coefficients={300=[0,0,0,1]}\n" +
+           variant + "estimator.horizons_seconds=[300,600]", {"coefficients", "slot_id=4"});
     reject(header, {"strategies"});
     reject(header + "[strategies]", {"strategies"});
     reject(header + "[strategies.a.variants]", {"strategies.a.variants"});
@@ -687,10 +1004,402 @@ void TestPopulationValidation() {
     CHECK(PopulationFrom(header + models + "smile.dynamics.enabled=false").slots.size() == 2);
 }
 
+void TestEstimatorConfig() {
+    const std::string single = "uds_path='/tmp/iv.sock'\npopulation_id='iv-test'\nfut_dataset='fut'\nopt_dataset='opt'\n";
+    const auto path = WriteTemp(single + R"toml(
+[run]
+task='estimator'
+mode='frozen'
+dump_dir='iv-dump'
+workers=2
+[estimator]
+enabled=false
+model_id='revert'
+sample_seconds=5
+forecast_seconds=10
+max_quote_age_seconds=0
+horizons_seconds=[30,60]
+[[estimator.models]]
+id='last'
+kind='persistence'
+min_observations=1
+[[estimator.models]]
+id='slow'
+kind='ewma'
+half_life_seconds=45
+min_observations=3
+[[estimator.models]]
+id='revert'
+kind='mean_reversion'
+half_life_seconds=360
+reversion_half_life_seconds=90
+min_observations=3
+)toml");
+    const auto catalog = te::LoadConfig(path);
+    const auto population = te::LoadPopulationConfig(path);
+    CHECK(catalog.estimator.models.size() == 3 && catalog.estimator.models[1].half_life_seconds == 45);
+    CHECK(catalog.estimator.model_id == "revert");
+    const auto saved_catalog = te::LoadConfig(WriteTemp(EffectiveText(catalog)));
+    CHECK(saved_catalog.estimator.models.size() == 3 && saved_catalog.estimator.models[1].min_observations == 3);
+    const auto& cfg = population.slots.front();
+    CHECK(!population.multi && population.workers == 2);
+    CHECK(cfg.run_task == "estimator" && cfg.estimator.enabled);
+    CHECK(cfg.estimator.start == "cold" && cfg.estimator.learning == "frozen");
+    CHECK(cfg.estimator.checkpoint_in.empty() && cfg.estimator.checkpoint_out.empty());
+    const auto checkpoint = single + "[run]\ntask='estimator'\n[estimator]\n";
+    ExpectThrow(checkpoint + "start='resume'", "checkpoint_in");
+    ExpectThrow(checkpoint + "checkpoint_in='previous.json'", "resume");
+    ExpectThrow(checkpoint + "start='restart'", "estimator.start");
+    ExpectThrow(checkpoint + "learning='train'", "learning");
+    ExpectThrow(checkpoint + "learning='adaptive'", "adapter");
+    ExpectThrow(checkpoint + "checkpoint_out=123", "checkpoint_out");
+    ExpectThrow(single + "[estimator]\ncheckpoint_out='file.json'", "run.task");
+    const auto resumed = te::LoadConfig(WriteTemp(checkpoint +
+        "start='resume'\nlearning='frozen'\ncheckpoint_in='one.json'\ncheckpoint_out='two.json'"));
+    std::ostringstream saved_checkpoint;
+    te::WriteConfig(saved_checkpoint, resumed);
+    const auto read = te::LoadConfig(WriteTemp(saved_checkpoint.str())).estimator;
+    CHECK(read.start == "resume" && read.learning == "frozen");
+    CHECK(read.checkpoint_in == "one.json" && read.checkpoint_out == "two.json");
+    CHECK(cfg.strategy_mode == "frozen" && cfg.dump_dir == "iv-dump");
+    CHECK(cfg.estimator.sample_seconds == 5 && cfg.estimator.forecast_seconds == 10);
+    CHECK(cfg.estimator.horizons_seconds == std::vector<int>({30, 60}));
+    CHECK(cfg.estimator.models.size() == 1 && cfg.estimator.model_id == "revert");
+    CHECK(cfg.estimator.models.front().kind == "mean_reversion");
+    CHECK(cfg.estimator.models.front().half_life_seconds == 360);
+    CHECK(cfg.estimator.models.front().reversion_half_life_seconds == 90);
+    std::ostringstream saved;
+    te::WritePopulationConfig(saved, population);
+    const auto restored = te::LoadPopulationConfig(WriteTemp(saved.str()));
+    CHECK(restored.workers == 2 && restored.slots.front().run_task == "estimator");
+    CHECK(restored.slots.front().estimator.models.size() == 1);
+    CHECK(restored.slots.front().estimator.models.front().min_observations == 3);
+    CHECK(restored.slots.front().estimator.models.front().reversion_half_life_seconds == 90);
+    ExpectThrow(single + "[run]\ntask='typo'", "run.task");
+    ExpectThrow(single + "[run]\ntask='estimator'\nunknown=1", "unknown field run.unknown");
+    ExpectThrow(single + "[estimator]\nsample_seconds=0", "sampling/forecast");
+    ExpectThrow(single + "[estimator]\nsample_seconds=7\nforecast_seconds=10", "forecast_seconds");
+    ExpectThrow(single + "[estimator]\nhorizons_seconds=[30,30]", "horizons");
+    ExpectThrow(single + "[estimator]\nhorizons_seconds=[]", "horizons");
+    ExpectThrow(single + "[estimator]\nmodels=[]", "models");
+    ExpectThrow(single + "[estimator]\nmax_quote_age_seconds=-1", "max quote age");
+    ExpectThrow(single + "[estimator]\nsample_second=60", "unknown field estimator.sample_second");
+    ExpectThrow(single + "[[estimator.models]]\nid='x'\nkind='wrong'", "kind");
+    ExpectThrow(single + "[[estimator.models]]\nid='x'\nkind='ewma'\nhalf_life_second=2", "half_life_second");
+    ExpectThrow(single + "[[estimator.models]]\nid='x'\nkind='ewma'\n[[estimator.models]]\nid='x'\nkind='rolling'", "unique");
+
+    ExpectThrow(single + "[[estimator.models]]\nid='x'\nkind='mean_reversion'\nreversion_half_life_seconds=0",
+                "reversion_half_life_seconds");
+
+    const auto dotted = te::LoadConfig(WriteTemp(single +
+        "[[estimator.models]]\nid='ewma.v1'\nkind='ewma'\n"));
+    CHECK(dotted.estimator.models.front().id == "ewma.v1");
+    CHECK(te::ValidateEstimatorSettings(dotted.estimator));
+    const auto rv = te::LoadConfig(WriteTemp(single + "[estimator]\ntarget='rv'\n"));
+    CHECK(rv.estimator.target == "rv" && rv.estimator.models.front().kind == "rolling");
+    const auto fixed = single + R"toml(
+[estimator]
+target='rv'
+[[estimator.models]]
+id='garch'
+kind='garch11'
+garch_omega=2e-9
+garch_alpha=0.13
+garch_beta=0.77
+)toml";
+    const auto garch = te::LoadConfig(WriteTemp(fixed));
+    std::ostringstream garch_saved;
+    te::WriteConfig(garch_saved, garch);
+    const auto result = te::LoadConfig(WriteTemp(garch_saved.str()));
+    CHECK(result.estimator.target == "rv" && result.estimator.models.front().garch_omega == 2e-9);
+    CHECK(result.estimator.models.front().garch_alpha == 0.13 && result.estimator.models.front().garch_beta == 0.77);
+    const auto heston = single + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='h'\nkind='heston'\n";
+    const auto parameters = heston + "heston_theta=2e-8\nheston_kappa=0.1\n";
+    ExpectThrow(parameters, "Heston");
+    ExpectThrow(parameters + "heston_relative_variance=1.1", "Heston");
+    ExpectThrow(heston + "heston_theta=0\nheston_kappa=0.1\nheston_relative_variance=0.5", "Heston");
+    ExpectThrow(heston + "heston_theta=1e-8\nheston_kappa=0\nheston_relative_variance=0.5", "Heston");
+    ExpectThrow(single + "[[estimator.models]]\nid='h'\nkind='heston'", "kind");
+    std::ostringstream saved_heston;
+    te::WriteConfig(saved_heston, te::LoadConfig(WriteTemp(parameters + "heston_relative_variance=0.7")));
+    const auto restored_heston = te::LoadConfig(WriteTemp(saved_heston.str())).estimator.models.front();
+    CHECK(restored_heston.heston_theta == 2e-8 && restored_heston.heston_kappa == 0.1);
+    CHECK(restored_heston.heston_relative_variance == 0.7);
+    const auto hw = single + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='hw'\nkind='hull_white'\n";
+    const auto initial = hw + "hull_white_initial_variance=1.5e-8\n";
+    ExpectThrow(initial, "Hull-White");
+    ExpectThrow(initial + "hull_white_xi=-0.1", "Hull-White");
+    ExpectThrow(initial + "hull_white_xi=1.01", "Hull-White");
+    ExpectThrow(hw + "hull_white_initial_variance=0\nhull_white_xi=0.1", "Hull-White");
+    ExpectThrow(single + "[[estimator.models]]\nid='hw'\nkind='hull_white'", "kind");
+    std::ostringstream saved_hw;
+    te::WriteConfig(saved_hw, te::LoadConfig(WriteTemp(initial + "hull_white_xi=0.125")));
+    const auto restored_hw = te::LoadConfig(WriteTemp(saved_hw.str())).estimator.models.front();
+    CHECK(restored_hw.hull_white_initial_variance == 1.5e-8 && restored_hw.hull_white_xi == 0.125);
+    const auto scott = single + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='s'\nkind='scott'\n";
+    const auto exp_ou = scott + "scott_theta=1.5e-8\nscott_kappa=0.1\n";
+    ExpectThrow(exp_ou, "Scott");
+    ExpectThrow(exp_ou + "scott_log_variance_var=-0.1", "Scott");
+    ExpectThrow(exp_ou + "scott_log_variance_var=2.01", "Scott");
+    ExpectThrow(scott + "scott_theta=0\nscott_kappa=0.1\nscott_log_variance_var=1", "Scott");
+    ExpectThrow(scott + "scott_theta=1e-8\nscott_kappa=0\nscott_log_variance_var=1", "Scott");
+    ExpectThrow(single + "[[estimator.models]]\nid='s'\nkind='scott'", "kind");
+    std::ostringstream saved_scott;
+    te::WriteConfig(saved_scott, te::LoadConfig(WriteTemp(exp_ou + "scott_log_variance_var=1.25")));
+    const auto restored_scott = te::LoadConfig(WriteTemp(saved_scott.str())).estimator.models.front();
+    CHECK(restored_scott.scott_theta == 1.5e-8 && restored_scott.scott_kappa == 0.1);
+    CHECK(restored_scott.scott_log_variance_var == 1.25);
+    ExpectThrow(single + "[estimator]\ntarget='rv'\nhorizons_seconds=[59]", "multiples");
+    ExpectThrow(single + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='last'\nkind='persistence'", "kind");
+    ExpectThrow(single + "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='g'\nkind='garch11'", "omega");
+    const auto empty_dump = te::LoadConfig(WriteTemp(single + "[strategy.dump]\ndir=''\n"));
+    CHECK(empty_dump.dump_dir.empty());
+    std::ostringstream normalized;
+    te::WriteConfig(normalized, empty_dump);
+    const auto normalized_cfg = te::LoadPopulationConfig(WriteTemp(normalized.str()));
+    CHECK(normalized_cfg.slots.front().dump_dir == "dump");
+
+    const std::string multi = R"toml(
+[population]
+uds_path='/tmp/iv.sock'
+population_id='iv-multi'
+fut_dataset='fut'
+opt_dataset='opt'
+[run]
+task='estimator'
+mode='frozen'
+dump_dir='iv-dump'
+[estimator]
+horizons_seconds=[60]
+sample_seconds=10
+forecast_seconds=20
+[strategies.iv.variants.first]
+slot_id=1
+[strategies.iv.variants.second]
+slot_id=2
+estimator.forecast_seconds=30
+)toml";
+    const auto both = te::LoadPopulationConfig(WriteTemp(multi));
+    CHECK(both.multi && both.slots.size() == 2);
+    CHECK(both.slots[0].run_task == "estimator" && both.slots[1].estimator.enabled);
+    CHECK(both.slots[0].estimator.forecast_seconds == 20 && both.slots[1].estimator.forecast_seconds == 30);
+    std::ostringstream replay;
+    te::WritePopulationConfig(replay, both);
+    const auto again = te::LoadPopulationConfig(WriteTemp(replay.str()));
+    CHECK(again.slots[1].estimator.forecast_seconds == 30 && again.slots[1].run_task == "estimator");
+    ::unlink(path.c_str());
+}
+
+void TestSurfaceConfig() {
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='p'\n";
+    const std::string research = "[run]\ntask='estimator'\nmode='frozen'\ndump_dir='out'\n";
+    const std::string surface = "[estimator]\ntarget='surface'\n";
+    const auto base = single + research + surface;
+    const auto defaults = PopulationFrom(base).slots.front().estimator;
+    CHECK(defaults.enabled && defaults.target == "surface");
+    CHECK(defaults.surface_k == std::vector<double>({-0.1, -0.05, 0, 0.05, 0.1}));
+    CHECK(defaults.models.size() == 1 && defaults.model_id == "surface_persistence");
+    CHECK(defaults.models.front().kind == "surface_persistence" && defaults.models.front().min_observations == 1);
+    const auto example = std::filesystem::path(__FILE__).parent_path().parent_path() / "options/estimator-surface.example.toml";
+    const auto loaded = te::LoadPopulationConfig(example.string()).slots.front().estimator;
+    CHECK(loaded.surface_k == defaults.surface_k && loaded.model_id == defaults.model_id);
+
+    const auto multi = PopulationFrom(shared + research + surface + R"toml(
+surface_k = [-0.20123456789012345, 0, 0.08]
+[[estimator.models]]
+id = 'carry'
+kind = 'surface_persistence'
+[strategies.test.variants.all]
+slot_id = 1
+[strategies.test.variants.atm]
+slot_id = 2
+estimator.surface_k = [0]
+)toml");
+    const auto replay = PopulationFrom(PopulationText(multi));
+    CHECK(replay.slots.size() == 2 && replay.slots.front().estimator.model_id == "carry");
+    CHECK(replay.slots.front().estimator.surface_k == std::vector<double>({-0.20123456789012345, 0, 0.08}));
+    CHECK(replay.slots.back().estimator.surface_k == std::vector<double>{0});
+    const auto slot = PopulationFrom(EffectiveText(replay.slots.front())).slots.front().estimator;
+    CHECK(slot.target == "surface" && slot.surface_k == multi.slots.front().estimator.surface_k);
+    CHECK(EffectiveText(PopulationFrom(single).slots.front()).find("surface_k") == std::string::npos);
+
+    for (auto invalid : {"[]", "[1,0]", "[0,0]", "[nan]", "[-inf]", "[true]", "['k']", "0"})
+        ExpectThrow(base + "surface_k=" + invalid, "surface_k");
+    ExpectThrow(single + surface, "run.task");
+    ExpectThrow(single + "[estimator]\nsurface_k=[0]", "target");
+    ExpectThrow(base + "model_id='persistence'", "model_id");
+    ExpectThrow(base + "ensemble={id='mix',weights={a=1,b=1}}", "ensemble");
+    ExpectThrow(base + "start='resume'\ncheckpoint_in='resume.json'", "cold");
+    ExpectThrow(base + "checkpoint_out='save.json'", "checkpoint");
+    ExpectThrow(base + "learning='adaptive'", "frozen");
+    ExpectThrow(base + "[[estimator.models]]\nid='x'\nkind='ewma'", "kind");
+    const std::string model = "[[estimator.models]]\nid='x'\nkind='surface_persistence'\n";
+    ExpectThrow(single + model, "kind");
+    ExpectThrow(base + model + "gap_policy='hold'", "gap_policy");
+    ExpectThrow(base + model + "min_observations=2", "min_observations");
+    ExpectThrow(base + model + "weight=2", "weight");
+}
+
+void TestEstimatorSelection() {
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='p'\n";
+    const auto research = single + "[run]\ntask='estimator'\n";
+    const auto iv = PopulationFrom(research).slots.front().estimator;
+    CHECK(iv.models.size() == 1 && iv.model_id == "persistence" && iv.models.front().min_observations == 1);
+    const auto rv = PopulationFrom(research + "[estimator]\ntarget='rv'\n").slots.front().estimator;
+    CHECK(rv.models.size() == 1 && rv.model_id == "rolling_60m" && rv.models.front().min_observations == 15);
+    const auto selected = PopulationFrom(research + "[estimator]\nmodel_id='ewma_30m'\n");
+    CHECK(selected.slots.front().estimator.models.front().kind == "ewma");
+    const std::string only = "[[estimator.models]]\nid='a.1'\nkind='ewma'\n";
+    const auto automatic = PopulationFrom(research + only);
+    CHECK(automatic.slots.front().estimator.model_id == "a.1");
+    CHECK(PopulationText(automatic).find("gap_policy") != std::string::npos);
+    const auto strategy = PopulationFrom(single + "[estimator]\nenabled=true\n" + only +
+                                         "[[estimator.models]]\nid='b'\nkind='rolling'\n");
+    CHECK(strategy.slots.front().estimator.models.size() == 2);
+    CHECK(PopulationFrom(PopulationText(strategy)).slots.front().estimator.models.size() == 2);
+    const auto selected_strategy = PopulationFrom(single + "[estimator]\nenabled=true\nmodel_id='a.1'\n" +
+                                                  only + "[[estimator.models]]\nid='b'\nkind='rolling'\n");
+    CHECK(selected_strategy.slots.front().estimator.models.size() == 1);
+    CHECK(selected_strategy.slots.front().estimator.models.front().id == "a.1");
+    ExpectThrow(research + "[estimator]\nmodel_id='missing'\n" + only, "model_id");
+    ExpectThrow(research + "[estimator]\nmodel_id=42\n", "model_id");
+    ExpectThrow(research + "[estimator]\nmodel_id=''\n", "model_id");
+    ExpectThrow(research + only + "gap_policy='hold'", "gap_policy");
+    ExpectThrow(research + only + "gap_policy='decay'", "gap_policy");
+    ExpectThrow(research + only + "gap_policy=false", "gap_policy");
+    const std::string fast = "[estimator]\ntarget='rv'\n[[estimator.models]]\nid='fs'\nkind='fast_slow'\n";
+    ExpectThrow(research + fast + "gap_policy='reset'", "gap_policy");
+    const auto held = PopulationFrom(research + fast);
+    CHECK(held.slots.front().estimator.models.front().GapPolicyName() == "hold");
+    CHECK(PopulationText(held).find("hold") != std::string::npos);
+
+    const auto multi = PopulationFrom(shared + R"toml(
+[run]
+task='estimator'
+mode='frozen'
+dump_dir='out'
+[estimator]
+model_id='slow'
+[[estimator.models]]
+id='slow'
+kind='ewma'
+half_life_seconds=240
+[[estimator.models]]
+id='fast'
+kind='ewma'
+half_life_seconds=60
+[strategies.iv.variants.first]
+slot_id=5
+[strategies.iv.variants.second]
+slot_id=7
+estimator.model_id='fast'
+)toml");
+    const auto replay = PopulationFrom(PopulationText(multi));
+    CHECK(replay.slots.size() == 2);
+    CHECK(replay.slots[0].estimator.models.size() == 1 && replay.slots[0].estimator.model_id == "slow");
+    CHECK(replay.slots[0].estimator.models.front().half_life_seconds == 240);
+    CHECK(replay.slots[1].estimator.models.size() == 1 && replay.slots[1].estimator.model_id == "fast");
+    CHECK(replay.slots[1].estimator.models.front().half_life_seconds == 60);
+
+    const auto options = std::filesystem::path(__FILE__).parent_path().parent_path() / "options";
+    for (const auto file : {"estimator.example.toml", "estimator-rv.example.toml"}) {
+        const auto path = (options / file).string();
+        const auto catalog = te::LoadConfig(path);
+        const auto slot = te::LoadPopulationConfig(path).slots.front();
+        CHECK(catalog.estimator.models.size() > 1 && slot.estimator.models.size() == 1);
+        CHECK(slot.estimator.models.front().id == catalog.estimator.model_id);
+    }
+    std::ifstream input(options / "estimator-rv.example.toml");
+    std::ostringstream enabled;
+    for (std::string line; std::getline(input, line);) {
+        if (line.starts_with("model_id = ")) continue;
+        if (line.starts_with("# [estimator.ensemble]") || line.starts_with("# id = ") ||
+            line.starts_with("# weights = ")) line.erase(0, 2);
+        enabled << line << '\n';
+    }
+    const auto mix = PopulationFrom(enabled.str()).slots.front().estimator;
+    CHECK(mix.ensemble && mix.ensemble->id == "ewma_har" && mix.models.size() == 2);
+    const auto example = te::LoadPopulationConfig((options / "estimator-multi.example.toml").string());
+    CHECK(example.multi && example.slots.size() == 2);
+    for (const auto& slot : example.slots) {
+        const auto loaded = PopulationFrom(EffectiveText(slot)).slots.front();
+        CHECK(loaded.slot_id == slot.slot_id && loaded.estimator.models.size() == 1);
+        CHECK(loaded.estimator.model_id == slot.estimator.model_id);
+        CHECK(loaded.estimator.models.front().GapPolicyName() == (slot.slot_id == 1 ? "reset" : "hold"));
+    }
+}
+
+void TestEnsembleSelection() {
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='p'\n";
+    const auto research = single + "[run]\ntask='estimator'\n";
+    const std::string defaults = "[estimator.ensemble]\nid='mix'\nweights={persistence=1,ewma_30m=2}\n";
+    const auto iv = PopulationFrom(research + defaults).slots.front().estimator;
+    CHECK(iv.enabled && !iv.model_id && iv.ensemble && iv.ensemble->id == "mix");
+    CHECK(iv.models.size() == 2 && iv.models.front().id == "persistence" && iv.models.back().id == "ewma_30m");
+    ExpectThrow(single + defaults, "run.task");
+    ExpectThrow(research + "[estimator]\nmodel_id='persistence'\n" + defaults, "model_id");
+    ExpectThrow(research + "[estimator]\nensemble=1", "estimator.ensemble");
+    ExpectThrow(research + defaults + "extra=2", "ensemble.extra");
+    const auto ensemble = research + "[estimator.ensemble]\n";
+    const std::string weights = "weights={persistence=1,ewma_30m=2}";
+    ExpectThrow(ensemble + weights, "ensemble.id");
+    for (const auto id : {"''", "'bad name'", "'rolling_60m'", "1"})
+        ExpectThrow(ensemble + "id=" + id + "\n" + weights, "ensemble.id");
+    const auto mix = ensemble + "id='mix'\n";
+    ExpectThrow(mix, "ensemble.weights");
+    for (const auto invalid : {"[]", "{}", "{persistence=1}", "{persistence=1,absent=2}"})
+        ExpectThrow(mix + "weights=" + invalid, "ensemble.weights");
+    for (const auto invalid : {"0", "-1", "inf", "nan", "true", "'2'", "[2]"})
+        ExpectThrow(mix + "weights={persistence=1,ewma_30m=" + invalid + "}", "ensemble.weights.ewma_30m");
+
+    const std::string catalog = R"toml(
+[estimator]
+target='rv'
+horizons_seconds=[300]
+[[estimator.models]]
+id='har'
+kind='har'
+har_windows_seconds=[60,120,180]
+har_coefficients={300=[0,0,0,1]}
+[[estimator.models]]
+id='unused'
+kind='rolling'
+[[estimator.models]]
+id='ewma.1'
+kind='ewma'
+half_life_seconds=240
+)toml";
+    const std::string choice = "id='forecast.rv'\nweights={'ewma.1'=2.5,har=4}\n";
+    const auto full = te::LoadConfig(WriteTemp(research + catalog + "[estimator.ensemble]\n" + choice));
+    const auto saved = EffectiveText(full);
+    CHECK(te::LoadConfig(WriteTemp(saved)).estimator.models.size() == 3);
+    const auto slot = PopulationFrom(saved);
+    const auto rv = PopulationFrom(PopulationText(slot)).slots.front().estimator;
+    CHECK(!rv.model_id && rv.ensemble && rv.ensemble->id == "forecast.rv");
+    CHECK(rv.ensemble->weights.at("ewma.1") == 2.5 && rv.ensemble->weights.at("har") == 4);
+    CHECK(rv.models.size() == 2 && rv.models[0].id == "har" && rv.models[1].id == "ewma.1");
+    CHECK(rv.models[0].har_coefficients.at(300).back() == 1 && rv.models[1].half_life_seconds == 240);
+
+    auto multi = PopulationFrom(shared + "[run]\ntask='estimator'\nmode='frozen'\ndump_dir='d'\n" + catalog +
+        "[strategies.compare.variants.single]\nslot_id=1\nestimator.model_id='har'\n"
+        "[strategies.blend.estimator.ensemble]\n" + choice +
+        "[strategies.blend.variants.base]\nslot_id=2\n"
+        "[strategies.blend.variants.adjusted]\nslot_id=3\nestimator.ensemble.weights.har=8\n");
+    const auto replay = PopulationFrom(PopulationText(multi));
+    CHECK(replay.slots.size() == 3 && replay.slots[0].estimator.model_id == "har");
+    CHECK(!replay.slots[0].estimator.ensemble && replay.slots[1].estimator.ensemble->weights == rv.ensemble->weights);
+    CHECK(replay.slots[2].estimator.ensemble->weights.at("har") == 8);
+    CHECK(replay.slots[2].estimator.ensemble->weights.at("ewma.1") == 2.5);
+    multi.slots[1].estimator.ensemble->weights.at("har") = 7;
+    const auto edited = PopulationFrom(PopulationText(multi));
+    CHECK(edited.slots[1].estimator.ensemble->weights.at("har") == 7);
+    CHECK(edited.slots[1].estimator.models.size() == 2 && edited.slots[2].estimator.ensemble->weights.at("har") == 8);
+}
+
 void TestMissingFile() {
     bool threw = false;
     try {
-        (void)te::LoadConfig("/tmp/te-config-missing.toml");
+        (void)te::LoadConfig((ConfigDirectory() / "missing.toml").string());
     } catch (const std::exception& ex) {
         threw = true;
         CHECK(std::string(ex.what()).find("not found") != std::string::npos);
@@ -702,6 +1411,10 @@ void TestMissingFile() {
 
 int main() {
     TestReadsBothKeys();
+    TestEstimatorConfig();
+    TestSurfaceConfig();
+    TestEstimatorSelection();
+    TestEnsembleSelection();
     TestConfigRoundTrip();
     TestKalmanObservationVarianceFloor();
     TestSmileReductionPolicy();
@@ -711,6 +1424,8 @@ int main() {
     TestMarketTime();
     TestSviConfig();
     TestSmileCombinations();
+    TestStrategyNumbers();
+    TestDynamicsModes();
     TestMissingFile();
     TestPopulationExample();
     TestPopulationOptionHours();
@@ -718,6 +1433,8 @@ int main() {
     TestPopulationInheritance();
     TestPopulationWorkers();
     TestPopulationValidation();
+    TestDynamicsDumpPaths();
+    TestFutureDumpAliases();
     TestGammaMultipliers();
     ExpectThrow("uds_path = \"/tmp/x.sock\"\n", "population_id");
     ExpectThrow("population_id = \"te-1\"\n", "uds_path");

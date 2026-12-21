@@ -54,13 +54,32 @@ void ApplySide(std::vector<Level>& levels, const std::vector<transport::BusBookL
     }
 }
 
+// Mirror backtest-engine population::DiffSide. A diff larger than one
+// book side forces a full replacement of both sides even without a restart.
+bool FitsDiff(const std::vector<Level>& before, const std::vector<transport::BusBookLevel>& after) {
+    constexpr std::size_t limit = 64;  // population::kMaxLevelsPerSide
+    std::size_t changes = before.size() + after.size();
+    if (changes <= limit) return true;
+    for (const auto& level : after) {
+        const auto old = std::ranges::find(before, level.price, &Level::price);
+        if (old != before.end()) changes -= old->qty == level.qty ? 2 : 1;
+    }
+    return changes <= limit;
+}
+
 void ApplyUpdate(Book& book, const transport::BusBookUpdate& update, std::uint64_t now) {
     const bool replace = update.kind != transport::BusBookPatchKind::Diff;
+    const bool reseed = std::exchange(book.reseed_pending, false) && replace &&
+        FitsDiff(book.bids, update.bids) && FitsDiff(book.asks, update.asks);
     const auto update_side = [&](auto& levels, const auto& patch, auto& time, bool bid) {
         const auto old = levels.empty() ? std::nullopt : std::optional(levels.front().price);
+        const auto old_qty = old ? levels.front().qty : 0;
         ApplySide(levels, patch, replace, bid);
         if (levels.empty()) {
             time.reset();
+        } else if (reseed && old == levels.front().price && old_qty == levels.front().qty) {
+            // A depth-only change would leave the side time intact on the continuous feed.
+            return;
         } else if (replace || !old || *old != levels.front().price ||
                    std::ranges::any_of(patch, [&](const auto& row) { return row.price == *old; })) {
             time = now;
@@ -107,11 +126,12 @@ Book* Books::EnsureBook(SlotBooks& slot, const std::string& id) {
     return &slot.books.back();
 }
 
-void Books::Apply(const transport::BusTick& tick) {
+void Books::Apply(const transport::BusTick& tick, std::span<const std::uint32_t> already_applied) {
     const std::uint32_t n_shared =
         std::min(tick.n_books, static_cast<std::uint32_t>(tick.books.size()));
 
     for (const transport::BusSlotTick& slot_tick : tick.slots) {
+        if (std::ranges::contains(already_applied, slot_tick.slot_id)) continue;
         SlotBooks& slot = EnsureSlot(slot_tick.slot_id);
         // Shared keyframe only. Later ticks leave n_books at 0.
         if (n_shared > 0) {

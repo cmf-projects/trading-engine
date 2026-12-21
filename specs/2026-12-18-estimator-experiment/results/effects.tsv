@@ -1,0 +1,4 @@
+hypothesis	scenario	period	horizon_s	metric	model	reference	n_sessions	n_common	delta	seeds_1_12	seeds_13_24	lower	upper	delta_vs_har	opposite_fraction	verdict
+H1	base	all	900	mae_iv_pp	iv_30m	persistence	24	5064	-0.318967543567	-0.325083789281	-0.312851297853	-0.339382900483	-0.298025817826			supported
+H2	rv_jump	transition	900	mae_variance	rv_10m	rv_30m	24	720	-7.47108322649e-07	-7.36529650149e-07	-7.5768699515e-07	-8.95363999756e-07	-5.91794702035e-07			supported
+H3	rv_jump	all	900	mse_variance	mix_40	rv_30m	24	3960	-1.28167645302e-12	-1.23023668371e-12	-1.33311622232e-12	-1.47899703926e-12	-1.06355888723e-12	1.08349430578e-13	0.277777777778	supported

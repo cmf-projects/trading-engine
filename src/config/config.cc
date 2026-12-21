@@ -3,7 +3,10 @@
 #include <toml++/toml.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <charconv>
+#include <type_traits>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -38,6 +41,21 @@ std::uint32_t ReadSlotId(const toml::table& table) {
 
 }  // namespace detail
 namespace {
+
+std::optional<double> StrategyNumber(const auto& node) {
+    if (const auto* integer = node.as_integer()) {
+        const auto value = integer->get();
+        const auto bits = static_cast<std::uint64_t>(value);
+        const auto magnitude = value < 0 ? -bits : bits;
+        // A large integer can still fit exactly when its low bits are zero.
+        if (std::bit_width(magnitude) > std::numeric_limits<double>::digits + std::countr_zero(magnitude))
+            return std::nullopt;
+        return static_cast<double>(value);
+    }
+    const auto* real = node.as_floating_point();
+    if (!real || !std::isfinite(real->get())) return std::nullopt;
+    return real->get();
+}
 
 [[nodiscard]] std::string RequiredString(const toml::table& table, const char* key) {
     const auto* value = table[key].as_string();
@@ -166,6 +184,281 @@ void ReadHedgeCost(const toml::table& root, HedgeCostSettings& cfg) {
     }
 }
 
+void EstimatorKeys(const toml::table& table, std::initializer_list<std::string_view> allowed,
+                   std::string_view path) {
+    for (const auto& [key, value] : table) {
+        if (std::find(allowed.begin(), allowed.end(), key.str()) == allowed.end())
+            throw std::runtime_error("unknown field " + std::string(path) + "." + std::string(key.str()));
+    }
+}
+
+template <typename T, typename Node>
+std::vector<T> EstimatorArray(const Node& node, std::string_view key) {
+    const auto failure = [&] { return std::runtime_error("estimator." + std::string(key) + " must be an array of valid numbers"); };
+    const auto* array = node.as_array();
+    if (!array) throw failure();
+    std::vector<T> result;
+    for (const auto& item : *array) {
+        const auto value = item.template value<T>();
+        if constexpr (std::is_integral_v<T>) {
+            if (!item.is_integer() || !value) throw failure();
+        } else {
+            if (!item.is_number() || !value || !std::isfinite(*value)) throw failure();
+        }
+        result.push_back(*value);
+    }
+    return result;
+}
+
+template <typename T>
+toml::array EstimatorArray(const std::vector<T>& values) {
+    toml::array array;
+    for (const auto value : values) array.push_back(value);
+    return array;
+}
+
+EnsembleSettings ReadEnsemble(const toml::table& estimator) {
+    const auto* table = estimator["ensemble"].as_table();
+    if (!table) throw std::runtime_error("estimator.ensemble must be a table");
+    EstimatorKeys(*table, {"id", "weights"}, "estimator.ensemble");
+    const auto* id = (*table)["id"].as_string();
+    if (!id) throw std::runtime_error("estimator.ensemble.id must be a string");
+    const auto* weights = (*table)["weights"].as_table();
+    if (!weights) throw std::runtime_error("estimator.ensemble.weights must be a table");
+    EnsembleSettings result{id->get(), {}};
+    for (const auto& [model, node] : *weights) {
+        const auto weight = node.value<double>();
+        if (!node.is_number() || !weight)
+            throw std::runtime_error("estimator.ensemble.weights." + std::string(model.str()) + " must be a number");
+        result.weights.emplace(model.str(), *weight);
+    }
+    return result;
+}
+
+void ReadEstimator(const toml::table& root, EstimatorSettings& settings) {
+    if (!root.contains("estimator")) return;
+    const auto* table = root["estimator"].as_table();
+    if (!table) throw std::runtime_error("estimator must be a table");
+    EstimatorKeys(*table, {"enabled", "sample_seconds", "forecast_seconds", "max_quote_age_seconds",
+                           "horizons_seconds", "models", "model_id", "target", "start", "learning",
+                           "checkpoint_in", "checkpoint_out", "ensemble", "surface_k"}, "estimator");
+    settings.start = OptionalString(*table, "start", settings.start);
+    settings.learning = OptionalString(*table, "learning", settings.learning);
+    settings.checkpoint_in = OptionalString(*table, "checkpoint_in", {});
+    settings.checkpoint_out = OptionalString(*table, "checkpoint_out", {});
+    settings.target = OptionalString(*table, "target", settings.target);
+    if (table->contains("model_id")) settings.model_id = RequiredString(*table, "model_id");
+    if (table->contains("ensemble")) settings.ensemble = ReadEnsemble(*table);
+    if (table->contains("surface_k")) {
+        if (settings.target != "surface") throw std::runtime_error("estimator.surface_k requires target = surface");
+        settings.surface_k = EstimatorArray<double>((*table)["surface_k"], "surface_k");
+    }
+    if (settings.target == "surface") {
+        settings.models = {{.id = "surface_persistence", .kind = "surface_persistence"}};
+    } else if (settings.target == "rv") {
+        settings.models = {
+            {.id = "rolling_60m", .kind = "rolling", .min_observations = 15},
+            {.id = "ewma_30m", .kind = "ewma", .min_observations = 15},
+        };
+    }
+    if (const auto enabled = (*table)["enabled"]; enabled) {
+        if (!enabled.is_boolean()) throw std::runtime_error("estimator.enabled must be boolean");
+        settings.enabled = enabled.as_boolean()->get();
+    }
+    // Parsing checks TOML shape and representability. Domain rules are shared
+    // with programmatic callers through ValidateEstimatorSettings in ReadRun.
+    const auto integer = [](const toml::table& input, const char* key, int fallback) {
+        if (!input.contains(key)) return fallback;
+        const auto value = input[key].value<int>();
+        if (!input[key].is_integer() || !value)
+            throw std::runtime_error(std::string("estimator.") + key + " must be an integer within range");
+        return *value;
+    };
+    settings.sample_seconds = integer(*table, "sample_seconds", settings.sample_seconds);
+    settings.forecast_seconds = integer(*table, "forecast_seconds", settings.forecast_seconds);
+    settings.max_quote_age_seconds = integer(*table, "max_quote_age_seconds", settings.max_quote_age_seconds);
+    if (table->contains("horizons_seconds"))
+        settings.horizons_seconds = EstimatorArray<int>((*table)["horizons_seconds"], "horizons_seconds");
+    if (table->contains("models")) {
+        const auto* models = (*table)["models"].as_array();
+        if (!models) throw std::runtime_error("estimator.models must be an array of tables");
+        settings.models.clear();
+        for (const auto& item : *models) {
+            const auto* model = item.as_table();
+            if (!model) throw std::runtime_error("estimator.models entries must be tables");
+            EstimatorKeys(*model, {"id", "kind", "gap_policy", "window_seconds", "half_life_seconds",
+                                   "min_observations", "reversion_half_life_seconds",
+                                   "garch_omega", "garch_alpha", "garch_beta", "garch_alpha_lags", "garch_beta_lags",
+                                   "egarch_omega", "egarch_alpha", "egarch_gamma", "egarch_beta",
+                                   "heston_theta", "heston_kappa", "heston_relative_variance",
+                                   "hull_white_initial_variance", "hull_white_xi",
+                                   "scott_theta", "scott_kappa", "scott_log_variance_var",
+                                   "har_windows_seconds", "har_coefficients", "training"}, "estimator.models");
+            const auto number = [&](const char* key, double fallback) {
+                if (!model->contains(key)) return fallback;
+                const auto node = (*model)[key];
+                const auto value = node.value<double>();
+                if (!node.is_number() || !value || !std::isfinite(*value))
+                    throw std::runtime_error(std::string("estimator.models.") + key + " must be a finite number");
+                return *value;
+            };
+            EstimatorModelSettings value{.id = RequiredString(*model, "id"), .kind = RequiredString(*model, "kind")};
+            if (model->contains("gap_policy") && RequiredString(*model, "gap_policy") != value.GapPolicyName())
+                throw std::runtime_error("estimator model " + value.id + " requires gap_policy = " +
+                                         std::string(value.GapPolicyName()));
+            value.window_seconds = integer(*model, "window_seconds", value.window_seconds);
+            value.half_life_seconds = integer(*model, "half_life_seconds", value.half_life_seconds);
+            value.min_observations = integer(*model, "min_observations", value.min_observations);
+            value.reversion_half_life_seconds = integer(
+                *model, "reversion_half_life_seconds", value.reversion_half_life_seconds);
+            value.garch_omega = number("garch_omega", value.garch_omega);
+            value.garch_alpha = number("garch_alpha", value.garch_alpha);
+            value.garch_beta = number("garch_beta", value.garch_beta);
+            if (model->contains("garch_alpha_lags"))
+                value.garch_alpha_lags = EstimatorArray<double>((*model)["garch_alpha_lags"], "models.garch_alpha_lags");
+            if (model->contains("garch_beta_lags"))
+                value.garch_beta_lags = EstimatorArray<double>((*model)["garch_beta_lags"], "models.garch_beta_lags");
+            value.egarch_omega = number("egarch_omega", value.egarch_omega);
+            value.egarch_alpha = number("egarch_alpha", value.egarch_alpha);
+            value.egarch_gamma = number("egarch_gamma", value.egarch_gamma);
+            value.egarch_beta = number("egarch_beta", value.egarch_beta);
+            value.heston_theta = number("heston_theta", value.heston_theta);
+            value.heston_kappa = number("heston_kappa", value.heston_kappa);
+            value.heston_relative_variance = number("heston_relative_variance", value.heston_relative_variance);
+            value.hull_white_initial_variance = number("hull_white_initial_variance", value.hull_white_initial_variance);
+            value.hull_white_xi = number("hull_white_xi", value.hull_white_xi);
+            value.scott_theta = number("scott_theta", value.scott_theta);
+            value.scott_kappa = number("scott_kappa", value.scott_kappa);
+            value.scott_log_variance_var = number("scott_log_variance_var", value.scott_log_variance_var);
+            if (model->contains("har_windows_seconds"))
+                value.har_windows_seconds = EstimatorArray<int>((*model)["har_windows_seconds"], "models.har_windows_seconds");
+            if (model->contains("har_coefficients")) {
+                const auto* coefficients = (*model)["har_coefficients"].as_table();
+                if (!coefficients) throw std::runtime_error("estimator.models.har_coefficients must be a table");
+                for (const auto& [key, weights] : *coefficients) {
+                    int horizon = 0;
+                    const auto name = key.str();
+                    const auto [end, code] = std::from_chars(name.data(), name.data() + name.size(), horizon);
+                    if (code != std::errc{} || end != name.data() + name.size() || std::to_string(horizon) != name)
+                        throw std::runtime_error("estimator.models.har_coefficients keys must be integer horizons in seconds");
+                    value.har_coefficients.emplace(horizon, EstimatorArray<double>(weights, "models.har_coefficients"));
+                }
+            }
+            if (model->contains("training")) {
+                const auto* period = (*model)["training"].as_table();
+                if (!period) throw std::runtime_error("estimator.models.training must be a table");
+                EstimatorKeys(*period, {"future_id", "sample_seconds", "from_ns", "until_ns"}, "estimator.models.training");
+                value.training = RvTrainingPeriod{RequiredString(*period, "future_id"), integer(*period, "sample_seconds", 0),
+                    OptionalU64(*period, "from_ns", 0), OptionalU64(*period, "until_ns", 0)};
+            }
+            settings.models.push_back(std::move(value));
+        }
+    }
+}
+
+toml::table EstimatorTable(const EstimatorSettings& settings) {
+    toml::array models;
+    for (const auto& model : settings.models) {
+        toml::table entry{{"id", model.id}, {"kind", model.kind}, {"gap_policy", model.GapPolicyName()},
+            {"window_seconds", model.window_seconds}, {"half_life_seconds", model.half_life_seconds},
+            {"min_observations", model.min_observations},
+            {"reversion_half_life_seconds", model.reversion_half_life_seconds}};
+        if (model.kind == "garch11") {
+            entry.insert("garch_omega", model.garch_omega);
+            entry.insert("garch_alpha", model.garch_alpha);
+            entry.insert("garch_beta", model.garch_beta);
+        } else if (model.kind == "garch") {
+            entry.insert("garch_omega", model.garch_omega);
+            entry.insert("garch_alpha_lags", EstimatorArray(model.garch_alpha_lags));
+            entry.insert("garch_beta_lags", EstimatorArray(model.garch_beta_lags));
+        } else if (model.kind == "egarch11") {
+            entry.insert("egarch_omega", model.egarch_omega);
+            entry.insert("egarch_alpha", model.egarch_alpha);
+            entry.insert("egarch_gamma", model.egarch_gamma);
+            entry.insert("egarch_beta", model.egarch_beta);
+        } else if (model.kind == "heston") {
+            entry.insert("heston_theta", model.heston_theta);
+            entry.insert("heston_kappa", model.heston_kappa);
+            entry.insert("heston_relative_variance", model.heston_relative_variance);
+        } else if (model.kind == "hull_white") {
+            entry.insert("hull_white_initial_variance", model.hull_white_initial_variance);
+            entry.insert("hull_white_xi", model.hull_white_xi);
+        } else if (model.kind == "scott") {
+            entry.insert("scott_theta", model.scott_theta);
+            entry.insert("scott_kappa", model.scott_kappa);
+            entry.insert("scott_log_variance_var", model.scott_log_variance_var);
+        } else if (model.kind == "har") {
+            entry.insert("har_windows_seconds", EstimatorArray(model.har_windows_seconds));
+            toml::table coefficients;
+            for (const auto& [horizon, weights] : model.har_coefficients)
+                coefficients.insert(std::to_string(horizon), EstimatorArray(weights));
+            entry.insert("har_coefficients", std::move(coefficients));
+        }
+        if (model.training) {
+            const auto& period = *model.training;
+            entry.insert("training", toml::table{{"future_id", period.future_id}, {"sample_seconds", period.sample_seconds},
+                {"from_ns", static_cast<std::int64_t>(period.from_ns)}, {"until_ns", static_cast<std::int64_t>(period.until_ns)}});
+        }
+        models.push_back(std::move(entry));
+    }
+    toml::table table{{"enabled", settings.enabled}, {"target", settings.target},
+        {"sample_seconds", settings.sample_seconds},
+        {"forecast_seconds", settings.forecast_seconds}, {"max_quote_age_seconds", settings.max_quote_age_seconds},
+        {"horizons_seconds", EstimatorArray(settings.horizons_seconds)}, {"models", std::move(models)}};
+    if (settings.target == "surface") table.insert("surface_k", EstimatorArray(settings.surface_k));
+    if (settings.model_id) table.insert("model_id", *settings.model_id);
+    if (settings.ensemble) {
+        toml::table weights;
+        for (const auto& [id, weight] : settings.ensemble->weights) weights.insert(id, weight);
+        table.insert("ensemble", toml::table{{"id", settings.ensemble->id}, {"weights", std::move(weights)}});
+    }
+    table.insert("start", settings.start);
+    table.insert("learning", settings.learning);
+    if (!settings.checkpoint_in.empty()) table.insert("checkpoint_in", settings.checkpoint_in);
+    if (!settings.checkpoint_out.empty()) table.insert("checkpoint_out", settings.checkpoint_out);
+    return table;
+}
+
+void ReadRun(const toml::table& root, Config& cfg) {
+    if (root.contains("run")) {
+        const auto* run = root["run"].as_table();
+        if (!run) throw std::runtime_error("run must be a table");
+        EstimatorKeys(*run, {"task", "mode", "dump_dir", "workers"}, "run");
+        cfg.run_task = OptionalString(*run, "task", cfg.run_task);
+        cfg.strategy_mode = OptionalString(*run, "mode", cfg.strategy_mode);
+        cfg.dump_dir = OptionalString(*run, "dump_dir", cfg.dump_dir);
+        if (run->contains("workers") && (!(*run)["workers"].is_integer() || !(*run)["workers"].value<std::uint32_t>()))
+            throw std::runtime_error("run.workers must be an integer between 0 and 4294967295");
+        if (cfg.strategy_mode != "train" && cfg.strategy_mode != "frozen" && cfg.strategy_mode != "adaptive")
+            throw std::runtime_error("run.mode must be train, frozen or adaptive");
+    }
+    if (cfg.run_task != "strategy" && cfg.run_task != "estimator")
+        throw std::runtime_error("run.task must be strategy or estimator");
+    const auto& dynamics = cfg.smile.dynamics.mode;
+    if (cfg.run_task == "strategy" && cfg.strategy_mode == "frozen" &&
+        (dynamics == "train" || dynamics == "adaptive")) {
+        const std::string source = root["run"]["mode"] ? "run.mode" : "strategy.mode";
+        throw std::runtime_error(source + "=frozen conflicts with smile.dynamics.mode=" + dynamics +
+                                 ". Use frozen or disabled for smile.dynamics.mode");
+    }
+    ReadEstimator(root, cfg.estimator);
+    if (cfg.run_task != "estimator" && cfg.estimator.target == "surface")
+        throw std::runtime_error("target = surface requires run.task = estimator");
+    if (cfg.run_task != "estimator" && cfg.estimator.ensemble)
+        throw std::runtime_error("estimator.ensemble requires run.task = estimator");
+    if (cfg.run_task != "estimator" && (!cfg.estimator.checkpoint_in.empty() || !cfg.estimator.checkpoint_out.empty()))
+        throw std::runtime_error("estimator checkpoints require run.task = estimator");
+    if (cfg.run_task == "estimator") {
+        cfg.estimator.enabled = true;
+        if (!cfg.estimator.model_id && !cfg.estimator.ensemble) {
+            if (!root["estimator"]["models"] || cfg.estimator.models.size() == 1)
+                cfg.estimator.model_id = cfg.estimator.models.front().id;
+        }
+    }
+    if (const auto status = ValidateEstimatorSettings(cfg.estimator); !status)
+        throw std::runtime_error(status.error());
+}
+
 }  // namespace
 
 toml::table detail::ReadToml(const std::string& path) {
@@ -180,7 +473,7 @@ toml::table detail::ReadToml(const std::string& path) {
     }
 }
 
-Config detail::ParseConfig(const toml::table& table, bool strict) {
+Config detail::ParseConfig(const toml::table& table) {
     Config cfg;
     if (table.contains("slot_id")) cfg.slot_id = ReadSlotId(table);
     cfg.strategy_name = OptionalString(table, "strategy_name", {});
@@ -211,30 +504,23 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
         if (const auto* mode = (*strategy)["mode"].as_string()) {
             cfg.strategy_mode = mode->get();
         }
-        auto number = [&](const char* key, double& slot) {
-            if (!strategy->contains(key)) {
-                return;
+        const auto number = [&](const char* key, double& slot) {
+            const auto node = (*strategy)[key];
+            if (!node) return;
+            const auto value = StrategyNumber(node);
+            if (!value) {
+                throw std::runtime_error(std::string("strategy.") + key + " must be a finite number representable as double");
             }
-            if (strict && (!(*strategy)[key].is_number() ||
-                           !std::isfinite((*strategy)[key].value_or(std::numeric_limits<double>::quiet_NaN())))) {
-                throw std::runtime_error(std::string("strategy.") + key + " must be a finite number");
-            }
-            if (const auto value = (*strategy)[key].value<double>()) {
-                slot = *value;
-                return;
-            }
-            if (const auto value = (*strategy)[key].value<std::int64_t>()) {
-                slot = static_cast<double>(*value);
-            }
+            slot = *value;
         };
-        auto integer = [&](const char* key, int& slot) {
-            if (strict && strategy->contains(key) &&
-                (!(*strategy)[key].is_integer() || !(*strategy)[key].value<int>())) {
-                throw std::runtime_error(std::string("strategy.") + key + " must be an integer within range");
+        const auto integer = [](const toml::table& section, const char* key, int& slot, const char* prefix = "strategy.") {
+            const auto node = section[key];
+            if (!node) return;
+            const auto value = node.is_integer() ? node.value<int>() : std::nullopt;
+            if (!value) {
+                throw std::runtime_error(std::string(prefix) + key + " must be an integer within range");
             }
-            if (const auto value = (*strategy)[key].value<std::int64_t>()) {
-                slot = static_cast<int>(*value);
-            }
+            slot = *value;
         };
         if (const auto setting = (*strategy)["allow_reduce_on_invalid_smile"]; setting) {
             const auto* enabled = setting.as_boolean();
@@ -323,19 +609,19 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             }
             cfg.portfolio_allow_replacement = enabled->get();
         }
-        if (strategy->contains("portfolio_liquidate_from_ns")) {
-            const auto time = OptionalU64(*strategy, "portfolio_liquidate_from_ns", 0);
-            if (time == 0 || cfg.entry_allocation != EntryAllocation::Portfolio) {
+        if (const auto setting = (*strategy)["portfolio_liquidate_from_ns"]; setting) {
+            const auto* time = setting.as_integer();
+            if (!time || time->get() <= 0 || cfg.entry_allocation != EntryAllocation::Portfolio) {
                 throw std::runtime_error("toml: portfolio_liquidate_from_ns must be positive and requires entry_allocation portfolio");
             }
-            cfg.portfolio_liquidate_from_ns = time;
+            cfg.portfolio_liquidate_from_ns = static_cast<std::uint64_t>(time->get());
         }
-        if (strategy->contains("liquidate_from_ns")) {
-            const auto time = OptionalU64(*strategy, "liquidate_from_ns", 0);
-            if (time == 0 || cfg.entry_allocation == EntryAllocation::Portfolio) {
+        if (const auto setting = (*strategy)["liquidate_from_ns"]; setting) {
+            const auto* time = setting.as_integer();
+            if (!time || time->get() <= 0 || cfg.entry_allocation == EntryAllocation::Portfolio) {
                 throw std::runtime_error("toml: liquidate_from_ns must be positive and requires single or staged entry_allocation");
             }
-            cfg.liquidate_from_ns = time;
+            cfg.liquidate_from_ns = static_cast<std::uint64_t>(time->get());
         }
         if (const auto setting = (*strategy)["iv_gap_short_only"]; setting) {
             if (!setting.is_boolean() || cfg.entry_mode != EntryMode::IvGap) {
@@ -367,24 +653,22 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             }
         }
         if (const auto gain = (*strategy)["adaptive_exit_min_gain"]; gain) {
-            cfg.adaptive_exit_min_gain = gain.value<double>();
-            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled || !gain.is_number() ||
-                !cfg.adaptive_exit_min_gain || !std::isfinite(*cfg.adaptive_exit_min_gain) ||
-                *cfg.adaptive_exit_min_gain <= 0) {
+            cfg.adaptive_exit_min_gain = StrategyNumber(gain);
+            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled ||
+                !cfg.adaptive_exit_min_gain || *cfg.adaptive_exit_min_gain <= 0) {
                 throw std::runtime_error("toml: adaptive_exit_min_gain must be finite and positive and requires portfolio_adaptive_exit and hedge_cost.enabled");
             }
         }
         if (const auto error = (*strategy)["adaptive_exit_error_multiplier"]; error) {
-            const auto multiplier = error.value<double>();
-            if (!cfg.adaptive_exit_min_gain || !error.is_number() || !multiplier ||
-                !std::isfinite(*multiplier) || *multiplier < 0) {
+            const auto multiplier = StrategyNumber(error);
+            if (!cfg.adaptive_exit_min_gain || !multiplier || *multiplier < 0) {
                 throw std::runtime_error("toml: adaptive_exit_error_multiplier must be finite and nonnegative and requires adaptive_exit_min_gain");
             }
             cfg.adaptive_exit_error_multiplier = *multiplier;
         }
         if (const auto step = (*strategy)["adaptive_exit_hedge_step_seconds"]; step) {
-            const auto seconds = step.value<int>();
-            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled || !step.is_integer() || !seconds ||
+            const auto seconds = step.is_integer() ? step.value<int>() : std::nullopt;
+            if (!cfg.portfolio_adaptive_exit || !cfg.hedge_cost.enabled || !seconds ||
                 *seconds <= 0) {
                 throw std::runtime_error("toml: adaptive_exit_hedge_step_seconds must be a positive integer and requires portfolio_adaptive_exit and hedge_cost.enabled");
             }
@@ -397,8 +681,25 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             }
             cfg.portfolio_adaptive_entry = enabled->get();
         }
+        if (const auto iv = (*strategy)["adaptive_iv_forecast"]; iv) {
+            const auto* enabled = iv.as_boolean();
+            if (!enabled || (enabled->get() && !cfg.adaptive_exit_min_gain)) {
+                throw std::runtime_error("toml: adaptive_iv_forecast must be a boolean and requires adaptive_exit_min_gain when enabled");
+            }
+            cfg.adaptive_iv_forecast = enabled->get();
+        }
+        if (const auto risk = (*strategy)["adaptive_delta_risk_sigma"]; risk) {
+            const auto multiplier = StrategyNumber(risk);
+            if (!multiplier || *multiplier < 0 ||
+                (*multiplier > 0 && !cfg.adaptive_exit_min_gain)) {
+                throw std::runtime_error("toml: adaptive_delta_risk_sigma must be finite and nonnegative and requires adaptive_exit_min_gain when positive");
+            }
+            cfg.adaptive_delta_risk_sigma = *multiplier;
+        }
         number("edge_in", cfg.edge_in);
         number("edge_out", cfg.edge_out);
+        if (!(cfg.edge_out >= 0 && cfg.edge_out < cfg.edge_in))
+            throw std::runtime_error("strategy.edge_out must be >= 0 and below strategy.edge_in");
         number("hedge_band", cfg.hedge_band);
         number("hedge_cost_ticks", cfg.hedge_cost_ticks);
         if (strategy->contains("hedge_spread_mode")) {
@@ -417,6 +718,8 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             cfg.hedge_spread_window_days = static_cast<std::uint32_t>(days->get());
         }
         number("hedge_multiple", cfg.hedge_multiple);
+        if (cfg.hedge_band < 0 || cfg.hedge_cost_ticks < 0 || cfg.hedge_multiple < 0)
+            throw std::runtime_error("strategy.hedge_band, strategy.hedge_cost_ticks and strategy.hedge_multiple must be nonnegative");
         if (strategy->contains("hedge_max_residual_pct")) {
             double pct = -1.0;
             number("hedge_max_residual_pct", pct);
@@ -437,15 +740,17 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
         if (!(cfg.strategy_q >= 0 && std::isfinite(cfg.strategy_q * cfg.strategy_q))) {
             throw std::runtime_error("toml: q must be non-negative with finite variance");
         }
-        if (strategy->contains("kalman_r_floor")) {
-            const auto floor = (*strategy)["kalman_r_floor"].value<double>();
-            if (!floor || !std::isfinite(*floor) || *floor <= 0) {
+        if (const auto setting = (*strategy)["kalman_r_floor"]; setting) {
+            const auto floor = StrategyNumber(setting);
+            if (!floor || *floor <= 0) {
                 throw std::runtime_error("toml: kalman_r_floor must be finite and positive");
             }
             cfg.kalman_r_floor = *floor;
         }
-        integer("qty", cfg.qty);
-        integer("position_limit", cfg.position_limit);
+        integer(*strategy, "qty", cfg.qty);
+        integer(*strategy, "position_limit", cfg.position_limit);
+        if (cfg.qty < 0 || cfg.position_limit < 0)
+            throw std::runtime_error("strategy.qty and strategy.position_limit must be nonnegative");
         if (const auto setting = (*strategy)["portfolio_min_entry_qty"]; setting) {
             const auto minimum = setting.is_integer() ? setting.value<int>() : std::nullopt;
             if (!minimum || cfg.entry_allocation != EntryAllocation::Portfolio ||
@@ -455,7 +760,7 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             cfg.portfolio_min_entry_qty = *minimum;
         }
         if (const auto setting = (*strategy)["entry_max_residual_delta_pct"]; setting) {
-            const auto pct = setting.is_number() ? setting.value<double>() : std::nullopt;
+            const auto pct = StrategyNumber(setting);
             if (!pct || !(*pct >= 0 && *pct <= 100)) {
                 throw std::runtime_error("toml: entry_max_residual_delta_pct must be a number in [0, 100]");
             }
@@ -468,10 +773,11 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             }
             cfg.entry_require_hedge_resolution = enabled->get();
         }
-        integer("rv_bars", cfg.rv_bars);
+        integer(*strategy, "rv_bars", cfg.rv_bars);
+        if (cfg.rv_bars <= 0) throw std::runtime_error("strategy.rv_bars must be positive");
         if (const auto window = (*strategy)["rv_window_bars"]; window) {
-            const auto bars = window.value<int>();
-            if (!window.is_integer() || !bars || *bars < 0 || (*bars != 0 && *bars < cfg.rv_bars)) {
+            const auto bars = window.is_integer() ? window.value<int>() : std::nullopt;
+            if (!bars || *bars < 0 || (*bars != 0 && *bars < cfg.rv_bars)) {
                 throw std::runtime_error("toml: rv_window_bars must be zero or at least rv_bars");
             }
             cfg.rv_window_bars = *bars;
@@ -487,8 +793,8 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
                 throw std::runtime_error("invalid pnl_currency identifier");
             }
             const auto amount = [](const toml::node& node, const char* key, bool allow_zero) {
-                const auto v = node.value<double>();
-                if (!node.is_number() || !v || !std::isfinite(*v) || *v < 0 || (!allow_zero && *v == 0)) {
+                const auto v = StrategyNumber(node);
+                if (!v || *v < 0 || (!allow_zero && *v == 0)) {
                     throw std::runtime_error(std::string("invalid strategy.dump.") + key);
                 }
                 return *v;
@@ -521,21 +827,17 @@ Config detail::ParseConfig(const toml::table& table, bool strict) {
             if (const auto* dir = (*dump)["dir"].as_string()) {
                 cfg.dump_dir = dir->get();
             }
-            if (strict && dump->contains("batch_trades") &&
-                (!(*dump)["batch_trades"].is_integer() || !(*dump)["batch_trades"].value<int>())) {
-                throw std::runtime_error("strategy.dump.batch_trades must be an integer within range");
-            }
-            if (const auto batch = (*dump)["batch_trades"].value<std::int64_t>()) {
-                cfg.dump_batch_trades = static_cast<int>(*batch);
-            }
-
+            integer(*dump, "batch_trades", cfg.dump_batch_trades, "strategy.dump.");
         }
     }
+    ReadRun(table, cfg);
     return cfg;
 }
 
 toml::table detail::ConfigTable(const Config& cfg, bool include_strategy) {
     toml::table root{
+        {"run", toml::table{{"task", cfg.run_task}, {"mode", cfg.strategy_mode}, {"dump_dir", cfg.dump_dir.empty() ? "dump" : cfg.dump_dir}}},
+        {"estimator", EstimatorTable(cfg.estimator)},
         {"uds_path", cfg.uds_path},
         {"population_id", cfg.population_id},
         {"class_code", cfg.class_code},
@@ -637,6 +939,10 @@ toml::table detail::ConfigTable(const Config& cfg, bool include_strategy) {
             if (cfg.adaptive_exit_hedge_step_seconds) {
                 strategy.insert("adaptive_exit_hedge_step_seconds", *cfg.adaptive_exit_hedge_step_seconds);
             }
+            if (cfg.adaptive_iv_forecast) strategy.insert("adaptive_iv_forecast", true);
+            if (cfg.adaptive_delta_risk_sigma > 0) {
+                strategy.insert("adaptive_delta_risk_sigma", cfg.adaptive_delta_risk_sigma);
+            }
             if (cfg.portfolio_min_entry_qty != 1) {
                 strategy.insert("portfolio_min_entry_qty", cfg.portfolio_min_entry_qty);
             }
@@ -664,7 +970,7 @@ toml::table detail::ConfigTable(const Config& cfg, bool include_strategy) {
             strategy.insert("hedge_max_residual_delta", *cfg.hedge_max_residual_delta);
         }
         toml::table dump{
-            {"dir", cfg.dump_dir},
+            {"dir", cfg.dump_dir.empty() ? "dump" : cfg.dump_dir},
             {"batch_trades", cfg.dump_batch_trades},
             {"diagnostics", cfg.full_diagnostics ? "full" : "brief"},
             {"pnl_currency", cfg.pnl_currency},

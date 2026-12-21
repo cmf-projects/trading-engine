@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace te {
 namespace {
@@ -163,67 +164,115 @@ std::size_t RollingVariance::Oldest() const noexcept {
     return (next_ + squares_.size() - size_) % squares_.size();
 }
 
-void RollingVariance::Recompute() const { sum_ = DirectSum(); }
+void RollingVariance::PopOldest() {
+    // Removing by subtraction can leave a residue or erase a smaller live square.
+    // Transfer the back to the front only when the front is empty. Each square
+    // enters this reverse pass at most once.
+    if (front_size_ == 0) {
+        std::size_t index = next_;
+        double sum = 0;
+        for (std::size_t i = 0; i < size_; ++i) {
+            index = index == 0 ? squares_.size() - 1 : index - 1;
+            sum += squares_[index];
+            suffix_sums_[i] = sum;
+        }
+        front_size_ = size_;
+        back_sum_ = 0;
+    }
+    --front_size_;
+    --size_;
+}
 
 void RollingVariance::ConfigureCount(int count) {
-    squares_.assign(count > 0 ? static_cast<std::size_t>(count) : 0, 0.0);
-    times_.assign(squares_.size(), 0.0);
+    ConfigureGrowingCount(count);
+    squares_.resize(static_cast<std::size_t>(expected_));
+    suffix_sums_.resize(squares_.size());
+}
+
+void RollingVariance::ConfigureGrowingCount(int count) {
+    squares_.clear();
+    times_.clear();
+    suffix_sums_.clear();
     next_ = 0;
     size_ = 0;
+    front_size_ = 0;
+    back_sum_ = 0;
     expected_ = count > 0 ? count : 0;
     window_seconds_ = 0;
-    since_recompute_ = 0;
-    sum_ = 0;
-    time_based_ = false;
+}
+
+RollingVariance::CountState RollingVariance::SnapshotCount() const {
+    if (window_seconds_ != 0) throw std::logic_error("expected a count window");
+    return {{squares_.begin(), squares_.begin() + size_}, next_};
+}
+
+bool RollingVariance::RestoreCount(const CountState& state) {
+    const auto capacity = static_cast<std::size_t>(expected_);
+    const auto size = state.squares.size();
+    if (window_seconds_ != 0 || size > capacity || state.next >= capacity ||
+        (size < capacity && state.next != size) ||
+        !std::ranges::all_of(state.squares, [](double value) { return NonNeg(value); })) return false;
+
+    if (squares_.size() < capacity) {
+        squares_.resize(size);
+        suffix_sums_.resize(size);
+    }
+    std::ranges::copy(state.squares, squares_.begin());
+    size_ = size;
+    next_ = state.next;
+    // In a count window PopOldest transfers a full ring at index zero.
+    // The remaining front is [next, capacity), accumulated in reverse order.
+    const auto split = next_ == 0 ? size_ : next_;
+    front_size_ = size_ - split;
+    double sum = 0;
+    for (std::size_t i = 0; i < front_size_; ++i) {
+        sum += squares_[size_ - 1 - i];
+        suffix_sums_[i] = sum;
+    }
+    back_sum_ = 0;
+    for (std::size_t i = 0; i < split; ++i) back_sum_ += squares_[i];
+    return true;
 }
 
 void RollingVariance::ConfigureTime(double window_seconds, double interval_seconds, int capacity) {
     ConfigureCount(capacity);
     window_seconds_ = window_seconds;
-    time_based_ = window_seconds > 0.0 && interval_seconds > 0.0;
-    if (time_based_) {
+    if (window_seconds > 0.0 && interval_seconds > 0.0) {
+        times_.resize(squares_.size());
         expected_ = std::max(1, static_cast<int>(std::llround(window_seconds / interval_seconds)));
     }
 }
 
 void RollingVariance::Push(double timestamp, double log_return) {
-    if (squares_.empty() || !Finite(timestamp, log_return)) {
+    if (!Finite(timestamp, log_return)) return;
+    if (window_seconds_ == 0 && count() < expected_ && size_ == squares_.size()) {
+        // Before the first wrap, the logical cursor follows the last observed square.
+        squares_.push_back(log_return * log_return);
+        suffix_sums_.push_back(0);
+        back_sum_ += squares_.back();
+        ++size_;
+        next_ = count() == expected_ ? 0 : size_;
         return;
     }
-    const double square = log_return * log_return;
-    if (!time_based_) {
-        if (size_ == squares_.size()) {
-            sum_ -= squares_[next_];
-        } else {
-            ++size_;
-        }
-    } else if (size_ == squares_.size()) {
-        sum_ -= squares_[Oldest()];
-        --size_;
+    if (squares_.empty()) return;
+    if (size_ == squares_.size()) {
+        PopOldest();
     }
-    squares_[next_] = square;
-    times_[next_] = timestamp;
-    next_ = (next_ + 1) % squares_.size();
-    sum_ += square;
-    if (time_based_) {
-        ++size_;
+    if (!times_.empty()) {
         while (size_ > 0 && timestamp - times_[Oldest()] > window_seconds_) {
-            sum_ -= squares_[Oldest()];
-            --size_;
+            PopOldest();
         }
+        times_[next_] = timestamp;
     }
-    ++since_recompute_;
-    if (since_recompute_ >= static_cast<int>(squares_.size())) {
-        Recompute();
-        since_recompute_ = 0;
-    }
+    const double square = log_return * log_return;
+    squares_[next_] = square;
+    back_sum_ += square;
+    next_ = (next_ + 1) % squares_.size();
+    ++size_;
 }
 
 double RollingVariance::sum_squares() const {
-    if (sum_ < 0.0) {
-        Recompute();
-    }
-    return sum_ < 0.0 ? 0.0 : sum_;
+    return front_size_ == 0 ? back_sum_ : suffix_sums_[front_size_ - 1] + back_sum_;
 }
 
 double RollingVariance::DirectSum() const {
@@ -260,6 +309,12 @@ double EwmaLambda(double interval_seconds, double half_life_seconds) {
 
 double EwmaStep(double previous_variance, double log_return, double lambda) {
     return lambda * previous_variance + (1.0 - lambda) * log_return * log_return;
+}
+
+double AverageMeanRevertingVariance(double fast, double slow, double horizon_seconds, double half_life_seconds) {
+    const double decay = std::log(2.0) * horizon_seconds / half_life_seconds;
+    const double fast_weight = decay == 0 ? 1 : -std::expm1(-decay) / decay;
+    return std::lerp(slow, fast, fast_weight);
 }
 
 void EwmaVolatility::Configure(double half_life_seconds, double interval_seconds, int min_observations, GapPolicy gaps) {

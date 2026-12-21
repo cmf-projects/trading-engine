@@ -24,7 +24,7 @@ inline void Require(bool condition, std::string_view message) {
 
 template <typename ConfigType, typename Serve>
 FeedResult RunFeedFixture(const ConfigType& cfg, const std::string& socket_path,
-                          const std::string& name, Serve serve) {
+                          const std::string& name, Serve serve, std::string capabilities = {}) {
     using namespace transport;
     using namespace std::chrono_literals;
     struct TestSocket {
@@ -72,7 +72,9 @@ FeedResult RunFeedFixture(const ConfigType& cfg, const std::string& socket_path,
             throw;
         }
     });
-    const auto result = te::RunFeed(conn, cfg, MakeCreateOk(name, names.out_name, names.in_name));
+    auto ack = MakeCreateOk(name, names.out_name, names.in_name);
+    ack.message = std::move(capabilities);
+    const auto result = te::RunFeed(conn, cfg, ack);
     venue.get();
     return result;
 }

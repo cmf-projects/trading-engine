@@ -26,10 +26,13 @@ struct MarketTimeSettings {
 };
 
 struct IocTiming {
+    enum class Arrival { NextTick, Exact };
+
     std::uint64_t match_delay_ns = 0;
     std::uint64_t decision_interval_ns = 0;
 
-    [[nodiscard]] static IocTiming ForFeed(std::int64_t step_ns, std::uint64_t delay_ns);
+    [[nodiscard]] static IocTiming ForFeed(std::int64_t step_ns, std::uint64_t delay_ns,
+                                           Arrival arrival = Arrival::NextTick);
     [[nodiscard]] std::uint64_t CloseDeadline(std::uint64_t cutoff, int match_count = 1) const;
 };
 
@@ -44,6 +47,8 @@ public:
     [[nodiscard]] std::uint64_t LastTrade(int date, bool option = true) const;
     // The contract cutoff is independent of recurring session hours.
     [[nodiscard]] bool BeforeLastTrade(int date, bool option, std::uint64_t now, std::uint64_t delay = 0) const;
+    // Exclusive end of the session containing now, capped by the contract cutoff.
+    [[nodiscard]] std::optional<std::uint64_t> SessionEnd(int date, bool option, std::uint64_t now) const;
     [[nodiscard]] bool CanTrade(int date, bool option, std::uint64_t now, std::uint64_t delay = 0) const;
     [[nodiscard]] bool CanLiquidate(int option_expiry, int future_expiry, std::uint64_t now,
                                     std::uint64_t match_delay) const;

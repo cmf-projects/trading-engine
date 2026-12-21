@@ -119,6 +119,15 @@ struct ScaledVariance {
 class RollingVariance {
 public:
     void ConfigureCount(int count);
+    // Same count window, with storage growing as observations arrive.
+    void ConfigureGrowingCount(int count);
+    // Count windows only. Preserve the ring position to keep the summation order.
+    struct CountState {
+        std::vector<double> squares;
+        std::size_t next;
+    };
+    [[nodiscard]] CountState SnapshotCount() const;
+    [[nodiscard]] bool RestoreCount(const CountState&);
     void ConfigureTime(double window_seconds, double interval_seconds, int capacity);
     void Push(double timestamp, double log_return);
     [[nodiscard]] double sum_squares() const;
@@ -130,22 +139,26 @@ public:
 
 private:
     [[nodiscard]] std::size_t Oldest() const noexcept;
-    void Recompute() const;
+    void PopOldest();
 
     std::vector<double> squares_;
     std::vector<double> times_;
+    std::vector<double> suffix_sums_;
     std::size_t next_ = 0;
     std::size_t size_ = 0;
+    std::size_t front_size_ = 0;
+    double back_sum_ = 0;
     int expected_ = 0;
     double window_seconds_ = 0;
-    int since_recompute_ = 0;
-    mutable double sum_ = 0;
-    bool time_based_ = false;
 };
 
 [[nodiscard]] double EwmaLambda(double interval_seconds, double half_life_seconds);
 
 [[nodiscard]] double EwmaStep(double previous_variance, double log_return, double lambda);
+
+// Average variance as the fast estimate decays toward the slow estimate.
+[[nodiscard]] double AverageMeanRevertingVariance(double fast, double slow, double horizon_seconds,
+                                                   double half_life_seconds);
 
 enum class GapPolicy { Hold, Reinitialize };
 

@@ -1,5 +1,6 @@
 #pragma once
 #include <unordered_map>
+#include "strategy/gamma_scalping/realized_vol.hpp"
 #include "strategy/gamma_scalping/smile_dynamics.hpp"
 #include "strategy/gamma_scalping/hedge_forecast.hpp"
 
@@ -94,8 +95,10 @@ public:
         std::optional<double> forecast_rv;
         std::optional<double> forecast_error_cost;
         std::optional<double> opening_gain_before_futures;
-        [[nodiscard]] double GainAfterError() const {
-            return pnl ? pnl->advantage() - forecast_error_cost.value_or(0) : NAN;
+        double delta_risk_cost = 0;
+        double post_hedge_delta = NAN;
+        [[nodiscard]] double ConservativeGain() const {
+            return pnl ? pnl->advantage() - forecast_error_cost.value_or(0) - delta_risk_cost : NAN;
         }
     };
     std::optional<ExitDecision> exit_decision;
@@ -196,13 +199,14 @@ private:
     void ManagePortfolio(Target&, const Market&, const Position&, const ExpiryNode*,
                          HedgeForecastMarket, const RawSviSmile*, bool restricted);
     struct PortfolioExitExposure {
-        double gamma = 0, annual_theta = 0, option_liquidation = 0;
+        double gamma = 0, annual_theta = 0, option_liquidation = 0, iv_reversion_pnl = 0;
     };
     ExitDecision SelectAdaptivePortfolioHorizon(const PortfolioExitExposure&, std::span<const HedgeContract>,
                                                  const std::vector<HedgeLegQuantity>&, int futures,
                                                  HedgeForecastMarket, std::uint64_t deadline,
                                                  std::optional<double> opening_cost = {}) const;
     void ResetPortfolio();
+    void ObservePortfolioIv(const std::string& component, double iv, std::uint64_t quote_ns);
     struct AdaptiveReview {
         std::uint64_t minute;
         int option;
@@ -216,8 +220,12 @@ private:
     struct PortfolioQuoteState {
         std::optional<std::uint64_t> bought_ask, sold_bid;
         double last_iv = NAN;
+        std::optional<std::uint64_t> iv_sample_minute;
+        double iv_reference = 0;
+        int iv_samples = 0;
     };
     std::unordered_map<std::string, PortfolioQuoteState> portfolio_quotes_;
+    std::optional<std::uint64_t> portfolio_iv_review_minute_;
     std::string_view portfolio_close_reason_;
     struct Replacement {
         std::string sold;
@@ -272,27 +280,29 @@ private:
     bool has_mid_ = false;
     double last_mid_ = 0;
     std::uint64_t last_bar_ns_ = 0;
-    struct RvObservation {
-        double squared_return;
-        double seconds;
+    struct RvWindow {
+        RollingVariance returns;
+        std::deque<double> durations;
+        double seconds = 0;
+
+        void Push(double log_return, double elapsed, int capacity);
+        [[nodiscard]] double Rate() const { return returns.sum_squares() / seconds; }
     };
     struct AdaptiveExitVariance {
-        std::deque<RvObservation> recent;
-        double squared_return_sum = 0;
-        double trading_seconds = 0;
+        RvWindow recent;
         double slow_variance_per_second = 0;
         std::uint64_t last_return_ns = 0;
 
         std::deque<double> pending_forecasts;
         std::optional<double> overprediction_per_second;
 
-        void Observe(RvObservation, std::uint64_t now, bool measure_error);
+        void Observe(double log_return, double elapsed, std::uint64_t now, bool measure_error);
         [[nodiscard]] double ForecastVarianceRate(double horizon_trading_seconds) const;
         [[nodiscard]] std::optional<double> ForecastRv(std::uint64_t now, std::uint64_t bar_ns,
                                                         double horizon_trading_seconds, double annual_seconds) const;
     };
     AdaptiveExitVariance adaptive_exit_variance_;
-    std::deque<RvObservation> rv_window_;
+    RvWindow rv_window_;
     double sumsq_ = 0;
     double observed_seconds_ = 0;
     int n_bars_ = 0;

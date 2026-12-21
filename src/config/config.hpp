@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config/smile_settings.hpp"
+#include "estimator/settings.hpp"
 #include "config/market_time.hpp"
 #include <cstdint>
 #include <iosfwd>
@@ -76,6 +77,13 @@ struct OptionEntrySettings {
     std::optional<double> adaptive_exit_min_gain;
     double adaptive_exit_error_multiplier = 1;
     std::optional<int> adaptive_exit_hedge_step_seconds;
+    bool adaptive_iv_forecast = false;
+    double adaptive_delta_risk_sigma = 0;
+
+    [[nodiscard]] bool UsesAdaptiveEntryForecast() const {
+        return portfolio_adaptive_entry || adaptive_iv_forecast || adaptive_delta_risk_sigma > 0;
+    }
+
     double option_multiplier = 1;
     std::map<std::string, double> option_multipliers; // component_id overrides
     std::map<std::string, double> option_fx_overrides;
@@ -104,6 +112,9 @@ struct OptionEntrySettings {
 };
 
 struct Config : OptionEntrySettings {
+    // The task selects computation; strategy_mode selects the learning policy.
+    std::string run_task = "strategy";
+    EstimatorSettings estimator;
     std::uint32_t slot_id = 1;
     std::string strategy_name;
     std::string variant_name;
@@ -151,6 +162,7 @@ struct Config : OptionEntrySettings {
 // Reads uds_path and population_id. The feed keys are optional and keep the
 // defaults in Config. Throws std::runtime_error when the file is missing, a
 // required key is absent, or population_id is not [A-Za-z0-9_-]+.
+// Retains the full estimator catalog for tools such as fit_rv.
 [[nodiscard]] Config LoadConfig(const std::string& path);
 
 void WriteConfig(std::ostream& out, const Config& cfg);
@@ -165,7 +177,10 @@ struct PopulationConfig {
     std::shared_ptr<const PopulationConfigSource> source{};
 };
 
+// Resolves the model or ensemble after inheritance, including for single-slot configs.
 [[nodiscard]] PopulationConfig LoadPopulationConfig(const std::string& path);
+// Also called by RunFeed for programmatically constructed populations.
+void ValidateCheckpointPaths(const std::vector<Config>& slots);
 void WritePopulationConfig(std::ostream& out, const PopulationConfig& population);
 
 }  // namespace te
