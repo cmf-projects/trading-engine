@@ -102,6 +102,7 @@ void SlotCheckpoint::Restore(EstimatorFeed& feed, Books& books) {
     MatchSettings(ar, cfg_);
     // Checkpoints from venues predating the opt-in mode use change-only patches.
     if (ar.Has("source_snapshot_keyframes")) ar.Field("source_snapshot_keyframes", source_snapshot_keyframes_);
+    if (ar.Has("source_timestamps")) ar.Field("source_timestamps", source_timestamps_);
     std::vector<SavedBook> saved;
     ar.Field("books", saved);
     std::vector<std::string> ids;
@@ -126,10 +127,13 @@ void SlotCheckpoint::Restore(EstimatorFeed& feed, Books& books) {
     last_tick_ = ar.Time();
 }
 
-void SlotCheckpoint::SetSourceSnapshotKeyframes(bool enabled) {
-    if (last_tick_ && enabled != source_snapshot_keyframes_)
+void SlotCheckpoint::SetFeedMode(bool source_keyframes, bool source_timestamps) {
+    if (last_tick_ && source_keyframes != source_snapshot_keyframes_)
         throw std::runtime_error("estimator checkpoint incompatible with venue source_snapshot_keyframes");
-    source_snapshot_keyframes_ = enabled;
+    if (last_tick_ && source_timestamps != source_timestamps_)
+        throw std::runtime_error("estimator checkpoint incompatible with venue source_timestamps");
+    source_snapshot_keyframes_ = source_keyframes;
+    source_timestamps_ = source_timestamps;
 }
 
 bool SlotCheckpoint::CheckFrame(const SlotBooks& books, const transport::BusTick& tick,
@@ -173,6 +177,7 @@ void SlotCheckpoint::Stage(EstimatorFeed& feed, const SlotBooks* books, std::uin
     auto ar = Archive::Create(now);
     MatchSettings(ar, cfg_);
     ar.Field("source_snapshot_keyframes", source_snapshot_keyframes_);
+    ar.Field("source_timestamps", source_timestamps_);
     std::vector<SavedBook> saved;
     for (const auto& book : books->books) saved.push_back({book});
     ar.Field("books", saved);

@@ -67,7 +67,7 @@ bool FitsDiff(const std::vector<Level>& before, const std::vector<transport::Bus
     return changes <= limit;
 }
 
-void ApplyUpdate(Book& book, const transport::BusBookUpdate& update, std::uint64_t now) {
+void ApplyUpdate(Book& book, const transport::BusBookUpdate& update, std::uint64_t pop_ts_ns) {
     const bool replace = update.kind != transport::BusBookPatchKind::Diff;
     const bool reseed = std::exchange(book.reseed_pending, false) && replace &&
         FitsDiff(book.bids, update.bids) && FitsDiff(book.asks, update.asks);
@@ -82,7 +82,7 @@ void ApplyUpdate(Book& book, const transport::BusBookUpdate& update, std::uint64
             return;
         } else if (replace || !old || *old != levels.front().price ||
                    std::ranges::any_of(patch, [&](const auto& row) { return row.price == *old; })) {
-            time = now;
+            time = update.source_ts_ns.value_or(pop_ts_ns);
         }
     };
     update_side(book.bids, update.bids, book.bid_time_ns, true);

@@ -1,4 +1,5 @@
 #include "book/book.hpp"
+#include "common/time.hpp"
 
 #include <iostream>
 
@@ -127,7 +128,7 @@ void TestPrepareKeepsBookAddress() {
     CHECK(books.Find(1, "FUT") != nullptr);
 }
 
-void TestTouchAge() {
+void TestLegacyTouchAgeUsesTickTime() {
     te::Books books;
     transport::BusTick tick;
     tick.pop_ts_ns = 100;
@@ -135,6 +136,7 @@ void TestTouchAge() {
         {.slot_id = 1, .n_books = 1, .books = {Keyframe("F", {Lvl(9, 1)}, {Lvl(11, 1)})}, .trades = {}});
     books.Apply(tick);
     const auto* book = books.Find(1, "F");
+    CHECK(book && book->bid_time_ns == tick.pop_ts_ns && book->ask_time_ns == tick.pop_ts_ns);
     CHECK(book && book->fresh(105, 5) && !book->fresh(99, 5));
     tick.pop_ts_ns = 110;
     tick.slots[0].books[0] = Diff("F", {Lvl(8, 5)}, {Lvl(11, 2)});
@@ -151,6 +153,70 @@ void TestTouchAge() {
     tick.slots[0].books[0] = Keyframe("F", {}, {Lvl(12, 1)});
     books.Apply(tick);
     CHECK(book->bids.empty() && !book->bid_time_ns && book->ask_time_ns == 115);
+}
+
+void TestOvernightDeliveryDoesNotRefreshQuotes() {
+    constexpr auto start = te::kNanosecondsPerSecond;
+    constexpr auto last_quote = start + 80'000'000;
+    constexpr auto next_open = start + 8 * 3600 * te::kNanosecondsPerSecond;
+    constexpr auto max_age = 60 * te::kNanosecondsPerSecond;
+    te::Books books;
+    transport::BusTick tick;
+    tick.pop_ts_ns = next_open;
+    tick.n_books = 1;
+    tick.books = {Keyframe("F", {Lvl(9, 1)}, {Lvl(11, 1)})};
+    tick.books.front().source_ts_ns = last_quote;
+    auto& slot = tick.slots.emplace_back();
+    slot.slot_id = 1;
+    books.Apply(tick);
+    const auto* book = books.Find(1, "F");
+    CHECK(book != nullptr);
+    if (!book) return;
+    CHECK(book->bid_time_ns == last_quote && book->ask_time_ns == last_quote);
+    CHECK(!book->fresh(next_open, max_age));
+
+    tick.n_books = 0;
+    tick.pop_ts_ns += 100'000'000;
+    slot.n_books = 1;
+    slot.books = {Diff("F", {Lvl(8, 2)}, {Lvl(11, 2)})};
+    slot.books.front().source_ts_ns = next_open;
+    books.Apply(tick);
+    CHECK(book->bid_time_ns == last_quote && book->ask_time_ns == next_open);
+    CHECK(!book->fresh(tick.pop_ts_ns, max_age));
+
+    tick.pop_ts_ns += 100'000'000;
+    slot.books = {Diff("F", {Lvl(9, 2)}, {})};
+    slot.books.front().source_ts_ns = next_open + 100'000'000;
+    books.Apply(tick);
+    CHECK(book->bid_time_ns == next_open + 100'000'000 && book->ask_time_ns == next_open);
+    CHECK(book->fresh(tick.pop_ts_ns, max_age));
+}
+
+void TestSourceKeyframeAndReseed() {
+    te::Books books;
+    transport::BusTick tick;
+    tick.pop_ts_ns = 100;
+    auto& slot = tick.slots.emplace_back();
+    slot.slot_id = 1;
+    slot.n_books = 1;
+    slot.books = {Keyframe("F", {Lvl(9, 1)}, {Lvl(11, 1)})};
+    auto& update = slot.books.front();
+    update.source_ts_ns = 0;
+    books.Apply(tick);
+    auto& book = books.At(1).books.front();
+    CHECK(book.bid_time_ns == 0 && book.ask_time_ns == 0);
+
+    book.reseed_pending = true;
+    tick.pop_ts_ns = 200;
+    update.source_ts_ns = 150;
+    update.bids.front().qty = 2;
+    books.Apply(tick);
+    CHECK(book.bid_time_ns == 150 && book.ask_time_ns == 0);
+
+    tick.pop_ts_ns = 300;
+    update.source_ts_ns = 250;
+    books.Apply(tick);
+    CHECK(book.bid_time_ns == 250 && book.ask_time_ns == 250);
 }
 
 void TestIgnoresStoragePastLivePrefix() {
@@ -250,7 +316,9 @@ int main() {
     TestSlotDiffDoesNotLeak();
     TestPrepareKeepsBookAddress();
     TestIgnoresStoragePastLivePrefix();
-    TestTouchAge();
+    TestLegacyTouchAgeUsesTickTime();
+    TestOvernightDeliveryDoesNotRefreshQuotes();
+    TestSourceKeyframeAndReseed();
     TestBookLookupSurvivesGrowthDropAndRebind();
     TestBatchDropPreservesSlotsAndQuotes();
     if (g_failures != 0) {

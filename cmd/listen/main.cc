@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
         }
 
         const transport::CreateAck ack =
-            conn.RequestCreateQueues(transport::CreateQueues{cfg.population_id});
+            conn.RequestCreateQueues({.population_id = cfg.population_id, .source_timestamps = true});
         if (ack.status != transport::AckStatus::Ok) {
             LOG_ERROR("create failed: population_id={} code={} {}", ack.population_id,
                       static_cast<unsigned>(ack.reason_code), ack.message);

@@ -46,6 +46,7 @@ struct Book {
     std::string component_id;
     std::vector<Level> bids;
     std::vector<Level> asks;
+    // Source time of each best quote, or the delivery tick time for legacy patches.
     std::optional<std::uint64_t> bid_time_ns{};
     std::optional<std::uint64_t> ask_time_ns{};
     bool reseed_pending = false;  // Preserve unchanged top times on a change-only feed after resume.

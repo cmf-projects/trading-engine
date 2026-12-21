@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -535,11 +536,15 @@ enum class QuoteFrame { Empty, Seed, Update };
 
 te::FeedResult ReplayQuotes(const te::Config& cfg, bool source_keyframes,
                             std::initializer_list<std::pair<std::uint64_t, QuoteFrame>> frames,
-                            bool expect_rejection = false) {
-    const BusBookUpdate quote{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 1}}, {{{101, 0}, 1}}};
+                            bool expect_rejection = false,
+                            std::optional<std::uint64_t> source_time = {}) {
+    const BusBookUpdate quote{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 1}}, {{{101, 0}, 1}}, source_time};
     return te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
-        [&](SpscBus& bus, const auto& receive, const auto&) {
+        [&](SpscBus& bus, const auto& receive, const auto& payload) {
             Require(receive() == BusMsgType::Open, "missing Open");
+            BusOpen open;
+            Require(DecodeBusOpen(payload.data(), payload.size(), open) &&
+                    open.slot_observations == source_time.has_value(), "wrong slot observation negotiation");
             auto ack = MakeBusOpenOk(cfg.population_id, 1);
             if (source_keyframes) ack.message = "source_snapshot_keyframes=true";
             Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(ack)), "OpenAck failed");
@@ -562,7 +567,52 @@ te::FeedResult ReplayQuotes(const te::Config& cfg, bool source_keyframes,
                 Require(receive() == BusMsgType::Advance, "missing Advance");
             }
             Require(bus.TrySend(BusMsgType::End, {}), "End failed");
-        });
+        }, source_time ? kSourceTimestamps : "");
+}
+
+void RejectMissingSourceTime(const std::filesystem::path& root) {
+    const auto cfg = Config(root, "missing-source");
+    const auto result = te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
+        [&](SpscBus& bus, const auto& receive, const auto&) {
+            Require(receive() == BusMsgType::Open, "missing Open");
+            Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(MakeBusOpenOk(cfg.population_id, 1))),
+                    "OpenAck failed");
+            BusTick tick;
+            tick.pop_ts_ns = 100 * kSecond;
+            tick.n_books = 1;
+            tick.books.push_back({kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 1}}, {{{101, 0}, 1}}});
+            tick.slots.push_back({.slot_id = cfg.slot_id, .books = {}, .trades = {}});
+            Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "Tick failed");
+            Require(receive() == BusMsgType::Close, "accepted a book missing its source timestamp");
+        }, kSourceTimestamps);
+    Require(!result.ok && result.ticks == 0 && result.error.contains("source_ts_ns"),
+            "missing timestamp did not fail before applying the tick");
+}
+
+void OvernightQuoteAge(const std::filesystem::path& root) {
+    auto cfg = Config(root, "overnight");
+    cfg.delta_ns = 30'000'000;
+    cfg.md_lag_ns = 60'000'000;
+    cfg.step_ns = 100'000'000;
+    constexpr auto before = 100 * kSecond + 80'000'000;
+    constexpr auto morning = (100 + 8 * 3600) * kSecond;
+    cfg.estimator.checkpoint_out = (root / "overnight.json").string();
+    const auto saved = ReplayQuotes(cfg, true, {{morning, QuoteFrame::Update}}, false, before);
+    Require(saved.ok, saved.error);
+    const auto* book = saved.books.Find(cfg.slot_id, kFuture);
+    Require(book && book->ask_time_ns == before && !book->fresh(morning, 60 * kSecond),
+            "delayed snapshot became fresh overnight");
+
+    cfg.estimator.start = "resume";
+    cfg.estimator.checkpoint_in = std::exchange(cfg.estimator.checkpoint_out, {});
+    const auto resumed = ReplayQuotes(cfg, true, {{morning + kSecond, QuoteFrame::Empty}}, false, before);
+    Require(resumed.ok, resumed.error);
+    book = resumed.books.Find(cfg.slot_id, kFuture);
+    Require(book && book->bid_time_ns == before && book->ask_time_ns == before,
+            "checkpoint lost the source time");
+    const auto legacy = ReplayQuotes(cfg, true, {}, true);
+    Require(!legacy.ok && legacy.ticks == 0 && legacy.error.contains("source_timestamps"),
+            "resumed a source-time checkpoint with delivery times");
 }
 
 void CheckpointQuoteAge(const std::filesystem::path& root) {
@@ -991,6 +1041,8 @@ int main() {
         CannotMixJournalModels(root);
         CompanionJournalPreservesOrders(root);
         CheckpointQuoteAge(root);
+        OvernightQuoteAge(root);
+        RejectMissingSourceTime(root);
         LaggedResumeDoesNotRefreshOnEmptyTick(root);
         CheckpointReplay(root, "iv");
         CheckpointReplay(root, "rv");

@@ -111,6 +111,7 @@ struct FeedLink {
     std::vector<std::uint8_t> payload;
 
     bool slot_observations = false;
+    bool source_timestamps = false;
     bool market_eof = false;
 
     FeedLink(transport::ShmQueueMapping out, transport::ShmQueueMapping in)
@@ -130,7 +131,11 @@ struct FeedLink {
         return Err("attach shm failed");
     }
     FeedLink link(std::move(*out_map), std::move(*in_map));
-    link.slot_observations = ack.message == transport::kSlotObservations;
+    link.source_timestamps = ack.message == transport::kSourceTimestamps;
+    link.slot_observations = link.source_timestamps || ack.message == transport::kSlotObservations;
+    if (!link.source_timestamps) {
+        LOG_WARN("venue lacks source_timestamps, quote age uses delivery time");
+    }
     return link;
 }
 
@@ -748,6 +753,17 @@ Status DriveTicks(FeedLink& link, FeedResult& result, Slots& slots, std::uint64_
             }
             return Err("bad Tick");
         }
+        if (link.source_timestamps) {
+            const auto missing_time = [](const auto& batch) {
+                for (std::uint32_t i = 0; i < batch.n_books; ++i) {
+                    if (!batch.books[i].source_ts_ns) return true;
+                }
+                return false;
+            };
+            if (missing_time(tick) || std::ranges::any_of(tick.slots, missing_time)) {
+                return Err("missing source_ts_ns in negotiated Tick");
+            }
+        }
         if (auto status = HandleTick(link, tick, result, slots, decisions); !status) return status;
     }
 }
@@ -883,7 +899,9 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         const auto opened = OpenPopulation(*link, population);
         if (!opened) return std::unexpected(opened.error());
         const bool source_keyframes = opened->message == "source_snapshot_keyframes=true";
-        for (auto& [id, state] : slots) state.checkpoint.SetSourceSnapshotKeyframes(source_keyframes);
+        for (auto& [id, state] : slots) {
+            state.checkpoint.SetFeedMode(source_keyframes, link->source_timestamps);
+        }
         Status ticks;
         WorkerTeam::Run(WorkerLimit(slots, population.workers), [&](const WorkerTeam& team) {
             ticks = DriveTicks(*link, result, slots, now, team);
