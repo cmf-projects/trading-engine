@@ -12,6 +12,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 
@@ -33,7 +34,7 @@ enum class PortfolioRegression { None, ReservedSale, PartialSale, PinnedFuture }
 
 enum class ReplacementOutcome { None, Buy, Hold };
 
-enum class Finish { BetweenLegs, Flat, EarlyEnd, EofDrain, Unhedged, UnhedgedBeforeFill };
+enum class Finish { BetweenLegs, Flat, EarlyEnd, EofDrain, TickDrain, Unhedged, UnhedgedBeforeFill };
 
 struct Episode {
     const char* name;
@@ -65,7 +66,8 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     cfg.entry_mode = te::EntryMode::ExpectedPnl;
     cfg.exit_mode = te::ExitMode::HoldVsClose;
     cfg.holding_seconds = holding_seconds;
-    cfg.step_ns = delayed_event_fill ? -1 : static_cast<std::int64_t>(kStep);
+    const bool tick_drain = finish == Finish::TickDrain;
+    cfg.step_ns = (delayed_event_fill || tick_drain) ? -1 : static_cast<std::int64_t>(kStep);
     cfg.rv_bars = 1;
     const bool unhedged = finish == Finish::Unhedged || finish == Finish::UnhedgedBeforeFill;
     cfg.hedge_band = unhedged ? 10 : .5;
@@ -113,6 +115,11 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
         [&](SpscBus& to_engine, const auto& receive, const auto& payload) {
             const auto end = [&] { return to_engine.TrySend(BusMsgType::End, {}); };
             Require(receive() == BusMsgType::Open, "expected Open");
+            if (tick_drain) {
+                BusOpen open;
+                Require(DecodeBusOpen(payload.data(), payload.size(), open) && open.slot_observations,
+                        "missing drain negotiation");
+            }
             Require(to_engine.TrySend(BusMsgType::OpenAck,
                 EncodeBusOpenAck({.population_id = name, .status = AckStatus::Ok, .message = {}, .n_slots = 1})),
                 "could not send OpenAck");
@@ -126,6 +133,7 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
                 BusTick next{.pop_ts_ns = time, .books = {},
                     .slots = {{.slot_id = 1, .n_books = static_cast<std::uint32_t>(updates.size()),
                         .books = std::move(updates), .trades = {}}}};
+                next.market_drain = tick_drain && time == first_fill_at;
                 next.slots.front().trades.swap(pending);
                 Require(to_engine.TrySend(BusMsgType::Tick, EncodeBusTick(next)), "could not send tick");
                 orders.clear();
@@ -358,8 +366,18 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
             Require(orders.empty(), "orders before RV was ready");
             tick(entry_at, {100, 40});
             queue_fill(kOption, BusSide::Buy);
-            tick(first_fill_at, {100, 40});
-            if (finish == Finish::EofDrain) {
+            if (tick_drain) {
+                // The IOC is still in flight on the last market tick. No batch
+                // is sent there, so only the fill tick can announce the drain.
+                auto inflight = std::exchange(pending, {});
+                tick_books(entry_at + kMs, {});
+                Require(orders.empty(), "unexpected batch on final market tick");
+                pending = std::move(inflight);
+                tick_books(first_fill_at, {});
+            } else {
+                tick(first_fill_at, {100, 40});
+            }
+            if (finish == Finish::EofDrain || tick_drain) {
                 // With a normal ACK the very same fill generates the hedge below.
                 Require(orders.empty(), "new hedge order after market EOF");
                 Require(end(), "could not send End after drain");
@@ -394,7 +412,7 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
                 }
             }
             Require(end(), "could not send End");
-        });
+        }, tick_drain ? kSlotObservations : "");
     Require(result.ok != interrupted, "unexpected feed result: " + result.error);
     if (interrupted) {
         const auto reason = scheduled_liquidation ? "scheduled portfolio liquidation" : "final trading window";
@@ -402,7 +420,7 @@ void RunEpisode(const std::filesystem::path& root, const Episode& episode) {
     }
     std::ifstream report(root / name / "1" / "summary.txt");
     const std::string summary((std::istreambuf_iterator<char>(report)), {});
-    if (finish == Finish::EofDrain) {
+    if (finish == Finish::EofDrain || tick_drain) {
         Require(result.orders == 1 && result.trades == 1 && summary.contains("fills 1\n") &&
                 summary.contains(std::string("open ") + kOption + " 1 "), "lost the fill after EOF");
         return;
@@ -503,6 +521,7 @@ int main(int argc, char** argv) {
         Episode{"flat", Finish::Flat},
         Episode{"early-end", Finish::EarlyEnd},
         Episode{"eof-drain", Finish::EofDrain},
+        Episode{"tick-drain", Finish::TickDrain},
         Episode{.name = "daily-session-gap", .finish = Finish::EarlyEnd, .daily_session_gap = true},
         Episode{"unhedged", Finish::Unhedged},
         Episode{.name = "unhedged-before-fill", .finish = Finish::UnhedgedBeforeFill, .interrupted = true},

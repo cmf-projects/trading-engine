@@ -62,7 +62,8 @@ struct ReplayOutputs {
     std::map<std::filesystem::path, std::string> files;
 };
 
-ReplayOutputs CheckMixedEnd(const std::filesystem::path& root, std::uint32_t workers) {
+ReplayOutputs CheckMixedEnd(const std::filesystem::path& root, std::uint32_t workers,
+                            const std::string& capabilities = {}) {
     ReplayOutputs outputs;
     const std::string id = "multi-feed";
     auto cfg = MakeConfig(root, id);
@@ -150,7 +151,7 @@ ReplayOutputs CheckMixedEnd(const std::filesystem::path& root, std::uint32_t wor
             }
             Require(tick(close_at + 300 * kMs, {100, 40}).empty(), "order after final close");
             Require(bus.TrySend(BusMsgType::End, {}), "End failed");
-        });
+        }, capabilities);
     Require(!result.ok && result.error.contains("final trading window"), "expected unfinished exit in slot 1");
     Require(result.ticks == static_cast<int>(outputs.order_batches.size()) && result.orders == 4 && result.trades == 4,
             "incorrect tick, order or execution report counts");
@@ -180,6 +181,83 @@ ReplayOutputs CheckMixedEnd(const std::filesystem::path& root, std::uint32_t wor
         }
     }
     return outputs;
+}
+
+void CheckForeignDrainDeadline(const std::filesystem::path& root) {
+    const std::string id = "foreign-drain";
+    auto cfg = MakeConfig(root, id);
+    cfg.slots.resize(2);
+    auto& held = cfg.slots[0];   // 7
+    auto& other = cfg.slots[1];  // 1
+    held.delta_ns = 200 * kMs;
+    other.delta_ns = 300 * kMs;
+    te::MarketTime clock;
+    clock.Configure(held.market_time);
+    const auto cutoff = clock.LastTrade(20260615);
+    const auto entry = cutoff - 9'000 * kMs;
+    // With a 100 ms grid and two reserved IOC delays, slot 1 must close
+    // 700 ms before cutoff. Its sale arrives after slot 7's 500 ms deadline.
+    const auto last = cutoff - 700 * kMs;
+    auto play = [&](bool trade_other) {
+        other.qty = other.position_limit = trade_other ? 1 : 0;
+        const auto result = te::test::RunFeedFixture(cfg, held.uds_path, id,
+            [&](SpscBus& bus, const auto& receive, const auto& payload) {
+                Require(receive() == BusMsgType::Open, "missing Open");
+                Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(MakeBusOpenOk(id, 2))), "OpenAck failed");
+                BusTick tick{};
+                tick.slots = {{.slot_id = 7, .books = {}, .trades = {}},
+                              {.slot_id = 1, .books = {}, .trades = {}}};
+                const auto send = [&](std::uint64_t now) {
+                    tick.pop_ts_ns = now;
+                    Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "Tick failed");
+                    for (auto& row : tick.slots) row.trades.clear();
+                    BusOrderBatch batch;
+                    auto reply = receive();
+                    if (reply == BusMsgType::OrderBatch) {
+                        Require(DecodeBusOrderBatch(payload.data(), payload.size(), batch), "bad OrderBatch");
+                        auto ack = MakeOrdersAckOk();
+                        if (now == last) ack.message = kMarketEofMessage;
+                        Require(bus.TrySend(BusMsgType::OrdersAck, EncodeBusOrdersAck(ack)), "OrdersAck failed");
+                        reply = receive();
+                    }
+                    Require(reply == BusMsgType::Advance, "expected Advance");
+                    return batch.orders;
+                };
+                const auto fill = [&](std::size_t slot, const BusOrder& order) {
+                    auto& row = tick.slots[slot];
+                    Require(row.slot_id == order.slot_id && order.component_id == kOption, "wrong slot or leg");
+                    row.trades = {{order.client_order_id, BusExecType::Fill, kOption, order.price, 1, 0}};
+                };
+                tick.books = {{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 5}}, {{{100, 0}, 5}}},
+                              {kOption, BusBookPatchKind::Keyframe, {{{0, 45}, 5}}, {{{0, 45}, 5}}}};
+                tick.n_books = 2;
+                Require(send(entry - 60'000 * kMs).empty(), "order during warmup");
+                tick.books.front().bids.front().price = tick.books.front().asks.front().price = {100, 40};
+                const auto buys = send(entry);
+                Require(buys.size() == (trade_other ? 2u : 1u), "missing option buy");
+                fill(0, buys.back());
+                Require(send(entry + held.delta_ns).empty(), "unexpected order on slot 7 fill");
+                if (trade_other) fill(1, buys.front());
+                Require(send(entry + other.delta_ns).empty(), "unexpected order on slot 1 fill");
+                const auto sells = send(last);
+                Require(sells.size() == (trade_other ? 1u : 0u), "unexpected final market orders");
+                if (trade_other) {
+                    Require(sells.front().side == BusSide::Sell, "expected closing sale");
+                    fill(1, sells.front());
+                    tick.n_books = 0;
+                    tick.market_drain = true;
+                    tick.slots[0].observe = false;
+                    Require(send(last + other.delta_ns).empty(), "unexpected order on drain");
+                }
+                Require(bus.TrySend(BusMsgType::End, {}), "End failed");
+            }, kSlotObservations);
+        Require(result.ok, result.error);
+        const auto summary = Read(root / id / "7/summary.txt");
+        Require(summary.contains("open_positions 1\n"), "slot 7 must still be long");
+        return summary;
+    };
+    const auto baseline = play(false);
+    Require(play(true) == baseline, "foreign arrival changed slot 7 final state");
 }
 
 void CheckSlotObservations(const std::filesystem::path& root) {
@@ -261,6 +339,9 @@ void CheckSlotObservations(const std::filesystem::path& root) {
 
 void CheckWorkerEquivalence(const std::filesystem::path& root) {
     const auto sequential = CheckMixedEnd(root, 1);
+    // A venue with only the earlier observation flag cannot decode the new Open.
+    Require(CheckMixedEnd(root, 1, "slot_observations=true").order_batches == sequential.order_batches,
+            "observation-only venue changed legacy behavior");
     for (auto workers : {2u, 4u, 0u}) {
         const auto parallel = CheckMixedEnd(root, workers);
         const auto label = " with workers=" + std::to_string(workers);
@@ -592,6 +673,7 @@ int main() {
         Require(!std::filesystem::exists(std::filesystem::path(path) / "checkpoint/7/estimator/members.tsv"),
                 "ensemble diagnostics survived a single-model rerun");
         CheckSlotObservations(path);
+        CheckForeignDrainDeadline(path);
         CheckWorkerEquivalence(path);
         CheckWorkerFailure(path);
         CheckFailedModelReload(path);

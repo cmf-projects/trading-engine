@@ -644,6 +644,9 @@ Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& re
     const auto t2 = std::chrono::steady_clock::now();
     const auto t3 = t2;
 #endif
+    // A final common tick without orders produces no OrdersAck. Its next tick
+    // can already carry a fill, which must not trigger a new hedge.
+    if (link.slot_observations && tick.market_drain) link.market_eof = true;
     if (auto status = decisions.Run(tick.pop_ts_ns, link.market_eof); !status) return status;
 #if CMF_HOT_LOG
     const auto t4 = std::chrono::steady_clock::now();
@@ -681,7 +684,7 @@ Status HandleTick(FeedLink& link, const transport::BusTick& tick, FeedResult& re
     return {};
 }
 
-Status CheckEnd(const SlotRuntime& state, std::uint64_t now) {
+Status CheckEnd(const SlotRuntime& state) {
     if (state.estimator_only) return {};
     const auto& strategy = state.strategy;
     const auto& orders = state.orders;
@@ -705,7 +708,7 @@ Status CheckEnd(const SlotRuntime& state, std::uint64_t now) {
         }
     }
     if (strategy.entry.exit_mode == ExitMode::HoldVsClose && (option_exposure || future_exposure) &&
-        now >= close_deadline) {
+        state.last_observation_ns >= close_deadline) {
         return Err("feed ended during final trading window with an open position or unresolved IOC");
     }
     return {};
@@ -720,7 +723,7 @@ Status DriveTicks(FeedLink& link, FeedResult& result, Slots& slots, std::uint64_
         if (type == transport::BusMsgType::End) {
             if (!transport::DecodeBusEnd(link.payload.data(), link.payload.size())) return Err("bad End");
             for (auto& [id, state] : slots) {
-                if (auto status = CheckEnd(state, now); !status) state.error = std::move(status.error());
+                if (auto status = CheckEnd(state); !status) state.error = std::move(status.error());
             }
             return {};
         }
