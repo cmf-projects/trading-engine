@@ -100,6 +100,8 @@ void SlotCheckpoint::Restore(EstimatorFeed& feed, Books& books) {
     if (!input) throw std::runtime_error("cannot open estimator checkpoint " + file);
     auto ar = Archive::Parse(std::string(std::istreambuf_iterator<char>(input), {}));
     MatchSettings(ar, cfg_);
+    // Checkpoints from venues predating the opt-in mode use change-only patches.
+    if (ar.Has("source_snapshot_keyframes")) ar.Field("source_snapshot_keyframes", source_snapshot_keyframes_);
     std::vector<SavedBook> saved;
     ar.Field("books", saved);
     std::vector<std::string> ids;
@@ -112,7 +114,8 @@ void SlotCheckpoint::Restore(EstimatorFeed& feed, Books& books) {
     for (std::size_t i = 0; i < saved.size(); ++i) {
         auto& book = slot.books[i];
         book = std::move(saved[i].book);
-        book.restored = true;
+        // A source keyframe always represents an observation, even at a segment boundary.
+        book.reseed_pending = !source_snapshot_keyframes_;
         if (const auto leg = DescribeEncoded(book.component_id, tick)) {
             if (leg->kind == LegKind::Future) check_futures_ = true;
             else if (cfg_.estimator.target == "iv") check_options_ = true;
@@ -121,6 +124,12 @@ void SlotCheckpoint::Restore(EstimatorFeed& feed, Books& books) {
     auto state = ar.Object("feed");
     feed.Checkpoint(state, slot);
     last_tick_ = ar.Time();
+}
+
+void SlotCheckpoint::SetSourceSnapshotKeyframes(bool enabled) {
+    if (last_tick_ && enabled != source_snapshot_keyframes_)
+        throw std::runtime_error("estimator checkpoint incompatible with venue source_snapshot_keyframes");
+    source_snapshot_keyframes_ = enabled;
 }
 
 bool SlotCheckpoint::CheckFrame(const SlotBooks& books, const transport::BusTick& tick,
@@ -163,6 +172,7 @@ void SlotCheckpoint::Stage(EstimatorFeed& feed, const SlotBooks* books, std::uin
     if (!books) throw std::runtime_error("cannot checkpoint an empty estimator session");
     auto ar = Archive::Create(now);
     MatchSettings(ar, cfg_);
+    ar.Field("source_snapshot_keyframes", source_snapshot_keyframes_);
     std::vector<SavedBook> saved;
     for (const auto& book : books->books) saved.push_back({book});
     ar.Field("books", saved);

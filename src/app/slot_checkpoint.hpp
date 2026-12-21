@@ -13,6 +13,7 @@ public:
     SlotCheckpoint& operator=(const SlotCheckpoint&) = delete;
 
     void Restore(EstimatorFeed&, Books&);
+    void SetSourceSnapshotKeyframes(bool enabled);
     bool CheckFrame(const SlotBooks&, const transport::BusTick&, const transport::BusSlotTick&);
     bool NeedsCheck() const { return last_tick_ || check_futures_ || check_options_; }
     void Stage(EstimatorFeed&, const SlotBooks*, std::uint64_t now);
@@ -22,6 +23,7 @@ private:
     const Config& cfg_;
     std::optional<std::uint64_t> last_tick_;
     bool check_futures_ = false, check_options_ = false;
+    bool source_snapshot_keyframes_ = false;
     std::string temporary_;
 };
 

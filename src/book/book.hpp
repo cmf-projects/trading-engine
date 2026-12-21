@@ -48,7 +48,7 @@ struct Book {
     std::vector<Level> asks;
     std::optional<std::uint64_t> bid_time_ns{};
     std::optional<std::uint64_t> ask_time_ns{};
-    bool restored = false;  // A fresh venue will reseed this book on first visibility.
+    bool reseed_pending = false;  // Preserve unchanged top times on a change-only feed after resume.
     [[nodiscard]] bool fresh(std::uint64_t now, std::uint64_t age) const {
         const auto recent = [&](const auto& ts) { return ts && *ts <= now && now - *ts <= age; };
         return recent(bid_time_ns) && recent(ask_time_ns);

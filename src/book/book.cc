@@ -69,7 +69,7 @@ bool FitsDiff(const std::vector<Level>& before, const std::vector<transport::Bus
 
 void ApplyUpdate(Book& book, const transport::BusBookUpdate& update, std::uint64_t now) {
     const bool replace = update.kind != transport::BusBookPatchKind::Diff;
-    const bool reseed = std::exchange(book.restored, false) && replace &&
+    const bool reseed = std::exchange(book.reseed_pending, false) && replace &&
         FitsDiff(book.bids, update.bids) && FitsDiff(book.asks, update.asks);
     const auto update_side = [&](auto& levels, const auto& patch, auto& time, bool bid) {
         const auto old = levels.empty() ? std::nullopt : std::optional(levels.front().price);
