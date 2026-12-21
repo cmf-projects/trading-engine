@@ -93,7 +93,7 @@ public:
             for (const auto& forecast : forecasts) visit(target, forecast.id, forecast.predicted);
     }
     void Track(std::uint64_t target, std::uint64_t id, double predicted) {
-        pending_[target].push_back({id, variance_, predicted});
+        pending_[target].push_back({id, 0, predicted});
     }
 
     [[nodiscard]] bool Empty() const { return pending_.empty(); }
@@ -104,12 +104,16 @@ public:
             Close("gap_in_target", emit);
             return;
         }
-        if (Empty()) variance_ = 0;
-        variance_ += static_cast<long double>(*ret) * *ret;
+        if (Empty()) return;
+        // Track follows Advance, so each sum covers (origin, target]. Subtracting
+        // prefixes would let unrelated returns affect rounding and erase small facts.
+        const long double square = static_cast<long double>(*ret) * *ret;
+        for (auto& [target, forecasts] : pending_)
+            for (auto& forecast : forecasts) forecast.interval_variance += square;
         auto it = pending_.find(now);
         if (it == pending_.end()) return;
         for (const auto& forecast : it->second) {
-            const Fact fact{observation_id, now, now, static_cast<double>(variance_ - forecast.origin_variance)};
+            const Fact fact{observation_id, now, now, static_cast<double>(forecast.interval_variance)};
             emit(forecast.id, "scored", fact, fact.Error(forecast.predicted));
         }
         pending_.erase(it);
@@ -120,17 +124,15 @@ public:
         for (const auto& [target, forecasts] : pending_)
             for (const auto& forecast : forecasts) emit(forecast.id, status, std::nullopt, std::nullopt);
         pending_.clear();
-        variance_ = 0;
     }
 
 private:
     struct Pending {
         std::uint64_t id;
-        long double origin_variance;
+        long double interval_variance;
         double predicted;
         void Checkpoint(checkpoint::Archive&);
     };
-    long double variance_ = 0;
     std::map<std::uint64_t, std::vector<Pending>> pending_;
 };
 

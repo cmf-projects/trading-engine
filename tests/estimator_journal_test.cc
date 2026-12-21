@@ -1,5 +1,6 @@
 #include "estimator/checkpoint.hpp"
 #include "estimator/ensemble.hpp"
+#include "estimator/evaluator.hpp"
 #include "estimator/journal.hpp"
 #include "estimator/model.hpp"
 #include "estimator/rv_journal.hpp"
@@ -725,6 +726,58 @@ void BoundIvAndConsumerRefusal() {
     CHECK(!invalid.Bind("two", *model, [&] { return times; }));
 }
 
+void IndependentRvTargets() {
+    using namespace te::estimator;
+    RvTargets targets;
+    std::map<std::uint64_t, double> facts;
+    const auto emit = [&](std::uint64_t id, std::string_view status, std::optional<Fact> fact,
+                          std::optional<double>) {
+        CHECK(status == "scored" && fact);
+        if (fact) CHECK(facts.emplace(id, fact->value).second);
+    };
+    targets.Track(3*S, 1, 0);
+    targets.Advance(S, 1, 1., emit);
+    targets.Track(3*S, 2, 0);
+    constexpr double tiny = 1.e-20;
+    targets.Advance(2*S, 2, tiny, emit);
+    CHECK(facts.empty());
+    auto saved = te::checkpoint::Archive::Create(2*S);
+    targets.Checkpoint(saved);
+    auto input = te::checkpoint::Archive::Parse(saved.Dump());
+    RvTargets resumed;
+    resumed.Checkpoint(input);
+    resumed.Advance(3*S, 3, -tiny, emit);
+    CHECK(resumed.Empty());
+    CHECK(facts.size() == 2 && facts.at(1) == 1.);
+    CHECK(facts.at(2) == static_cast<double>(2.L * tiny * tiny));
+}
+
+void LegacyRvTargets() {
+    using te::checkpoint::Archive;
+    struct LegacyForecast {
+        void Checkpoint(Archive& archive) {
+            archive.Match("id", 1);
+            archive.Match("origin_variance", .125L);
+            archive.Match("predicted", .25);
+        }
+    };
+    for (bool open : {false, true}) {
+        auto saved = Archive::Create(S);
+        saved.Match("variance", .25L);
+        std::map<std::uint64_t, std::vector<LegacyForecast>> pending;
+        if (open) pending[2*S].emplace_back();
+        saved.Field("pending", pending);
+        auto input = Archive::Parse(saved.Dump());
+        te::estimator::RvTargets targets;
+        try {
+            targets.Checkpoint(input);
+            CHECK(!open && targets.Empty());
+        } catch (const std::runtime_error& error) {
+            CHECK(open && std::string_view(error.what()).contains("legacy RV checkpoint with open forecasts"));
+        }
+    }
+}
+
 void BoundRvPreparedReturns() {
     using namespace te::estimator;
     using namespace std::chrono_literals;
@@ -1049,6 +1102,8 @@ int main() {
     ZeroAndWarmupReset();
     IdentityAndCadence();
     BoundIvAndConsumerRefusal();
+    IndependentRvTargets();
+    LegacyRvTargets();
     BoundRvPreparedReturns();
     PartialEnsembleWarmup();
     for (bool ensemble : {false, true}) {

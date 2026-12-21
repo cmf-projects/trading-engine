@@ -30,6 +30,11 @@ public:
     std::string Dump() const;
     bool Loading() const { return loading_; }
     std::uint64_t Time() const { return time_; }
+    bool Has(const char* key) const { return json_object_object_get_ex(node_, key, nullptr); }
+    std::size_t ArraySize(const char* key) {
+        Require(Loading(), "expected checkpoint reader");
+        return Child(key).Array(0);
+    }
 
     void Require(bool ok, const std::string& message) const {
         if (!ok) throw std::runtime_error("estimator checkpoint " + path_ + ": " + message);
