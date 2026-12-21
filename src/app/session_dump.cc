@@ -274,9 +274,9 @@ std::expected<void, std::string> SessionDump::BeginSlot(std::uint32_t slot_id, S
     };
     auto status = remove_old_file(dump_files::summary);
     if (status) status = remove_old_file(dump_files::model);
-    for (const auto& log : kDiagnosticLogs) {
+    for (const auto name : dump_files::diagnostics) {
         if (status) {
-            status = remove_old_file(log.name);
+            status = remove_old_file(name);
         }
     }
     if (!status) {
@@ -781,7 +781,7 @@ std::expected<void, std::string> SessionDump::WriteTrades(std::uint32_t slot_id,
     if (slot.pending_fills.empty() && (!final_pass || slot.trade_bytes != 0)) {
         return {};
     }
-    const std::string path = Dir(slot_id) + "/" + dump_files::Trades(Mode(cfg_));
+    const std::string path = Dir(slot_id) + "/" + dump_files::Trades(cfg_.strategy_mode);
     const bool append = slot.trade_bytes != 0;
     if (append && slot.retry_trades) {
         // A failed write may have left a partial batch on disk.

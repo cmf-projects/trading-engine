@@ -9,6 +9,9 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace te {
 
@@ -195,11 +198,42 @@ Config Expand(const toml::table& shared, const toml::table& parent, toml::table 
     return cfg;
 }
 
+fs::path DumpRoot(const Config& cfg) {
+    return fs::absolute(fs::path(cfg.dump_dir.empty() ? "dump" : cfg.dump_dir) / cfg.population_id);
+}
+
+// weakly_canonical normalizes the nonexistent suffix lexically. A symlink there
+// can become live when Begin creates a slot, changing the meaning of "..".
+fs::path ResolvePath(const fs::path& name) {
+    fs::path path;
+    // Bound total work, including repeated expansion of the same noncyclic link.
+    int links = 0;
+    const auto append = [&](const auto& self, const fs::path& suffix) -> void {
+        if (suffix.is_absolute()) path = suffix.root_path();
+        for (const auto& part : suffix.relative_path()) {
+            if (part.empty() || part == ".") continue;
+            if (part == "..") {
+                path = path.parent_path();
+                continue;
+            }
+            const auto next = path / part;
+            if (!fs::is_symlink(next)) {
+                path = next;
+                continue;
+            }
+            if (++links > 40) throw std::runtime_error("too many symlinks: " + name.string());
+            self(self, fs::read_symlink(next));
+        }
+    };
+    append(append, fs::absolute(name));
+    return path;
+}
+
 std::vector<fs::path> OwnedDumpPaths(const std::vector<Config>& slots) {
-    const auto root = fs::absolute(fs::path(slots.front().dump_dir.empty() ? "dump" : slots.front().dump_dir) / slots.front().population_id);
+    const auto root = DumpRoot(slots.front());
     std::vector<fs::path> paths{root, root / dump_files::config, root / dump_files::index};
     for (const auto& slot : slots) {
-        const auto dir = root / std::to_string(slot.slot_id);
+        const auto dir = DumpRoot(slot) / std::to_string(slot.slot_id);
         paths.push_back(dir);
         for (const auto name : {dump_files::config, dump_files::summary, dump_files::model}) {
             paths.push_back(dir / name);
@@ -207,45 +241,87 @@ std::vector<fs::path> OwnedDumpPaths(const std::vector<Config>& slots) {
         paths.push_back(dir / dump_files::Trades(slot.strategy_mode));
         // BeginSlot removes old diagnostics in both brief and full mode.
         for (const auto name : dump_files::diagnostics) paths.push_back(dir / name);
+        // EstimatorFeed also removes old journals when the estimator is off.
+        const auto estimator = dir / dump_files::estimator_dir;
+        paths.push_back(estimator);
+        for (const auto name : dump_files::estimator) paths.push_back(estimator / name);
     }
-    for (auto& path : paths) {
-        std::error_code ec;
-        auto resolved = fs::weakly_canonical(path, ec);
-        path = ec ? path.lexically_normal() : std::move(resolved);
-    }
+    for (auto& path : paths) path = ResolvePath(path);
     return paths;
 }
 
-bool SameFile(const fs::path& a, const fs::path& b) {
-    if (a == b) return true;
+// Future files have no inode to compare. Query the volume containing their
+// nearest existing parent without creating anything during validation.
+bool CaseInsensitive(fs::path dir) {
+    while (dir.has_relative_path() && !fs::exists(dir)) dir = dir.parent_path();
+#ifdef _PC_CASE_SENSITIVE
+    return ::pathconf(dir.c_str(), _PC_CASE_SENSITIVE) <= 0;
+#else
+    // Probe an existing directory name on systems without that pathconf key.
+    struct stat volume{};
+    if (::stat(dir.c_str(), &volume) != 0) return true;
+    for (; dir.has_relative_path(); dir = dir.parent_path()) {
+        // A mount point's name is looked up on its parent volume.
+        struct stat parent{};
+        if (::stat(dir.parent_path().c_str(), &parent) != 0 || parent.st_dev != volume.st_dev) return true;
+        auto name = dir.filename().string();
+        for (char& c : name) {
+            if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+            else if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            else continue;
+            std::error_code ec;
+            return fs::equivalent(dir, dir.parent_path() / name, ec);
+        }
+    }
+    return true;
+#endif
+}
+
+bool MatchesPath(const fs::path& a, const fs::path& b, bool include_ancestors = false) {
+    bool folded = false;
+    const auto [left, right] = std::mismatch(a.begin(), a.end(), b.begin(), b.end(),
+        [&](const auto& x, const auto& y) {
+            if (x == y) return true;
+            folded = true;
+            return ::strcasecmp(x.c_str(), y.c_str()) == 0;
+        });
+    const bool matches = include_ancestors ? left == a.end() || right == b.end() : left == a.end() && right == b.end();
+    if (matches && (!folded || CaseInsensitive(a.parent_path()))) return true;
     std::error_code ec;
     return fs::equivalent(a, b, ec);
 }
 
-void ValidateCheckpoints(const std::vector<Config>& slots) {
-    struct Model { fs::path path; const Config* cfg; };
-    std::vector<Model> models;
-    if (std::ranges::none_of(slots, [](const Config& cfg) { return cfg.smile.dynamics.mode != "disabled"; })) return;
-    const auto outputs = OwnedDumpPaths(slots);
+struct CheckpointFile {
+    fs::path path;
+    bool output;
+    std::string field;
+};
+
+void RegisterCheckpoint(std::vector<CheckpointFile>& files, CheckpointFile next) {
+    for (const auto& file : files)
+        if ((next.output || file.output) && MatchesPath(next.path, file.path, true))
+            throw std::runtime_error(next.field + " conflicts with " + file.field + ": " + next.path.string());
+    files.push_back(std::move(next));
+}
+
+void ValidateDynamicsPaths(const std::vector<Config>& slots, const std::vector<fs::path>& outputs,
+                           std::vector<CheckpointFile>& files) {
     for (const auto& slot : slots) {
         const auto& dynamics = slot.smile.dynamics;
         if (dynamics.mode == "disabled") continue;
-        const auto path = fs::weakly_canonical(fs::absolute(dynamics.model_path));
-        const auto field = "strategies." + slot.strategy_name + ".variants." + slot.variant_name +
-            ".smile.dynamics.model_path (slot_id=" + std::to_string(slot.slot_id) + ")";
-        if (!path.has_filename() || fs::is_directory(path))
+        const auto prefix = slot.strategy_name.empty() ? "" :
+            "strategies." + slot.strategy_name + ".variants." + slot.variant_name + ".";
+        const auto field = prefix + "smile.dynamics.model_path (slot_id=" + std::to_string(slot.slot_id) + ")";
+        if (dynamics.model_path.empty() || dynamics.model_path.contains('\0'))
+            throw std::runtime_error(field + " must name a file");
+        const auto path = ResolvePath(dynamics.model_path);
+        if (!fs::path(dynamics.model_path).has_filename() || !path.has_filename() || fs::is_directory(path))
             throw std::runtime_error(field + " must name a file: " + path.string());
         for (const auto& output : outputs) {
-            if (SameFile(path, output))
+            if (MatchesPath(path, output))
                 throw std::runtime_error(field + " conflicts with dump path " + output.string());
         }
-        for (const auto& model : models) {
-            if (dynamics.mode == "frozen" && model.cfg->smile.dynamics.mode == "frozen") continue;
-            if (SameFile(path, model.path))
-                throw std::runtime_error(field + " conflicts with slot_id=" +
-                    std::to_string(model.cfg->slot_id) + ": " + path.string());
-        }
-        models.push_back({path, &slot});
+        RegisterCheckpoint(files, {path, dynamics.mode != "frozen", field});
     }
 }
 
@@ -274,43 +350,36 @@ toml::table EffectivePopulationTable(const PopulationConfig& population) {
 
 }  // namespace
 
-void ValidateEstimatorPaths(const std::vector<Config>& slots) {
+void ValidateCheckpointPaths(const std::vector<Config>& slots) {
     if (std::ranges::none_of(slots, [](const auto& cfg) {
-        return !cfg.estimator.checkpoint_in.empty() || !cfg.estimator.checkpoint_out.empty();
+        return cfg.smile.dynamics.mode != "disabled" ||
+               !cfg.estimator.checkpoint_in.empty() || !cfg.estimator.checkpoint_out.empty();
     })) return;
     const auto owned = OwnedDumpPaths(slots);
-    auto overlaps = [](const fs::path& a, const fs::path& b) {
-        const auto [left, right] = std::mismatch(a.begin(), a.end(), b.begin(), b.end());
-        return left == a.end() || right == b.end() || SameFile(a, b);
-    };
-    struct File { fs::path path; bool output; };
-    std::vector<File> files;
+    std::vector<CheckpointFile> files;
+    ValidateDynamicsPaths(slots, owned, files);
     for (const auto& cfg : slots) {
         const auto& settings = cfg.estimator;
         if (settings.checkpoint_in.empty() && settings.checkpoint_out.empty()) continue;
         if (cfg.run_task != "estimator")
             throw std::runtime_error("estimator checkpoints require run.task = estimator");
-        const auto root = fs::weakly_canonical(fs::absolute(fs::path(cfg.dump_dir.empty() ? "dump" : cfg.dump_dir)
-                                                          / cfg.population_id));
+        const auto root = ResolvePath(DumpRoot(cfg));
         for (bool output : {false, true}) {
             const auto& name = output ? settings.checkpoint_out : settings.checkpoint_in;
             if (name.empty()) continue;
-            const auto path = fs::weakly_canonical(fs::absolute(name));
+            const auto path = ResolvePath(name);
+            const auto entry = fs::absolute(name);
             const auto field = std::string(output ? "estimator.checkpoint_out" : "estimator.checkpoint_in")
                 + " (slot_id=" + std::to_string(cfg.slot_id) + ") " + name;
-            if (!path.has_filename() || (fs::exists(path) && !fs::is_regular_file(path)))
+            if (!entry.has_filename() || !path.has_filename() || (fs::exists(path) && !fs::is_regular_file(path)))
                 throw std::runtime_error(field + " must name a file");
             // Begin may remove an old journal symlink before Publish uses its original name.
-            const auto entry = fs::absolute(name);
-            const auto location = fs::weakly_canonical(entry.parent_path()) / entry.filename();
-            if (overlaps(root, path) || overlaps(root, location) || std::ranges::any_of(owned, [&](const auto& dump) {
-                    return overlaps(dump, path) || overlaps(dump, location);
+            const auto location = ResolvePath(entry.parent_path()) / entry.filename();
+            if (MatchesPath(root, path, true) || MatchesPath(root, location, true) || std::ranges::any_of(owned, [&](const auto& dump) {
+                    return MatchesPath(dump, path, true) || MatchesPath(dump, location, true);
                 }))
                 throw std::runtime_error(field + " conflicts with population dump");
-            for (const auto& file : files)
-                if ((output || file.output) && overlaps(path, file.path))
-                    throw std::runtime_error(field + " conflicts with another checkpoint path");
-            files.push_back({path, output});
+            RegisterCheckpoint(files, {path, output, field});
         }
     }
 }
@@ -319,7 +388,7 @@ PopulationConfig LoadPopulationConfig(const std::string& path) {
     auto root = detail::ReadToml(path);
     if (!root.contains("population") && !root.contains("strategies")) {
         PopulationConfig result{{ParseSlot(root)}, false};
-        ValidateEstimatorPaths(result.slots);
+        ValidateCheckpointPaths(result.slots);
         if (const auto* run = root["run"].as_table())
             result.workers = (*run)["workers"].value_or(std::uint32_t{0});
         return result;
@@ -386,8 +455,7 @@ PopulationConfig LoadPopulationConfig(const std::string& path) {
         }
     }
     std::ranges::sort(result.slots, {}, &Config::slot_id);
-    ValidateCheckpoints(result.slots);
-    ValidateEstimatorPaths(result.slots);
+    ValidateCheckpointPaths(result.slots);
     result.source = std::make_shared<const PopulationConfigSource>(std::move(root), EffectivePopulationTable(result));
     return result;
 }
