@@ -49,7 +49,14 @@ struct Book {
     // Source time of each best quote, or the delivery tick time for legacy patches.
     std::optional<std::uint64_t> bid_time_ns{};
     std::optional<std::uint64_t> ask_time_ns{};
+    // Delivery ticks identify tradable updates, including impact and recovery
+    // of the same source snapshot. A legacy book can use its quote times.
+    std::optional<std::uint64_t> bid_update_ns{};
+    std::optional<std::uint64_t> ask_update_ns{};
     bool reseed_pending = false;  // Preserve unchanged top times on a change-only feed after resume.
+
+    [[nodiscard]] auto bid_update() const { return bid_update_ns ? bid_update_ns : bid_time_ns; }
+    [[nodiscard]] auto ask_update() const { return ask_update_ns ? ask_update_ns : ask_time_ns; }
     [[nodiscard]] bool fresh(std::uint64_t now, std::uint64_t age) const {
         const auto recent = [&](const auto& ts) { return ts && *ts <= now && now - *ts <= age; };
         return recent(bid_time_ns) && recent(ask_time_ns);

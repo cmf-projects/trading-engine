@@ -3,6 +3,11 @@
 namespace te::checkpoint {
 namespace {
 
+// A v1 reader ignores new fields and would interpret source times as delivery times.
+constexpr int FormatVersion(bool source_timestamps) {
+    return source_timestamps ? 2 : 1;
+}
+
 // Detect accidental edits or truncation, including changes to contract IDs.
 // The input file is a trusted local artifact, not an authenticated message.
 std::uint64_t Checksum(json_object* root) {
@@ -14,11 +19,12 @@ std::uint64_t Checksum(json_object* root) {
 
 }  // namespace
 
-Archive Archive::Create(std::uint64_t time) {
+Archive Archive::Create(std::uint64_t time, bool source_timestamps) {
     Owner root(json_object_new_object(), json_object_put);
     Archive ar(root, root.get(), false, time, "slot");
-    ar.Match("version", 1);
+    ar.Match("version", FormatVersion(source_timestamps));
     ar.Field("last_tick_ns", time);
+    if (source_timestamps) ar.Field("source_timestamps", source_timestamps);
     return ar;
 }
 
@@ -32,13 +38,20 @@ Archive Archive::Parse(std::string_view input) {
     ar.Require(root && json_tokener_get_error(parser.get()) == json_tokener_success &&
                json_tokener_get_parse_end(parser.get()) == input.size(), "invalid JSON");
     ar.Type(json_type_object);
-    ar.Match("version", 1);
+    ar.Match("version", FormatVersion(ar.SourceTimestamps()));
     ar.Field("last_tick_ns", ar.time_);
     std::uint64_t checksum;
     ar.Field("checksum", checksum);
     json_object_object_del(root.get(), "checksum");
     ar.Require(checksum == Checksum(root.get()), "checksum mismatch");
     return ar;
+}
+
+bool Archive::SourceTimestamps() {
+    Require(Loading(), "expected checkpoint reader");
+    bool enabled = false;
+    if (Has("source_timestamps")) Field("source_timestamps", enabled);
+    return enabled;
 }
 
 std::string Archive::Dump() const {

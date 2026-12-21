@@ -522,7 +522,7 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
         for (const auto& leg : legs) {
             if (!leg.pnl || leg.free_to_sell <= 0 || !FreshBid(leg, now, svi_max_quote_age_ns)) continue;
             const auto state = portfolio_quotes_.find(leg.book->component_id);
-            if (state != portfolio_quotes_.end() && state->second.sold_bid == leg.book->bid_time_ns) continue;
+            if (state != portfolio_quotes_.end() && state->second.sold_bid == leg.book->bid_update()) continue;
             sells.push_back(&leg);
             if (!replacement_ns) actions.push_back({nullptr, &leg, 0, 1});
         }
@@ -531,7 +531,7 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
         for (const auto& leg : legs) {
             const auto state = portfolio_quotes_.find(leg.book->component_id);
             const bool used = state != portfolio_quotes_.end() && state->second.bought_ask &&
-                              state->second.bought_ask == leg.book->ask_time_ns;
+                              state->second.bought_ask == leg.book->ask_update();
             const int desired = !rebalance ? free : flat ? minimum : 1;
             const int quantity = leg.book->asks.empty() ? 0 :
                 std::min<std::uint64_t>(desired, leg.book->asks.front().qty);
@@ -730,14 +730,14 @@ void VolMisprice::ManagePortfolio(Target& target, const Market& market, const Po
     }
     if (selected.sell) {
         const auto& leg = *selected.sell;
-        portfolio_quotes_[leg.book->component_id].sold_bid = leg.book->bid_time_ns;
+        portfolio_quotes_[leg.book->component_id].sold_bid = leg.book->bid_update();
         if (selected.buy) replacement_ = Replacement{leg.book->component_id, leg.held, now};
         target.option_orders.push_back({leg.book, *leg.touch.mid, -selected.sell_qty, {},
                                         portfolio_status, selected.buy ? now : 0});
     } else {
         const auto& leg = *selected.buy;
         auto& state = portfolio_quotes_[leg.book->component_id];
-        state.bought_ask = leg.book->ask_time_ns;
+        state.bought_ask = leg.book->ask_update();
         const auto observed = observed_iv_.find(leg.book);
         state.last_iv = observed == observed_iv_.end() ? contracts[leg.index].option.vol : observed->second;
         target.option_orders.push_back({leg.book, *leg.touch.mid, selected.buy_qty,

@@ -71,22 +71,25 @@ void ApplyUpdate(Book& book, const transport::BusBookUpdate& update, std::uint64
     const bool replace = update.kind != transport::BusBookPatchKind::Diff;
     const bool reseed = std::exchange(book.reseed_pending, false) && replace &&
         FitsDiff(book.bids, update.bids) && FitsDiff(book.asks, update.asks);
-    const auto update_side = [&](auto& levels, const auto& patch, auto& time, bool bid) {
+    const auto update_side = [&](auto& levels, const auto& patch, auto& time, auto& last_update, bool bid) {
         const auto old = levels.empty() ? std::nullopt : std::optional(levels.front().price);
         const auto old_qty = old ? levels.front().qty : 0;
         ApplySide(levels, patch, replace, bid);
         if (levels.empty()) {
             time.reset();
-        } else if (reseed && old == levels.front().price && old_qty == levels.front().qty) {
-            // A depth-only change would leave the side time intact on the continuous feed.
+            last_update.reset();
+        } else if ((reseed || (update.source_ts_ns && update.source_ts_ns == time)) &&
+                   old == levels.front().price && old_qty == levels.front().qty) {
+            // Neither a reseed nor a repeat of the same source creates a new touch.
             return;
         } else if (replace || !old || *old != levels.front().price ||
                    std::ranges::any_of(patch, [&](const auto& row) { return row.price == *old; })) {
             time = update.source_ts_ns.value_or(pop_ts_ns);
+            last_update = pop_ts_ns;
         }
     };
-    update_side(book.bids, update.bids, book.bid_time_ns, true);
-    update_side(book.asks, update.asks, book.ask_time_ns, false);
+    update_side(book.bids, update.bids, book.bid_time_ns, book.bid_update_ns, true);
+    update_side(book.asks, update.asks, book.ask_time_ns, book.ask_update_ns, false);
 }
 
 }  // namespace

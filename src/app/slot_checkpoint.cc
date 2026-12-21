@@ -102,7 +102,7 @@ void SlotCheckpoint::Restore(EstimatorFeed& feed, Books& books) {
     MatchSettings(ar, cfg_);
     // Checkpoints from venues predating the opt-in mode use change-only patches.
     if (ar.Has("source_snapshot_keyframes")) ar.Field("source_snapshot_keyframes", source_snapshot_keyframes_);
-    if (ar.Has("source_timestamps")) ar.Field("source_timestamps", source_timestamps_);
+    source_timestamps_ = ar.SourceTimestamps();
     std::vector<SavedBook> saved;
     ar.Field("books", saved);
     std::vector<std::string> ids;
@@ -174,10 +174,9 @@ void SlotCheckpoint::Stage(EstimatorFeed& feed, const SlotBooks* books, std::uin
     const auto& path = cfg_.estimator.checkpoint_out;
     if (path.empty()) return;
     if (!books) throw std::runtime_error("cannot checkpoint an empty estimator session");
-    auto ar = Archive::Create(now);
+    auto ar = Archive::Create(now, source_timestamps_);
     MatchSettings(ar, cfg_);
     ar.Field("source_snapshot_keyframes", source_snapshot_keyframes_);
-    ar.Field("source_timestamps", source_timestamps_);
     std::vector<SavedBook> saved;
     for (const auto& book : books->books) saved.push_back({book});
     ar.Field("books", saved);

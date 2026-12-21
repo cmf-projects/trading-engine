@@ -17,7 +17,8 @@ bool Ready(const DynamicsState& s, const DynamicsOptions& d) {
 }
 
 std::string_view Evaluate(DynamicsSlice& slice, const SmileSettings& settings, std::uint64_t time,
-                          const RawSvi* smile, const SmileFit& data, std::span<const std::uint64_t> stamps) {
+                          const RawSvi* smile, const SmileFit& data, std::span<const std::uint64_t> stamps,
+                          std::uint64_t source_lag_ns) {
     const auto& opt = settings.dynamics;
     auto& prev = slice.previous;
     auto& state = slice.state;
@@ -45,9 +46,13 @@ std::string_view Evaluate(DynamicsSlice& slice, const SmileSettings& settings, s
     if (std::abs(r) < opt.min_return) {
         return "small_move";
     }
+    // A source quote becomes visible when the slot clock reaches source + lag.
+    // Compare against both visibility cutoffs without overflowing that sum.
+    // Gaps and quote age still use the unshifted decision clock.
     std::vector<std::size_t> indices;
     for (std::size_t i = 0; i < n; ++i) {
-        if (stamps[i] > prev->time && stamps[i] <= time &&
+        if ((prev->time < source_lag_ns || stamps[i] > prev->time - source_lag_ns) &&
+            time >= source_lag_ns && stamps[i] <= time - source_lag_ns &&
             time - stamps[i] <= static_cast<std::uint64_t>(settings.svi_max_quote_age_ns) &&
             Pos(data.iv[i], data.strikes[i])) {
             indices.push_back(i);
@@ -135,9 +140,10 @@ std::string_view Evaluate(DynamicsSlice& slice, const SmileSettings& settings, s
     return "updated";
 }
 } // namespace
-void SmileDynamicsModel::Initialize(const SmileSettings& s) {
+void SmileDynamicsModel::Initialize(const SmileSettings& s, std::uint64_t source_lag_ns) {
     ValidateSmileSettings(s);
     settings_ = s;
+    source_lag_ns_ = source_lag_ns;
     slices_.clear();
     if (s.dynamics.mode == "frozen" || s.dynamics.mode == "adaptive") {
         for (auto& [date, state] : LoadDynamics(s.dynamics)) {
@@ -171,7 +177,7 @@ void SmileDynamicsModel::Observe(int date, std::uint64_t now, const RawSvi* smil
     }
     const auto skipped = slice.last.skipped;
     slice.last = {};
-    slice.last.status = Evaluate(slice, settings_, now, smile, data, stamps);
+    slice.last.status = Evaluate(slice, settings_, now, smile, data, stamps, source_lag_ns_);
     slice.last.skipped = skipped + (slice.last.status != "updated" && slice.last.status != "frozen");
     slice.last.elapsed_us = Micros(start);
 }

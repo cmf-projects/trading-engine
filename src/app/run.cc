@@ -134,7 +134,7 @@ struct FeedLink {
     link.source_timestamps = ack.message == transport::kSourceTimestamps;
     link.slot_observations = link.source_timestamps || ack.message == transport::kSlotObservations;
     if (!link.source_timestamps) {
-        LOG_WARN("venue lacks source_timestamps, quote age uses delivery time");
+        LOG_WARN("source_timestamps inactive, quote age uses delivery time");
     }
     return link;
 }
@@ -753,16 +753,15 @@ Status DriveTicks(FeedLink& link, FeedResult& result, Slots& slots, std::uint64_
             }
             return Err("bad Tick");
         }
-        if (link.source_timestamps) {
-            const auto missing_time = [](const auto& batch) {
-                for (std::uint32_t i = 0; i < batch.n_books; ++i) {
-                    if (!batch.books[i].source_ts_ns) return true;
-                }
-                return false;
-            };
-            if (missing_time(tick) || std::ranges::any_of(tick.slots, missing_time)) {
-                return Err("missing source_ts_ns in negotiated Tick");
+        const auto wrong_time_mode = [expected = link.source_timestamps](const auto& batch) {
+            for (std::uint32_t i = 0; i < batch.n_books; ++i) {
+                if (batch.books[i].source_ts_ns.has_value() != expected) return true;
             }
+            return false;
+        };
+        if (wrong_time_mode(tick) || std::ranges::any_of(tick.slots, wrong_time_mode)) {
+            return Err(link.source_timestamps ? "missing source_ts_ns in negotiated Tick"
+                                              : "unexpected source_ts_ns in legacy Tick");
         }
         if (auto status = HandleTick(link, tick, result, slots, decisions); !status) return status;
     }
@@ -787,9 +786,10 @@ Status DriveTicks(FeedLink& link, FeedResult& result, Slots& slots, std::uint64_
     return {};
 }
 
-void ConfigureStrategy(VolMisprice& strategy, const Config& cfg, IocTiming::Arrival arrival) {
+void ConfigureStrategy(VolMisprice& strategy, const Config& cfg, IocTiming::Arrival arrival,
+                       bool source_timestamps) {
     strategy.Reset();
-    strategy.InitializeSmile(cfg.smile);
+    strategy.InitializeSmile(cfg.smile, source_timestamps ? cfg.md_lag_ns : 0);
     strategy.clock.Configure(cfg.market_time);
     strategy.ioc_timing = IocTiming::ForFeed(cfg.step_ns, cfg.delta_ns, arrival);
     strategy.entry = cfg;
@@ -881,7 +881,9 @@ FeedResult RunFeed(ControlConn& conn, const PopulationConfig& population, const 
         state.dump_open = status.has_value();
         if (status) {
             status = Attempt([&]() -> Status {
-                if (!state.estimator_only) ConfigureStrategy(state.strategy, cfg, arrival);
+                if (!state.estimator_only) {
+                    ConfigureStrategy(state.strategy, cfg, arrival, link && link->source_timestamps);
+                }
                 if (auto started = state.estimator.Begin(cfg); !started) return started;
                 state.checkpoint.Restore(state.estimator, result.books);
                 return {};

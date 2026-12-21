@@ -142,6 +142,7 @@ void TestLegacyTouchAgeUsesTickTime() {
     tick.slots[0].books[0] = Diff("F", {Lvl(8, 5)}, {Lvl(11, 2)});
     books.Apply(tick);
     CHECK(book->bid_time_ns == 100 && book->ask_time_ns == 110 && !book->fresh(110, 5));
+    CHECK(book->bid_update() == 100 && book->ask_update() == 110);
     tick.pop_ts_ns = 112;
     tick.slots[0].books[0] = Diff("F", {Lvl(9, 2)}, {});
     books.Apply(tick);
@@ -153,6 +154,32 @@ void TestLegacyTouchAgeUsesTickTime() {
     tick.slots[0].books[0] = Keyframe("F", {}, {Lvl(12, 1)});
     books.Apply(tick);
     CHECK(book->bids.empty() && !book->bid_time_ns && book->ask_time_ns == 115);
+    CHECK(!book->bid_update() && book->ask_update() == 115);
+}
+
+void TestSameSourceTouchUpdates() {
+    te::Books books;
+    transport::BusTick tick;
+    auto& slot = tick.slots.emplace_back();
+    slot.slot_id = 1;
+    slot.n_books = 1;
+    const auto apply = [&](std::uint64_t now, transport::BusBookUpdate update) {
+        tick.pop_ts_ns = now;
+        update.source_ts_ns = 90;
+        slot.books = {std::move(update)};
+        books.Apply(tick);
+    };
+    apply(100, Keyframe("F", {Lvl(9, 2)}, {Lvl(11, 3), Lvl(12, 1)}));
+    const auto& book = books.At(1).books.front();
+    apply(101, Diff("F", {Lvl(9, 1)}, {Lvl(12, 2)}));
+    CHECK(book.bid_update() == 101 && book.ask_update() == 100);
+    apply(102, Diff("F", {}, {Lvl(11, 0)}));
+    CHECK(book.bid_update() == 101 && book.ask_update() == 102);
+    apply(103, Diff("F", {Lvl(9, 2)}, {Lvl(11, 3)}));
+    CHECK(book.bid_update() == 103 && book.ask_update() == 103);
+    apply(104, Keyframe("F", {Lvl(9, 2)}, {Lvl(11, 3), Lvl(12, 1)}));
+    CHECK(book.bid_update() == 103 && book.ask_update() == 103);
+    CHECK(book.bid_time_ns == 90 && book.ask_time_ns == 90 && !book.fresh(104, 10));
 }
 
 void TestOvernightDeliveryDoesNotRefreshQuotes() {
@@ -212,11 +239,13 @@ void TestSourceKeyframeAndReseed() {
     update.bids.front().qty = 2;
     books.Apply(tick);
     CHECK(book.bid_time_ns == 150 && book.ask_time_ns == 0);
+    CHECK(book.bid_update() == 200 && book.ask_update() == 100);
 
     tick.pop_ts_ns = 300;
     update.source_ts_ns = 250;
     books.Apply(tick);
     CHECK(book.bid_time_ns == 250 && book.ask_time_ns == 250);
+    CHECK(book.bid_update() == 300 && book.ask_update() == 300);
 }
 
 void TestIgnoresStoragePastLivePrefix() {
@@ -317,6 +346,7 @@ int main() {
     TestPrepareKeepsBookAddress();
     TestIgnoresStoragePastLivePrefix();
     TestLegacyTouchAgeUsesTickTime();
+    TestSameSourceTouchUpdates();
     TestOvernightDeliveryDoesNotRefreshQuotes();
     TestSourceKeyframeAndReseed();
     TestBookLookupSurvivesGrowthDropAndRebind();
