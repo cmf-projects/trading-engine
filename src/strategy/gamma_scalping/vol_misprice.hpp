@@ -125,7 +125,7 @@ public:
     std::optional<std::uint64_t> portfolio_deadline_ns;
     [[nodiscard]] int EntryQuantity() const { return std::max(0, std::min(qty, position_limit)); }
     bool use_svi = false;
-    void InitializeSmile(const SmileSettings&);
+    void InitializeSmile(const SmileSettings&, std::uint64_t source_lag_ns = 0);
     SmileDynamicsModel dynamics;
     SelectedGreeks hedge_greeks;
     double hedge_residual = NAN;

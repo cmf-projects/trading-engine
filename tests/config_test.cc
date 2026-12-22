@@ -684,6 +684,21 @@ void ExpectPopulationError(const std::string& body, std::initializer_list<std::s
     }
 }
 
+void TestSourceTimestamps() {
+    const std::string single = "uds_path='/tmp/s'\npopulation_id='compare'\n";
+    const std::string suffix = "[run]\nmode='train'\ndump_dir='d'\n[strategies.a.variants.b]\nslot_id=1\n";
+    for (bool multi : {false, true}) {
+        auto load = [&](const std::string& setting) {
+            return (multi ? shared : single) + setting + (multi ? suffix : "");
+        };
+        CHECK(PopulationFrom(load("")).slots.at(0).source_timestamps);
+        auto off = PopulationFrom(load("source_timestamps=false\n"));
+        CHECK(!off.slots.at(0).source_timestamps);
+        CHECK(!PopulationFrom(PopulationText(off)).slots.at(0).source_timestamps);
+        ExpectPopulationError(load("source_timestamps='false'\n"), {"source_timestamps"});
+    }
+}
+
 void TestStrategyNumbers() {
     const std::string single = "uds_path='/tmp/s'\npopulation_id='compare'\n";
     const auto header = shared + "[run]\nmode='train'\ndump_dir='d'\n";
@@ -1424,6 +1439,7 @@ int main() {
     TestMarketTime();
     TestSviConfig();
     TestSmileCombinations();
+    TestSourceTimestamps();
     TestStrategyNumbers();
     TestDynamicsModes();
     TestMissingFile();

@@ -133,6 +133,22 @@ void TestDifferentExpiriesStayApart() {
     CHECK(chain.expiries[1].strikes.empty());
 }
 
+void TestNearestFutureIgnoresBookOrder() {
+    te::Book early, late, option;
+    te::Leg legs[] = {
+        {&late, 0.01, te::LegKind::Future, 20260617, 0},
+        {&option, 0.01, te::LegKind::Call, 20260616, 100},
+        {&early, 0.02, te::LegKind::Future, 20260615, 0},
+    };
+    for (int i = 0; i < 2; ++i) {
+        const auto chain = te::BuildChain(legs, true);
+        CHECK(chain.expiries.at(0).future == &early);
+        CHECK(chain.expiries.at(0).future_tick == 0.02);
+        CHECK(chain.expiries.at(0).future_expiry == 20260615);
+        std::swap(legs[0], legs[2]);
+    }
+}
+
 void TestThreeDayPair() {
     te::Book future;
     te::Book call;
@@ -155,6 +171,7 @@ int main() {
     TestBindsOnceFromOpen();
     TestGroupsStrikesUnderOneFuture();
     TestDifferentExpiriesStayApart();
+    TestNearestFutureIgnoresBookOrder();
     TestThreeDayPair();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";

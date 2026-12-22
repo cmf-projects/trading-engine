@@ -385,7 +385,9 @@ Chain BuildChain(std::span<const Leg> legs, bool by_option_expiry) {
                     continue;
                 }
                 const int days = std::abs(CalendarDays(leg.expiry) - CalendarDays(node.expiry));
-                if (days < nearest) {
+                // The same futures can arrive in either shared or per-slot books.
+                // Prefer the earlier expiry on a tie, independent of arrival order.
+                if (days < nearest || (days == nearest && node.future && leg.expiry < node.future_expiry)) {
                     nearest = days;
                     node.future = leg.book;
                     node.future_tick = leg.tick;

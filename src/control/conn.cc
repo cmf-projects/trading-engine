@@ -139,6 +139,12 @@ transport::CreateAck ControlConn::RequestCreateQueues(const transport::CreateQue
     if (!transport::DecodeCreateAck(frame.payload.data(), frame.payload.size(), ack)) {
         return reject("bad CreateAck payload");
     }
+    // Older venues reject the optional trailer before allocating any queues.
+    // Only this explicit rejection permits a single retry on the same socket.
+    if (req.source_timestamps && ack.status == transport::AckStatus::Error &&
+        ack.reason_code == transport::ErrorCode::BadControlPayload) {
+        return RequestCreateQueues({.population_id = req.population_id});
+    }
     return ack;
 }
 

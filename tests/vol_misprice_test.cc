@@ -2998,6 +2998,60 @@ void TestStagedLongEntry() {
 }
 
 
+void TestSameSourceEntryRetries() {
+    for (const auto allocation : {te::EntryAllocation::Staged, te::EntryAllocation::Portfolio}) {
+        auto strategy = MakeStrategy();
+        strategy.strike = 0;
+        strategy.qty = strategy.position_limit = 10;
+        strategy.entry.entry_mode = te::EntryMode::ExpectedPnl;
+        strategy.entry.exit_mode = te::ExitMode::HoldVsClose;
+        strategy.entry.entry_allocation = allocation;
+        strategy.entry.holding_seconds = 3600;
+        strategy.entry.hedge_cost.enabled = false;
+        strategy.hedge_band = 100;
+        strategy.fair_vol = .30;
+        strategy.svi_max_quote_age_ns = 15;
+
+        const auto price = Grid(Premium(.2));
+        te::Books books;
+        transport::BusTick tick;
+        tick.pop_ts_ns = 100;
+        auto& slot = tick.slots.emplace_back();
+        slot.slot_id = 1;
+        slot.n_books = 1;
+        slot.books = {{.component_id = "C", .kind = transport::BusBookPatchKind::Keyframe,
+                       .bids = {{price, 2}}, .asks = {{price, 2}}, .source_ts_ns = 90}};
+        books.Apply(tick);
+        auto future = MakeBook(100, 100);
+        const auto chain = MakeChain(future, *books.Find(1, "C"));
+        te::Position filled;
+        const auto buy = [&] {
+            future.bid_time_ns = future.ask_time_ns = tick.pop_ts_ns;
+            const auto target = strategy.OnTick(te::Market{chain, tick.pop_ts_ns}, filled);
+            if (allocation == te::EntryAllocation::Staged) return target.option - filled.option;
+            CHECK(target.option_orders.size() <= 1);
+            return target.option_orders.empty() ? 0 : target.option_orders.front().quantity;
+        };
+        CHECK(buy() == 2);
+        filled.option = 1;
+        filled.option_legs["C"] = 1;
+        filled.first_long_fill_ns = tick.pop_ts_ns;
+        const auto update_ask = [&](std::uint64_t now, transport::BusPrice ask, std::uint64_t qty) {
+            tick.pop_ts_ns = now;
+            slot.books = {{.component_id = "C", .kind = transport::BusBookPatchKind::Diff,
+                           .bids = {}, .asks = {{ask, qty}}, .source_ts_ns = 90}};
+            books.Apply(tick);
+            return buy();
+        };
+        CHECK(update_ask(101, Grid(Premium(.2) + kTick), 5) == 0);  // Depth only.
+        CHECK(update_ask(102, price, 1) == 1);  // Impact after a partial fill.
+        ++tick.pop_ts_ns;
+        CHECK(buy() == 0);
+        CHECK(update_ask(104, price, 2) == 2);  // Recovery after a canceled retry.
+        CHECK(update_ask(106, price, 3) == 0);  // The source has aged out.
+    }
+}
+
 void TestPortfolioRebalance() {
     auto strategy = MakeStrategy();
     strategy.strike = 0;
@@ -3069,6 +3123,12 @@ void TestPortfolioRebalance() {
     // A canceled sale keeps A in the limit and consumes only its bid.
     ++market.time_ns;
     CHECK(trial.OnTick(market, held).option_orders.empty());
+    auto recovered = trial;
+    a.bids.front().qty = 2;
+    a.bid_update_ns = market.time_ns;
+    is_order(recovered.OnTick(market, held), a, -1, "replacement_sell");
+    a.bid_update_ns.reset();
+    a.bids.front().qty = 1;
     ++market.time_ns;
     refresh();
     is_order(trial.OnTick(market, held), a, -1, "replacement_sell");
@@ -3796,6 +3856,7 @@ int main() {
     TestExpectedPnlEntry();
     TestExpectedPnlEntryFilters();
     TestStagedLongEntry();
+    TestSameSourceEntryRetries();
     TestPortfolioRebalance();
     TestPortfolioRollingExit();
     TestPortfolioAdaptiveExit();

@@ -140,7 +140,7 @@ void TestShortFrameDoesNotConsume() {
     }
 }
 
-void TestLoopback() {
+void TestLoopback(bool legacy) {
     const std::string path = "/tmp/te-control-test.sock";
     ::unlink(path.c_str());
 
@@ -169,10 +169,22 @@ void TestLoopback() {
         }
         transport::CreateQueues req;
         if (!transport::DecodeCreateQueues(frame.payload.data(), frame.payload.size(), req) ||
-            req.population_id != "te-1") {
+            !req.source_timestamps || req.population_id != "te-1") {
             server_error = "payload";
             ::close(client);
             return;
+        }
+        if (legacy) {
+            const auto reject = transport::MakeCreateReject("", transport::ErrorCode::BadControlPayload,
+                                                             "bad create payload");
+            const auto reply = transport::Frame(transport::ControlMsgType::CreateAck, transport::EncodeCreateAck(reject));
+            if (!WriteAll(client, reply.data(), reply.size()) || !ReadFrameFd(client, frame) ||
+                frame.type != transport::ControlMsgType::CreateQueues ||
+                frame.payload != transport::EncodeCreateQueues({"te-1"})) {
+                server_error = "legacy retry";
+                ::close(client);
+                return;
+            }
         }
         transport::CreateAck ack;
         ack.population_id = req.population_id;
@@ -192,7 +204,7 @@ void TestLoopback() {
 
     te::ControlConn conn = te::ControlConn::Connect(path);
     CHECK(conn.valid());
-    const transport::CreateAck ack = conn.RequestCreateQueues(transport::CreateQueues{.population_id = "te-1"});
+    const auto ack = conn.RequestCreateQueues({.population_id = "te-1", .source_timestamps = true});
     CHECK(ack.status == transport::AckStatus::Ok);
     CHECK(ack.population_id == "te-1");
     CHECK(ack.out_queue == "/cmf-out");
@@ -220,7 +232,8 @@ int main() {
     TestSessionEndedGolden();
     TestRejectsTrailingByte();
     TestShortFrameDoesNotConsume();
-    TestLoopback();
+    TestLoopback(false);
+    TestLoopback(true);
     TestConnectMiss();
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
