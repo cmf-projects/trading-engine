@@ -492,6 +492,10 @@ Config detail::ParseConfig(const toml::table& table) {
     cfg.sec_code = OptionalString(table, "sec_code", cfg.sec_code);
     ReadMarketTime(table, cfg);
     cfg.tick_size = OptionalString(table, "tick_size", cfg.tick_size);
+    if (const auto mode = table["source_timestamps"]) {
+        if (!mode.is_boolean()) throw std::runtime_error("source_timestamps must be boolean");
+        cfg.source_timestamps = *mode.value<bool>();
+    }
     cfg.md_lag_ns = OptionalU64(table, "md_lag_ns", cfg.md_lag_ns);
     cfg.delta_ns = OptionalU64(table, "delta_ns", cfg.delta_ns);
     cfg.step_ns = OptionalI64(table, "step_ns", cfg.step_ns);
@@ -844,6 +848,7 @@ toml::table detail::ConfigTable(const Config& cfg, bool include_strategy) {
         {"sec_code", cfg.sec_code},
         {"tick_size", cfg.tick_size},
         {"step_ns", cfg.step_ns},
+        {"source_timestamps", cfg.source_timestamps},
         {"impact_lambda", cfg.impact_lambda},
         {"md_lag_ns", static_cast<std::int64_t>(cfg.md_lag_ns)},
         {"delta_ns", static_cast<std::int64_t>(cfg.delta_ns)},

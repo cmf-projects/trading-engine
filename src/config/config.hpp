@@ -128,6 +128,7 @@ struct Config : OptionEntrySettings {
     std::string class_code = "TQBR";
     std::string sec_code = "SBER";
     std::string tick_size = "0.01";
+    bool source_timestamps = true;
     std::uint64_t md_lag_ns = 60'000'000;
     std::uint64_t delta_ns = 30'000'000;
     std::int64_t step_ns = 100'000'000;

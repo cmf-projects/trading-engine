@@ -250,6 +250,68 @@ void Modes(const fs::path& dir) {
         << R"({"version":1,"model":"raw_svi_iv_rls","variance_roll":"fixed_total_variance"})";
     CHECK(RejectsCheckpoint(cfg));
 }
+void LaggedQuotes(const fs::path& path) {
+    auto cfg = Settings(path);
+    constexpr std::uint64_t ms = 1'000'000;
+    cfg.dynamics.max_gap_ns = 60 * ms;
+    cfg.svi_max_quote_age_ns = 100 * ms;
+    te::SmileDynamicsModel model;
+    model.Initialize(cfg, 60 * ms);
+    Stream s;
+    s.now = 1'000 * ms;
+    s.sample();
+    const auto tick = [&] {
+        std::fill(s.stamps.begin(), s.stamps.end(), s.now - 60 * ms);
+        s.tick(model);
+    };
+    tick();
+    const auto& slice = model.slices().at(date);
+    for (int i = 1; i <= 100; ++i) {
+        s.advance(.67, -.21, true);
+        s.now = (1'000 + i * 50) * ms;
+        tick();
+        CHECK(slice.last.status == "updated");
+    }
+    CHECK(slice.state.observations == 1700);
+
+    // A new decision alone cannot refresh a strike. Reject repeated, older,
+    // future and expired observations, even with a moving forward.
+    const auto anchor = s.now;
+    s.advance(.67, -.21);
+    s.now = anchor + 50 * ms;
+    std::fill(s.stamps.begin(), s.stamps.end(), anchor - 60 * ms);
+    s.stamps[0] = anchor - 61 * ms;
+    s.stamps[1] = s.now + ms;
+    s.stamps[2] = anchor - 55 * ms;
+    s.tick(model);
+    CHECK(slice.last.status == "too_few_new_quotes" && slice.state.observations == 1700);
+
+    // Only these three strikes advanced, all before the previous decision.
+    for (int i = 3; i < 6; ++i) s.stamps[i] = s.now - 60 * ms;
+    s.tick(model);
+    CHECK(slice.last.scored == 3);
+    s.advance(.67, -.21);
+    s.now += 61 * ms;
+    tick();
+    CHECK(slice.last.status == "gap");
+
+    // Selecting a different option at the same strike must not make its
+    // already visible quote new. Resetting to a legacy feed also clears lag.
+    for (std::uint64_t lag : {0ULL, 60ULL * ms}) {
+        if (lag) model.Initialize(cfg, lag);
+        else model.Initialize(cfg);
+        s.now = 1'000 * ms;
+        s.sample();
+        std::fill(s.stamps.begin(), s.stamps.end(), s.now - lag - 20 * ms);
+        s.tick(model);
+        s.advance(.67, -.21);
+        s.now = 1'050 * ms;
+        std::fill(s.stamps.begin(), s.stamps.end(), 1'000 * ms - lag - 5 * ms);
+        s.tick(model);
+        CHECK(model.slices().at(date).last.status == "too_few_new_quotes");
+    }
+}
+
 void Degenerate(const fs::path& path) {
     auto cfg = Settings(path);
     Stream s;
@@ -285,6 +347,7 @@ int main() {
     }
     const fs::path dir(pattern);
     Modes(dir);
+    LaggedQuotes(dir / "lagged.json");
     Degenerate(dir / "degenerate.json");
     fs::remove_all(dir);
     return failures ? 1 : 0;

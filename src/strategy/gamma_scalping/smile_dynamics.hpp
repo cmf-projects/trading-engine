@@ -41,7 +41,8 @@ struct SelectedGreeks {
 
 class SmileDynamicsModel {
 public:
-    void Initialize(const SmileSettings&);
+    // Zero for delivery-time feeds, otherwise the slot's market data lag.
+    void Initialize(const SmileSettings&, std::uint64_t source_lag_ns = 0);
     void Save() const;
     void ForgetSnapshot(int date);
     void Observe(int expiry_date, std::uint64_t time, const RawSvi* valid_smile, const SmileFit&,
@@ -52,6 +53,7 @@ public:
 
 private:
     SmileSettings settings_;
+    std::uint64_t source_lag_ns_ = 0;
     std::map<int, DynamicsSlice> slices_;
 };
 std::map<int, DynamicsState> LoadDynamics(const DynamicsOptions&);

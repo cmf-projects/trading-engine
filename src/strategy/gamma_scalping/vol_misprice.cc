@@ -122,8 +122,8 @@ double VolMisprice::EstimateHedgeCostTicks(double current_ticks, const std::stri
     return historical_spread_ticks_.value_or(current_ticks);
 }
 
-void VolMisprice::InitializeSmile(const SmileSettings& s) {
-    dynamics.Initialize(s);
+void VolMisprice::InitializeSmile(const SmileSettings& s, std::uint64_t source_lag_ns) {
+    dynamics.Initialize(s, source_lag_ns);
     svi_expiries.clear();
     use_svi = s.approximation == "svi";
     svi_options.grid_points = s.svi_grid_points;
@@ -1172,7 +1172,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
         if (entry.entry_allocation == EntryAllocation::Staged) {
             const auto& book = *winner->book;
             target.option = QuantityAtAsk(book, target.option);
-            staged_entry_ = StagedEntry{*TopPrice(book.asks, quote.option_tick), *book.ask_time_ns};
+            staged_entry_ = StagedEntry{*TopPrice(book.asks, quote.option_tick), *book.ask_update()};
         }
     } else if (!pnl_exit && !market.option_order_pending && (winner || managing) &&
                clock.CanLiquidate(quote.option_expiry, node->future_expiry, market.time_ns, ioc_timing.match_delay_ns)) {
@@ -1211,9 +1211,10 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
             std::min(holding_end, CloseDeadline(quote.option_expiry, pnl_exit ? node->future_expiry : 0)));
         const auto& book = *quote.option;
         const auto ask = TopPrice(book.asks, quote.option_tick);
+        const auto ask_update = book.ask_update();
         if (market.time_ns < deadline && ioc_timing.match_delay_ns < deadline - market.time_ns && ask &&
             clock.CanLiquidate(quote.option_expiry, node->future_expiry, market.time_ns, ioc_timing.match_delay_ns) &&
-            *ask <= staged_entry_->limit && book.ask_time_ns && *book.ask_time_ns > staged_entry_->last_ask_ns) {
+            *ask <= staged_entry_->limit && ask_update && *ask_update > staged_entry_->last_ask_ns) {
             const int remaining = EntryQuantity() - accounted.option;
             if (remaining > 0) {
                 const int next = accounted.option + QuantityAtAsk(book, remaining);
@@ -1227,7 +1228,7 @@ Target VolMisprice::OnTick(const Market& market, Position position) {
                         target.option = next;
                     }
                 }
-                staged_entry_->last_ask_ns = *book.ask_time_ns;
+                staged_entry_->last_ask_ns = *ask_update;
             }
         }
     }

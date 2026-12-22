@@ -25,11 +25,12 @@ namespace te::checkpoint {
 // Restore into a fresh slot. Any error invalidates the entire slot.
 class Archive {
 public:
-    static Archive Create(std::uint64_t time);
+    static Archive Create(std::uint64_t time, bool source_timestamps = false);
     static Archive Parse(std::string_view input);
     std::string Dump() const;
     bool Loading() const { return loading_; }
     std::uint64_t Time() const { return time_; }
+    bool SourceTimestamps();
     bool Has(const char* key) const { return json_object_object_get_ex(node_, key, nullptr); }
     std::size_t ArraySize(const char* key) {
         Require(Loading(), "expected checkpoint reader");

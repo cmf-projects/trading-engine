@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -535,11 +536,15 @@ enum class QuoteFrame { Empty, Seed, Update };
 
 te::FeedResult ReplayQuotes(const te::Config& cfg, bool source_keyframes,
                             std::initializer_list<std::pair<std::uint64_t, QuoteFrame>> frames,
-                            bool expect_rejection = false) {
-    const BusBookUpdate quote{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 1}}, {{{101, 0}, 1}}};
+                            bool expect_rejection = false,
+                            std::optional<std::uint64_t> source_time = {}) {
+    const BusBookUpdate quote{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 1}}, {{{101, 0}, 1}}, source_time};
     return te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
-        [&](SpscBus& bus, const auto& receive, const auto&) {
+        [&](SpscBus& bus, const auto& receive, const auto& payload) {
             Require(receive() == BusMsgType::Open, "missing Open");
+            BusOpen open;
+            Require(DecodeBusOpen(payload.data(), payload.size(), open) &&
+                    open.slot_observations == source_time.has_value(), "wrong slot observation negotiation");
             auto ack = MakeBusOpenOk(cfg.population_id, 1);
             if (source_keyframes) ack.message = "source_snapshot_keyframes=true";
             Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(ack)), "OpenAck failed");
@@ -562,7 +567,83 @@ te::FeedResult ReplayQuotes(const te::Config& cfg, bool source_keyframes,
                 Require(receive() == BusMsgType::Advance, "missing Advance");
             }
             Require(bus.TrySend(BusMsgType::End, {}), "End failed");
-        });
+        }, source_time ? kSourceTimestamps : "");
+}
+
+void RejectWrongSourceTime(const std::filesystem::path& root, bool negotiated, bool shared) {
+    const auto cfg = Config(root, negotiated ? "missing-source" : "unexpected-source");
+    const auto result = te::test::RunFeedFixture(cfg, cfg.uds_path, cfg.population_id,
+        [&](SpscBus& bus, const auto& receive, const auto&) {
+            Require(receive() == BusMsgType::Open, "missing Open");
+            Require(bus.TrySend(BusMsgType::OpenAck, EncodeBusOpenAck(MakeBusOpenOk(cfg.population_id, 1))),
+                    "OpenAck failed");
+            BusTick tick;
+            tick.pop_ts_ns = 100 * kSecond;
+            tick.slots.push_back({.slot_id = cfg.slot_id, .books = {}, .trades = {}});
+            BusBookUpdate quote{kFuture, BusBookPatchKind::Keyframe, {{{100, 0}, 1}}, {{{101, 0}, 1}}};
+            if (!negotiated) quote.source_ts_ns = 0;
+            if (shared) {
+                tick.n_books = 1;
+                tick.books.push_back(quote);
+            } else {
+                tick.slots.front().n_books = 1;
+                tick.slots.front().books.push_back(quote);
+            }
+            Require(bus.TrySend(BusMsgType::Tick, EncodeBusTick(tick)), "Tick failed");
+            Require(receive() == BusMsgType::Close, "accepted a book with the wrong timestamp mode");
+        }, negotiated ? kSourceTimestamps : "");
+    Require(!result.ok && result.ticks == 0 && !result.books.Find(cfg.slot_id, kFuture) &&
+            result.error.contains(negotiated ? "missing source_ts_ns" : "unexpected source_ts_ns"),
+            "timestamp mismatch did not fail before applying the tick");
+}
+
+void CheckpointTimeVersions() {
+    using te::checkpoint::Archive;
+    auto legacy = Archive::Create(0);
+    legacy.Match("source_timestamps", false);
+    Require(!Archive::Parse(legacy.Dump()).SourceTimestamps(), "v1 rejected explicit delivery time");
+
+    auto draft = Archive::Create(0);
+    draft.Match("source_timestamps", true);
+    for (const auto& invalid : {draft.Dump(), std::string{R"({"version":2})"},
+                                std::string{R"({"version":2,"source_timestamps":false})"}}) {
+        try {
+            Archive::Parse(invalid);
+        } catch (const std::runtime_error& error) {
+            Require(std::string_view(error.what()).contains("incompatible version"), error.what());
+            continue;
+        }
+        throw std::runtime_error("accepted inconsistent checkpoint version and timestamp mode");
+    }
+}
+
+void OvernightQuoteAge(const std::filesystem::path& root) {
+    auto cfg = Config(root, "overnight");
+    cfg.delta_ns = 30'000'000;
+    cfg.md_lag_ns = 60'000'000;
+    cfg.step_ns = 100'000'000;
+    constexpr auto before = 100 * kSecond + 80'000'000;
+    constexpr auto morning = (100 + 8 * 3600) * kSecond;
+    cfg.estimator.checkpoint_out = (root / "overnight.json").string();
+    const auto saved = ReplayQuotes(cfg, true, {{morning, QuoteFrame::Update}}, false, before);
+    Require(saved.ok, saved.error);
+    auto source = te::checkpoint::Archive::Parse(Read(cfg.estimator.checkpoint_out));
+    source.Match("version", 2);
+    source.Match("source_timestamps", true);
+    const auto* book = saved.books.Find(cfg.slot_id, kFuture);
+    Require(book && book->ask_time_ns == before && !book->fresh(morning, 60 * kSecond),
+            "delayed snapshot became fresh overnight");
+
+    cfg.estimator.start = "resume";
+    cfg.estimator.checkpoint_in = std::exchange(cfg.estimator.checkpoint_out, {});
+    const auto resumed = ReplayQuotes(cfg, true, {{morning + kSecond, QuoteFrame::Empty}}, false, before);
+    Require(resumed.ok, resumed.error);
+    book = resumed.books.Find(cfg.slot_id, kFuture);
+    Require(book && book->bid_time_ns == before && book->ask_time_ns == before,
+            "checkpoint lost the source time");
+    const auto legacy = ReplayQuotes(cfg, true, {}, true);
+    Require(!legacy.ok && legacy.ticks == 0 && legacy.error.contains("source_timestamps"),
+            "resumed a source-time checkpoint with delivery times");
 }
 
 void CheckpointQuoteAge(const std::filesystem::path& root) {
@@ -578,6 +659,9 @@ void CheckpointQuoteAge(const std::filesystem::path& root) {
         cfg.estimator.checkpoint_out = (root / "quotes.json").string();
         const auto saved = ReplayQuotes(cfg, source_keyframes, {{first, QuoteFrame::Seed}});
         Require(saved.ok, saved.error);
+        auto legacy = te::checkpoint::Archive::Parse(Read(cfg.estimator.checkpoint_out));
+        legacy.Match("version", 1);
+        Require(!legacy.Has("source_timestamps"), "changed the legacy checkpoint layout");
         cfg.estimator.start = "resume";
         cfg.estimator.checkpoint_in = std::exchange(cfg.estimator.checkpoint_out, {});
         const auto resumed = ReplayQuotes(cfg, source_keyframes, {{last, QuoteFrame::Seed}});
@@ -591,6 +675,9 @@ void CheckpointQuoteAge(const std::filesystem::path& root) {
         const auto rejected = ReplayQuotes(cfg, !source_keyframes, {}, true);
         Require(!rejected.ok && rejected.ticks == 0 && rejected.error.contains("source_snapshot_keyframes"),
                 "resume accepted a different feed mode");
+        const auto source = ReplayQuotes(cfg, source_keyframes, {}, true, first);
+        Require(!source.ok && source.ticks == 0 && source.error.contains("source_timestamps"),
+                "resumed a delivery-time checkpoint with source times");
     }
 }
 
@@ -991,6 +1078,10 @@ int main() {
         CannotMixJournalModels(root);
         CompanionJournalPreservesOrders(root);
         CheckpointQuoteAge(root);
+        OvernightQuoteAge(root);
+        CheckpointTimeVersions();
+        for (bool negotiated : {false, true})
+            for (bool shared : {false, true}) RejectWrongSourceTime(root, negotiated, shared);
         LaggedResumeDoesNotRefreshOnEmptyTick(root);
         CheckpointReplay(root, "iv");
         CheckpointReplay(root, "rv");

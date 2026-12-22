@@ -62,7 +62,7 @@ void CheckKeys(const toml::table& input, const Keys& keys, const std::string& pa
 
 void ValidatePopulation(const toml::table& population) {
     CheckKeys(population, {"population_id", "uds_path", "dataset", "fut_dataset", "opt_dataset",
-        "class_code", "sec_code", "tick_size", "step_ns", "market_time"}, "population.");
+        "class_code", "sec_code", "tick_size", "step_ns", "source_timestamps", "market_time"}, "population.");
     if (population.contains("step_ns") && !population["step_ns"].is_integer())
         throw std::runtime_error("population.step_ns must be an integer");
     if (population.contains("market_time")) {
